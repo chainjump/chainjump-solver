@@ -6,6 +6,7 @@ pub mod config;
 pub mod ethereum;
 pub mod monero;
 pub mod preflight;
+pub mod pricing;
 pub mod rpc;
 pub mod state;
 pub mod workflow;

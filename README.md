@@ -28,10 +28,12 @@ The solver is fail-closed around money-moving actions:
 - the configured Ethereum chain, runtime code hash, gateway, guest vkey, verifier selector, and
   economic immutables are all checked before bidding.
 
-Normal operation is one state-driven `chainjump-solver run` command. It uses the official Monero
-daemon and wallet RPC interfaces for payment, the official SP1 SDK for the Groth16 request, and the
-pinned Chainjump protocol types and guest artifact for witness/proof binding. The individual phase
-commands and `chainjump-prover` binary remain available only as diagnostic tools.
+Normal operation is one continuous, state-driven `chainjump-solver run` command. It discovers every
+intent emitted by the configured deployment, calculates bids itself, and runs each viable swap
+through settlement. It uses the official Monero daemon and wallet RPC interfaces for payment, the
+official SP1 SDK for the Groth16 request, and the pinned Chainjump protocol types and guest artifact
+for witness/proof binding. The individual phase commands and `chainjump-prover` binary remain
+available only as diagnostic tools.
 
 ## Source and release pins
 
@@ -84,7 +86,17 @@ install -m 0600 /dev/null state/prover.key
 
 `contract_code_keccak` is the Keccak-256 of the actual deployed runtime, including constructor
 immutables. Obtain it independently from the reviewed deployment record. A source-build hash is
-not a substitute.
+not a substitute. `deployment_block` is the block containing that deployment; the runner uses it as
+the lower bound for provider-agreed `IntentCreated` log scans. On a new state file it scans a
+generous recent block tail first, because only still-open auctions can receive a new bid; prior bids
+are resumed from durable state.
+
+Autonomous bids use one public
+[Kraken spot ticker](https://docs.kraken.com/api-reference/market-data/get-ticker-information)
+snapshot containing ETH/USD and XMR/USD. The conservative executable ratio is ETH/USD best bid over
+XMR/USD best ask. For an intent principal `P` ETH, the exact atomic-XMR amount is
+`floor(P × ETH_bid / XMR_ask × 0.99 × 10^12) - 3,000,000,000`. Floating point is not used. The
+existing economic, balance, timing, and exposure limits remain independent rejection checks.
 
 `maximum_bond_wei` and `maximum_xmr_atomic` are independent loss-exposure caps. Proof-request
 timeout must fit inside `proof_latency_seconds`; this prevents a paid request from remaining live
@@ -106,27 +118,37 @@ chain data or quorum votes.
 
 ## Safe workflow
 
-Every swap ID and transaction ID is a `0x`-prefixed 32-byte value. Build once, then start one swap
-with one command:
+Build once, then start the solver with one command:
 
 ```bash
 cargo build --release --locked
-./target/release/chainjump-solver run "$SWAP_ID" "$BID_ATOMIC_XMR"
+./target/release/chainjump-solver run
 ```
 
 That uses the default `config/solver.toml`; pass `--config PATH` only when the production file lives
 elsewhere.
 
-The swap ID and bid are the two intent-specific inputs the solver cannot choose for the operator.
-The command performs preflight, signs and confirms the bid, waits for the canonical award, prepares
-and relays XMR only after a win, confirms and if needed repropagates that payment, builds the witness,
-requests and locally verifies the Groth16 proof, then signs and confirms settlement. Losing the
-auction exits without creating a Monero transaction.
+The command continuously scans `IntentCreated` logs through all configured Ethereum providers and
+requires exact agreement. Each nonterminal intent gets an independently resumable worker, so a
+Monero confirmation or proof wait for one swap does not stop discovery or bidding for another. A
+worker obtains current fiat prices, calculates the bid, performs preflight, signs and confirms the
+bid, waits for the canonical award, prepares and relays XMR only after a win, confirms and if needed
+repropagates that payment, builds the witness, requests and locally verifies the Groth16 proof, then
+signs and confirms settlement. Losing or rejecting an auction creates no Monero transaction.
+
+Payment preparation and relay are serialized across workers. A prepared unrelayed transaction must
+be relayed before another swap may ask the wallet to select outputs; bidding, confirmation, and
+proof work remain concurrent. A separate lifetime lock rejects a second autonomous runner using the
+same state file. Before signing each new bid, the solver reserves XMR, fee, bond, bid-gas, and
+settlement-gas capacity across every outstanding swap. It also derives a local nonce floor from all
+persisted raw EVM transactions, so concurrent workers cannot sign different transactions with one
+nonce when a provider briefly loses pending-pool state.
 
 Before committing a bid, a failed preflight exits without changing state. Once a bid has been
 durably committed, the process remains active and retries provider, daemon, wallet, and prover
 failures behind the same safety checks. Every irreversible boundary is durable, so after a host or
-process restart, run the same command with the same arguments; it resumes from the recorded phase.
+process restart, run the same command; it discovers new intents and resumes every recorded
+nonterminal swap from its durable phase.
 You do not run `prepare-payment`, `relay-payment`, `resume`, or `settle` yourself during normal
 operation. Artifact paths are derived from the state directory and swap ID. `status`, `preflight`,
 and the individual phase commands are retained for inspection and controlled diagnostics.
@@ -171,8 +193,8 @@ Before every bid, the implementation checks:
 - a non-stale `minPaymentHeight` no greater than the current common Monero tip plus one;
 - a settlement window of at least 7,200 seconds and intent difficulty no greater than four times
   quorum-backed network difficulty;
-- unlocked wallet balance, XMR and bond exposure caps, fee reserve, configured XMR cost, fixed
-  costs, and minimum profit;
+- unlocked wallet balance, XMR and bond exposure caps, fee reserve, a conservatively rounded current
+  fiat XMR cost, fixed costs, and minimum profit;
 - exact checked bond-floor arithmetic and bidder ETH balance;
 - EOA/fixed-gas refund compatibility unless explicitly reviewed otherwise;
 - usable settlement time for award finality, payment inclusion, proof latency, EVM inclusion, and

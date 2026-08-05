@@ -17,7 +17,8 @@ use anyhow::{Context, Result, bail, ensure};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
-const STATE_VERSION: u32 = 4;
+const STATE_VERSION: u32 = 5;
+const PREVIOUS_STATE_VERSION: u32 = 4;
 
 /// Monotonic local workflow phase for one swap.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -46,6 +47,12 @@ pub enum PaymentPhase {
 #[serde(deny_unknown_fields)]
 pub struct SwapRecord {
     pub phase: PaymentPhase,
+    #[serde(default)]
+    pub intent_created_block_number: Option<u64>,
+    #[serde(default)]
+    pub intent_created_block_hash: Option<String>,
+    #[serde(default)]
+    pub intent_created_timestamp: Option<u64>,
     pub bid_xmr_amount: Option<u64>,
     pub intent_recipient_address: Option<String>,
     pub intent_eth_principal_wei: Option<String>,
@@ -91,6 +98,9 @@ impl Default for SwapRecord {
     fn default() -> Self {
         Self {
             phase: PaymentPhase::Observed,
+            intent_created_block_number: None,
+            intent_created_block_hash: None,
+            intent_created_timestamp: None,
             bid_xmr_amount: None,
             intent_recipient_address: None,
             intent_eth_principal_wei: None,
@@ -136,6 +146,15 @@ impl SwapRecord {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.intent_created_block_number.is_none() == self.intent_created_block_hash.is_none()
+                && self.intent_created_block_hash.is_none()
+                    == self.intent_created_timestamp.is_none(),
+            "intent discovery metadata is incomplete"
+        );
+        if let Some(hash) = &self.intent_created_block_hash {
+            ensure!(is_hash(hash), "intent creation block hash is malformed");
+        }
         if self.phase == PaymentPhase::Expired {
             return Ok(());
         }
@@ -289,6 +308,8 @@ pub struct SolverState {
     version: u32,
     chain_id: u64,
     contract_address: String,
+    #[serde(default)]
+    pub last_scanned_intent_block: Option<u64>,
     pub swaps: BTreeMap<String, SwapRecord>,
 }
 
@@ -298,6 +319,7 @@ impl SolverState {
             version: STATE_VERSION,
             chain_id,
             contract_address: contract_address.to_ascii_lowercase(),
+            last_scanned_intent_block: None,
             swaps: BTreeMap::new(),
         }
     }
@@ -372,6 +394,35 @@ impl SolverState {
         );
         Ok(self.swaps.get(&swap_id.to_ascii_lowercase()))
     }
+
+    pub fn observe_intent(
+        &mut self,
+        swap_id: &str,
+        block_number: u64,
+        block_hash: &str,
+        timestamp: u64,
+    ) -> Result<()> {
+        ensure!(
+            is_hash(block_hash),
+            "intent creation block hash is malformed"
+        );
+        let record = self.record_mut(swap_id)?;
+        let discovery_missing = record.intent_created_block_number.is_none()
+            && record.intent_created_block_hash.is_none()
+            && record.intent_created_timestamp.is_none();
+        if record.phase == PaymentPhase::Observed || discovery_missing {
+            // An unconfirmed creation log can be replaced by a reorganization.
+            // No value has been committed while the record is only observed.
+            record.intent_created_block_number = Some(block_number);
+            record.intent_created_block_hash = Some(block_hash.to_ascii_lowercase());
+            record.intent_created_timestamp = Some(timestamp);
+        }
+        // Once a bid is committed, its live-term snapshot and canonical award
+        // anchor—not the informational creation-log location—govern recovery.
+        // Retain the first location without letting a pre-award reorg wedge the
+        // overlapping discovery scan.
+        record.validate()
+    }
 }
 
 /// An exclusively locked state file. The lock remains held until this value is
@@ -382,6 +433,31 @@ pub struct StateStore {
     domain_chain_id: u64,
     domain_contract_address: String,
     pub state: SolverState,
+}
+
+/// Lifetime guard for the autonomous coordinator. Per-operation state locks
+/// remain short, while this distinct lock prevents a second coordinator from
+/// running the same wallet/signer domain concurrently.
+pub struct SolverInstanceGuard {
+    _lock: File,
+}
+
+impl SolverInstanceGuard {
+    pub fn acquire(state_path: &Path) -> Result<Self> {
+        let parent = parent_directory(state_path);
+        create_private_directory(parent)?;
+        let mut name = state_path
+            .file_name()
+            .map_or_else(|| "solver-state".into(), std::ffi::OsString::from);
+        name.push(".instance.lock");
+        let path = state_path.with_file_name(name);
+        reject_symlink(&path)?;
+        let lock = open_private(&path)?;
+        FileExt::try_lock(&lock).map_err(|_| {
+            anyhow::anyhow!("another autonomous solver instance is already running")
+        })?;
+        Ok(Self { _lock: lock })
+    }
 }
 
 impl StateStore {
@@ -407,7 +483,14 @@ impl StateStore {
                 encoded.len() <= 16 * 1024 * 1024,
                 "solver state file is too large"
             );
-            serde_json::from_slice::<SolverState>(&encoded)
+            let mut encoded: serde_json::Value = serde_json::from_slice(&encoded)
+                .with_context(|| format!("decoding solver state {}", path.display()))?;
+            if encoded.get("version").and_then(serde_json::Value::as_u64)
+                == Some(u64::from(PREVIOUS_STATE_VERSION))
+            {
+                encoded["version"] = serde_json::Value::from(STATE_VERSION);
+            }
+            serde_json::from_value::<SolverState>(encoded)
                 .with_context(|| format!("decoding solver state {}", path.display()))?
         } else {
             SolverState::new(chain_id, contract_address)
@@ -572,12 +655,63 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaymentPhase, StateStore, parent_directory};
+    use super::{PaymentPhase, SolverInstanceGuard, StateStore, parent_directory};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
     const CONTRACT: &str = "0x1111111111111111111111111111111111111111";
     const SWAP: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const TX: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn discovery_metadata_and_runner_lock_are_durable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        {
+            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            store.state.observe_intent(SWAP, 100, TX, 1_000).unwrap();
+            store.state.last_scanned_intent_block = Some(100);
+            store.save().unwrap();
+        }
+        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let record = store.state.record(SWAP).unwrap().unwrap();
+        assert_eq!(record.intent_created_block_number, Some(100));
+        assert_eq!(record.intent_created_block_hash.as_deref(), Some(TX));
+        assert_eq!(record.intent_created_timestamp, Some(1_000));
+        assert_eq!(store.state.last_scanned_intent_block, Some(100));
+        drop(store);
+
+        let guard = SolverInstanceGuard::acquire(&path).unwrap();
+        assert!(SolverInstanceGuard::acquire(&path).is_err());
+        drop(guard);
+        SolverInstanceGuard::acquire(&path).unwrap();
+    }
+
+    #[test]
+    fn version_four_state_is_migrated_without_losing_swaps() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        {
+            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            store.state.record_mut(SWAP).unwrap();
+            store.save().unwrap();
+        }
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        encoded["version"] = serde_json::Value::from(4);
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("last_scanned_intent_block");
+        let record = encoded["swaps"][SWAP].as_object_mut().unwrap();
+        record.remove("intent_created_block_number");
+        record.remove("intent_created_block_hash");
+        record.remove("intent_created_timestamp");
+        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
+
+        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        assert_eq!(store.state.version, 5);
+        assert!(store.state.record(SWAP).unwrap().is_some());
+    }
 
     #[test]
     fn state_round_trip_is_domain_bound_and_owner_only() {

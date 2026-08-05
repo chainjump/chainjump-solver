@@ -24,12 +24,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run one swap from bid through payment, proof, and settlement.
+    /// Continuously discover, bid, pay, prove, and settle every viable swap.
     #[cfg(feature = "network-prover")]
-    Run {
-        swap_id: String,
-        bid_xmr_atomic: u64,
-    },
+    Run,
     /// Validate configuration without contacting any network.
     CheckConfig,
     /// Print non-secret durable state for one swap.
@@ -64,21 +61,7 @@ async fn main() -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
         #[cfg(feature = "network-prover")]
-        Command::Run {
-            swap_id,
-            bid_xmr_atomic,
-        } => {
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let result = run(&config, swap_id, bid_xmr_atomic).await?;
-            if result.awarded {
-                println!("solver completed: settled");
-                if let Some(transaction) = result.status.settlement_transaction_hash {
-                    println!("settlement transaction: {transaction}");
-                }
-            } else {
-                println!("solver completed: auction not awarded");
-            }
-        }
+        Command::Run => run(&config).await?,
         Command::CheckConfig => println!("configuration: valid"),
         Command::Status { swap_id } => {
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;

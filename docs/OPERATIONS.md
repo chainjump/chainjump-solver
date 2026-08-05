@@ -50,8 +50,7 @@ Do not delete or edit state. The running solver retries this phase itself. After
 restart, resume the entire workflow with the same normal command:
 
 ```bash
-chainjump-solver --config config/solver.toml \
-  run "$SWAP_ID" "$BID_ATOMIC_XMR"
+chainjump-solver --config config/solver.toml run
 ```
 
 The solver recognizes `payment_preparing`, repeats every live award, deadline, height, fee, txid,

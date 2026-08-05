@@ -13,7 +13,8 @@ particular, historical gateway evidence for another vkey does not validate the c
 
 The state file is an operational safety boundary. Keep it on durable local storage, back it up, and
 never run two independently configured instances for the same bidder/deployment. An adjacent
-advisory lock serializes processes that share the file.
+lifetime lock rejects a second autonomous runner sharing the file, while short state locks
+serialize durable updates and signer nonce allocation.
 
 - EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
   identical raw envelope and verifies its local hash.
@@ -34,6 +35,9 @@ advisory lock serializes processes that share the file.
   and start time. If the response is lost, the runner searches exact-parameter requester history,
   adopts a match automatically, and refuses to resubmit after an unexplained nonce advance. A
   request ID already in state is resumed directly.
+- Intent discovery requires exact `IntentCreated` log agreement across all configured Ethereum
+  providers. Bid calculation uses Kraken's public ETH/USD best bid and XMR/USD best ask with exact
+  integer arithmetic; it is an off-chain economic input, not part of the settlement proof.
 
 Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
 deliberately; changing fee fields changes the signed transaction hash and must be recorded as an

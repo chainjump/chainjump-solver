@@ -10,6 +10,7 @@ use crate::{
     config::Config,
     ethereum::{ChainjumpContract, LiveSwap},
     monero::{AddressKind, validate_mainnet_address},
+    pricing::PriceOracle,
     rpc::{MoneroDaemon, MoneroWallet, WalletAddressValidation},
 };
 
@@ -21,9 +22,14 @@ pub struct PreflightReport {
     pub recipient_address: String,
     pub proposed_bid_xmr_atomic: u64,
     pub current_best_xmr_atomic: u64,
+    pub maximum_fiat_bid_xmr_atomic: u64,
     pub maximum_economic_bid_xmr_atomic: u64,
+    pub eth_usd_bid: String,
+    pub xmr_usd_ask: String,
+    pub wei_per_atomic_xmr: u128,
     pub eth_principal_wei: String,
     pub solver_bond_wei: String,
+    pub bidder_eth_balance_wei: String,
     pub evm_timestamp: u64,
     pub evm_base_fee_per_gas_wei: u128,
     pub auction_end_timestamp: u64,
@@ -59,7 +65,17 @@ pub async fn preflight(
     let swap = contract.live_swap(swap_id).await?;
     let clock = contract.latest_clock().await?;
     contract.ensure_fee_cap(&clock)?;
-    let intent = validate_intent_policy(config, &swap, clock.timestamp, proposed_bid)?;
+    let fiat_quote = PriceOracle::new(&config.pricing)?.quote().await?;
+    let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(swap.eth_principal)?;
+    let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr()?;
+    let intent = validate_intent_policy(
+        config,
+        &swap,
+        clock.timestamp,
+        proposed_bid,
+        maximum_fiat_bid,
+        wei_per_atomic_xmr,
+    )?;
 
     let wallet_validation = wallet.validate_address(&intent.recipient_address).await?;
     validate_wallet_recipient(intent.local_address_kind, &wallet_validation)?;
@@ -106,8 +122,9 @@ pub async fn preflight(
     let required_eth = bond
         .checked_add(gas_reserve)
         .context("bidder ETH requirement overflows uint256")?;
+    let bidder_eth_balance = contract.account_balance(bidder).await?;
     ensure!(
-        contract.account_balance(bidder).await? >= required_eth,
+        bidder_eth_balance >= required_eth,
         "bidder lacks ETH for the bond and configured transaction gas reserve"
     );
 
@@ -116,9 +133,14 @@ pub async fn preflight(
         recipient_address: intent.recipient_address,
         proposed_bid_xmr_atomic: proposed_bid,
         current_best_xmr_atomic: swap.best_xmr_amount,
+        maximum_fiat_bid_xmr_atomic: maximum_fiat_bid,
         maximum_economic_bid_xmr_atomic: intent.maximum_economic_bid,
+        eth_usd_bid: fiat_quote.eth_usd_bid,
+        xmr_usd_ask: fiat_quote.xmr_usd_ask,
+        wei_per_atomic_xmr,
         eth_principal_wei: swap.eth_principal.to_string(),
         solver_bond_wei: bond.to_string(),
+        bidder_eth_balance_wei: bidder_eth_balance.to_string(),
         evm_timestamp: clock.timestamp,
         evm_base_fee_per_gas_wei: clock.base_fee_per_gas,
         auction_end_timestamp: intent.auction_end,
@@ -152,6 +174,8 @@ fn validate_intent_policy(
     swap: &LiveSwap,
     evm_timestamp: u64,
     proposed_bid: u64,
+    maximum_fiat_bid: u64,
+    wei_per_atomic_xmr: u128,
 ) -> Result<ValidatedIntent> {
     validate_live_terms(swap)?;
     let auction_end = u256_to_u64(swap.auction_end_timestamp, "auction timestamp")?;
@@ -172,11 +196,16 @@ fn validate_intent_policy(
         proposed_bid <= config.policy.maximum_xmr_atomic,
         "bid exceeds configured XMR exposure"
     );
+    ensure!(
+        proposed_bid <= maximum_fiat_bid,
+        "bid exceeds the current fiat-derived amount"
+    );
 
     let recipient_address = std::str::from_utf8(&swap.recipient_address)
         .context("recipient address is not ASCII/UTF-8")?;
     let local_address_kind = validate_mainnet_address(recipient_address)?;
-    let maximum_economic_bid = maximum_economic_bid(config, swap.eth_principal)?;
+    let maximum_economic_bid =
+        maximum_economic_bid(config, swap.eth_principal, wei_per_atomic_xmr)?;
     ensure!(
         proposed_bid <= maximum_economic_bid,
         "bid does not satisfy configured cost and minimum-profit policy"
@@ -316,11 +345,12 @@ pub(crate) async fn daemon_tip_quorum(
     Ok((lowest, highest, expected_difficulty))
 }
 
-fn maximum_economic_bid(config: &Config, principal: U256) -> Result<u64> {
+fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u128) -> Result<u64> {
+    ensure!(wei_per_atomic_xmr != 0, "fiat-derived XMR cost is zero");
     let principal =
         u128::try_from(principal).context("ETH principal does not fit solver economics domain")?;
     let fee_cost = u128::from(config.monero.fee_reserve_atomic)
-        .checked_mul(config.policy.wei_per_atomic_xmr)
+        .checked_mul(wei_per_atomic_xmr)
         .context("Monero fee reserve cost overflow")?;
     let fixed_costs = config
         .policy
@@ -333,7 +363,7 @@ fn maximum_economic_bid(config: &Config, principal: U256) -> Result<u64> {
         principal > fixed_costs,
         "principal does not cover configured fixed costs and profit"
     );
-    let affordable = (principal - fixed_costs) / config.policy.wei_per_atomic_xmr;
+    let affordable = (principal - fixed_costs) / wei_per_atomic_xmr;
     Ok(u64::try_from(affordable)
         .unwrap_or(u64::MAX)
         .min(config.policy.maximum_xmr_atomic))
@@ -528,26 +558,26 @@ mod tests {
     #[test]
     fn solver_preflight_rejects_malformed_and_wrong_network_addresses() {
         let config = config();
-        validate_intent_policy(&config, &live_swap(), 999, 100).unwrap();
+        validate_intent_policy(&config, &live_swap(), 999, 100, u64::MAX, 50_000).unwrap();
 
         let mut malformed = live_swap();
         malformed.recipient_address = vec![b'0'; 95];
         assert_error(
-            validate_intent_policy(&config, &malformed, 999, 100),
+            validate_intent_policy(&config, &malformed, 999, 100, u64::MAX, 50_000),
             "invalid Monero Base58 character",
         );
 
         let mut non_utf8 = live_swap();
         non_utf8.recipient_address = vec![0xff; 95];
         assert_error(
-            validate_intent_policy(&config, &non_utf8, 999, 100),
+            validate_intent_policy(&config, &non_utf8, 999, 100, u64::MAX, 50_000),
             "recipient address is not ASCII/UTF-8",
         );
 
         let mut wrong_network = live_swap();
         wrong_network.recipient_address = TESTNET_STANDARD.as_bytes().to_vec();
         assert_error(
-            validate_intent_policy(&config, &wrong_network, 999, 100),
+            validate_intent_policy(&config, &wrong_network, 999, 100, u64::MAX, 50_000),
             "unsupported Monero network/address prefix 53",
         );
     }
@@ -590,20 +620,26 @@ mod tests {
         let mut config = config();
         let swap = live_swap();
         assert_error(
-            validate_intent_policy(&config, &swap, 999, swap.best_xmr_amount),
+            validate_intent_policy(&config, &swap, 999, swap.best_xmr_amount, u64::MAX, 50_000),
             "bid does not strictly improve",
         );
 
         config.policy.maximum_xmr_atomic = 100;
         assert_error(
-            validate_intent_policy(&config, &swap, 999, 101),
+            validate_intent_policy(&config, &swap, 999, 101, u64::MAX, 50_000),
             "bid exceeds configured XMR exposure",
+        );
+
+        config.policy.maximum_xmr_atomic = u64::MAX;
+        assert_error(
+            validate_intent_policy(&config, &swap, 999, 100, 99, 50_000),
+            "exceeds the current fiat-derived amount",
         );
 
         let mut unbiddable = live_swap();
         unbiddable.best_xmr_amount = u64::MAX;
         assert_error(
-            validate_intent_policy(&config, &unbiddable, 999, u64::MAX),
+            validate_intent_policy(&config, &unbiddable, 999, u64::MAX, u64::MAX, 50_000),
             "no strictly higher uint64 bid is possible",
         );
 
@@ -611,10 +647,10 @@ mod tests {
         let fixed_costs = config.policy.minimum_profit_wei
             + config.policy.estimated_proof_cost_wei
             + config.policy.estimated_evm_cost_wei
-            + u128::from(config.monero.fee_reserve_atomic) * config.policy.wei_per_atomic_xmr;
+            + u128::from(config.monero.fee_reserve_atomic) * 50_000;
         uneconomic.eth_principal = U256::from(fixed_costs);
         assert_error(
-            validate_intent_policy(&config, &uneconomic, 999, 100),
+            validate_intent_policy(&config, &uneconomic, 999, 100, u64::MAX, 50_000),
             "principal does not cover configured fixed costs and profit",
         );
     }
@@ -625,7 +661,7 @@ mod tests {
         let mut swap = live_swap();
         swap.min_payment_height = 0;
         assert_error(
-            validate_intent_policy(&config, &swap, 999, 100),
+            validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000),
             "minimum payment height is zero",
         );
 
@@ -653,21 +689,21 @@ mod tests {
         let mut swap = live_swap();
         swap.randomx_difficulty = 0;
         assert_error(
-            validate_intent_policy(&config, &swap, 999, 100),
+            validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000),
             "RandomX difficulty is zero",
         );
 
         swap = live_swap();
         swap.deadline_timestamp = swap.auction_end_timestamp;
         assert_error(
-            validate_intent_policy(&config, &swap, 999, 100),
+            validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000),
             "settlement deadline does not follow auction end",
         );
 
         swap = live_swap();
         swap.deadline_timestamp = U256::from(8_199);
         assert_error(
-            validate_intent_policy(&config, &swap, 999, 100),
+            validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000),
             "at least two hours",
         );
 
@@ -699,13 +735,13 @@ mod tests {
         let fixed = config.policy.minimum_profit_wei
             + config.policy.estimated_proof_cost_wei
             + config.policy.estimated_evm_cost_wei
-            + u128::from(config.monero.fee_reserve_atomic) * config.policy.wei_per_atomic_xmr;
-        let principal = fixed + 123 * config.policy.wei_per_atomic_xmr + 7;
+            + u128::from(config.monero.fee_reserve_atomic) * 50_000;
+        let principal = fixed + 123 * 50_000 + 7;
         assert_eq!(
-            maximum_economic_bid(&config, U256::from(principal)).unwrap(),
+            maximum_economic_bid(&config, U256::from(principal), 50_000).unwrap(),
             123
         );
-        assert!(maximum_economic_bid(&config, U256::from(fixed)).is_err());
+        assert!(maximum_economic_bid(&config, U256::from(fixed), 50_000).is_err());
     }
 
     #[test]

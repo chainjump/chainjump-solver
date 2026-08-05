@@ -168,31 +168,34 @@ async fn recover_submission(
     ensure_proof_outputs_absent(sdk_proof_path, evm_proof_path)?;
     let context = network_proof_context(config, swap_id).await?;
     let key = format!("0x{}", hex::encode(swap_id));
-    let mut store = open_state(config)?;
-    let record = store
-        .state
-        .record(&key)?
-        .context("swap has no local state")?;
-    ensure!(
-        record.phase == PaymentPhase::ProofSubmitting,
-        "proof recovery is allowed only from proof_submitting"
-    );
-    let submitted_nonce = record
-        .proof_submission_requester_nonce
-        .context("proof state omitted requester nonce")?;
-    let started_at = record
-        .proof_submission_started_at
-        .context("proof state omitted submission time")?;
+    let (submitted_nonce, started_at, assigned_request_ids) = {
+        let store = open_state(config)?;
+        let record = store
+            .state
+            .record(&key)?
+            .context("swap has no local state")?;
+        ensure!(
+            record.phase == PaymentPhase::ProofSubmitting,
+            "proof recovery is allowed only from proof_submitting"
+        );
+        let submitted_nonce = record
+            .proof_submission_requester_nonce
+            .context("proof state omitted requester nonce")?;
+        let started_at = record
+            .proof_submission_started_at
+            .context("proof state omitted submission time")?;
+        let assigned_request_ids = store
+            .state
+            .swaps
+            .iter()
+            .filter(|(candidate_key, _)| *candidate_key != &key)
+            .filter_map(|(_, candidate)| candidate.proof_request_id.as_deref())
+            .filter_map(|request_id| B256::from_str(request_id).ok())
+            .map(|request_id| request_id.to_vec())
+            .collect::<HashSet<_>>();
+        (submitted_nonce, started_at, assigned_request_ids)
+    };
     let current_nonce = context.client.get_nonce().await?;
-    let assigned_request_ids = store
-        .state
-        .swaps
-        .iter()
-        .filter(|(candidate_key, _)| *candidate_key != &key)
-        .filter_map(|(_, candidate)| candidate.proof_request_id.as_deref())
-        .filter_map(|request_id| B256::from_str(request_id).ok())
-        .map(|request_id| request_id.to_vec())
-        .collect::<HashSet<_>>();
 
     let recovered = discover_submitted_request(
         config,
@@ -206,6 +209,7 @@ async fn recover_submission(
     let request_id =
         match submission_recovery_action(submitted_nonce, current_nonce, elapsed, recovered)? {
             SubmissionRecovery::Adopt(request_id) => {
+                let mut store = open_state(config)?;
                 record_request_id(&mut store, &key, request_id)?;
                 store.save()?;
                 request_id
@@ -220,7 +224,6 @@ async fn recover_submission(
                     swap_id,
                     &context,
                     &quote,
-                    store,
                     PaymentPhase::ProofSubmitting,
                 )
                 .await?
@@ -327,16 +330,7 @@ async fn request_new_proof(
     context: &NetworkProofContext,
     quote: &NetworkQuote,
 ) -> Result<B256> {
-    let store = open_state(config)?;
-    request_new_proof_with_store(
-        config,
-        swap_id,
-        context,
-        quote,
-        store,
-        PaymentPhase::WitnessBuilt,
-    )
-    .await
+    request_new_proof_with_store(config, swap_id, context, quote, PaymentPhase::WitnessBuilt).await
 }
 
 async fn request_new_proof_with_store(
@@ -344,33 +338,35 @@ async fn request_new_proof_with_store(
     swap_id: [u8; 32],
     context: &NetworkProofContext,
     quote: &NetworkQuote,
-    mut store: StateStore,
     expected_phase: PaymentPhase,
 ) -> Result<B256> {
     let key = format!("0x{}", hex::encode(swap_id));
-    let phase = store
-        .state
-        .record(&key)?
-        .context("swap has no local state")?
-        .phase;
-    ensure!(phase == expected_phase, "proof submission phase changed");
-    ensure!(
-        !store.state.swaps.iter().any(|(candidate_key, record)| {
-            candidate_key != &key
-                && matches!(
-                    record.phase,
-                    PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
-                )
-        }),
-        "another swap has an unresolved proof request in this requester domain"
-    );
     let nonce = context.client.get_nonce().await?;
     let started_at = unix_time()?;
-    let record = store.state.record_mut(&key)?;
-    record.proof_submission_requester_nonce = Some(nonce);
-    record.proof_submission_started_at = Some(started_at);
-    record.advance(PaymentPhase::ProofSubmitting)?;
-    store.save()?;
+    {
+        let mut store = open_state(config)?;
+        let phase = store
+            .state
+            .record(&key)?
+            .context("swap has no local state")?
+            .phase;
+        ensure!(phase == expected_phase, "proof submission phase changed");
+        ensure!(
+            !store.state.swaps.iter().any(|(candidate_key, record)| {
+                candidate_key != &key
+                    && matches!(
+                        record.phase,
+                        PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
+                    )
+            }),
+            "another swap has an unresolved proof request in this requester domain"
+        );
+        let record = store.state.record_mut(&key)?;
+        record.proof_submission_requester_nonce = Some(nonce);
+        record.proof_submission_started_at = Some(started_at);
+        record.advance(PaymentPhase::ProofSubmitting)?;
+        store.save()?;
+    }
 
     let mut stdin = SP1Stdin::new();
     stdin.write_vec(context.job.witness.clone());
@@ -387,6 +383,7 @@ async fn request_new_proof_with_store(
         .request()
         .await
         .context("submitting Chainjump Groth16 proof request")?;
+    let mut store = open_state(config)?;
     record_request_id(&mut store, &key, request_id)?;
     store.save()?;
     Ok(request_id)

@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 pub struct Config {
     pub ethereum: EthereumConfig,
     pub monero: MoneroConfig,
+    pub pricing: PricingConfig,
     pub policy: PolicyConfig,
     pub proof: ProofConfig,
     pub storage: StorageConfig,
@@ -49,6 +50,19 @@ pub struct EthereumConfig {
     pub max_fee_per_gas_wei: u128,
     pub max_priority_fee_per_gas_wei: u128,
     pub receipt_timeout_seconds: u64,
+    /// First block which can contain an `IntentCreated` event for this exact
+    /// deployment. The autonomous runner scans forward from here.
+    pub deployment_block: u64,
+}
+
+/// Public fiat market data used to calculate autonomous bids. The endpoint
+/// and markets are fixed in code to Kraken's public ETH/USD and XMR/USD
+/// tickers; these fields only bound local retry and request timing.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingConfig {
+    pub poll_seconds: u64,
+    pub request_timeout_seconds: u64,
 }
 
 /// Monero daemon quorum and wallet configuration.
@@ -82,7 +96,6 @@ pub struct MoneroConfig {
 pub struct PolicyConfig {
     pub maximum_xmr_atomic: u64,
     pub maximum_bond_wei: u128,
-    pub wei_per_atomic_xmr: u128,
     pub minimum_profit_wei: u128,
     pub estimated_proof_cost_wei: u128,
     pub estimated_evm_cost_wei: u128,
@@ -220,6 +233,10 @@ impl Config {
             self.ethereum.receipt_timeout_seconds >= 30,
             "Ethereum receipt timeout is too short"
         );
+        ensure!(
+            self.ethereum.deployment_block != 0,
+            "Ethereum deployment block must be nonzero"
+        );
         let expected_confirmation_seconds = self
             .ethereum
             .confirmations
@@ -292,6 +309,15 @@ impl Config {
             self.monero.payment_poll_seconds != 0,
             "Monero payment poll period must be nonzero"
         );
+
+        ensure!(
+            (1..=60).contains(&self.pricing.poll_seconds),
+            "price/intent poll period must be within 1..=60 seconds"
+        );
+        ensure!(
+            (1..=30).contains(&self.pricing.request_timeout_seconds),
+            "fiat price request timeout must be within 1..=30 seconds"
+        );
         ensure!(
             self.monero.transfer_priority <= 4,
             "Monero transfer priority must be within 0..=4"
@@ -313,10 +339,6 @@ impl Config {
         ensure!(
             self.policy.maximum_bond_wei != 0,
             "maximum solver bond must be nonzero"
-        );
-        ensure!(
-            self.policy.wei_per_atomic_xmr != 0,
-            "configured XMR cost must be nonzero"
         );
         ensure!(
             (1..=1_000_000).contains(&self.policy.minimum_qualification_probability_ppm),
@@ -633,6 +655,14 @@ mod tests {
 
         let mut config = valid_config();
         config.policy.maximum_xmr_atomic = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.deployment_block = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.pricing.poll_seconds = 0;
         assert!(config.validate().is_err());
     }
 

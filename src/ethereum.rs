@@ -8,8 +8,8 @@ use std::{
 };
 
 use alloy::{
-    consensus::{SignableTransaction as _, TxEip1559},
-    eips::eip2718::Encodable2718 as _,
+    consensus::{SignableTransaction as _, Transaction as _, TxEip1559, TxEnvelope},
+    eips::eip2718::{Decodable2718 as _, Encodable2718 as _},
     primitives::{Address, B256, Bytes, TxKind, U256, keccak256},
     rpc::types::AccessList,
     signers::{SignerSync as _, local::PrivateKeySigner},
@@ -101,6 +101,7 @@ pub struct ChainClock {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignedTransaction {
     pub hash: B256,
+    pub nonce: u64,
     pub raw: Vec<u8>,
 }
 
@@ -112,8 +113,11 @@ impl SignedTransaction {
     pub fn from_raw_hex(value: &str) -> Result<Self> {
         let raw = decode_data(value)?;
         ensure!(!raw.is_empty(), "signed transaction is empty");
+        let envelope =
+            TxEnvelope::decode_2718_exact(&raw).context("decoding signed Ethereum transaction")?;
         Ok(Self {
             hash: keccak256(&raw),
+            nonce: envelope.nonce(),
             raw,
         })
     }
@@ -123,6 +127,15 @@ impl SignedTransaction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfirmedReceipt {
     pub transaction_hash: B256,
+    pub block_number: u64,
+    pub block_hash: B256,
+}
+
+/// One canonical intent-discovery event. Full intent terms are always read
+/// back through `getSwap`; logs only provide the durable discovery key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IntentCreated {
+    pub swap_id: [u8; 32],
     pub block_number: u64,
     pub block_hash: B256,
 }
@@ -489,6 +502,30 @@ impl ChainjumpContract {
         })
     }
 
+    /// Scan a bounded canonical block range for this deployment's intent
+    /// creation events, requiring every Ethereum provider to return the exact
+    /// same ordered log set.
+    pub async fn intent_events(&self, from: u64, to: u64) -> Result<Vec<IntentCreated>> {
+        ensure!(from <= to, "intent log range is reversed");
+        let signature = keccak256(
+            b"IntentCreated(bytes32,address,bytes,uint256,uint64,uint64,uint128,uint256,uint256)",
+        );
+        let logs: Vec<RpcLog> = self
+            .request_consensus(
+                "eth_getLogs",
+                json!([{
+                    "address": format!("{:#x}", self.address),
+                    "fromBlock": format!("0x{from:x}"),
+                    "toBlock": format!("0x{to:x}"),
+                    "topics": [format!("{signature:#x}")]
+                }]),
+            )
+            .await?;
+        logs.into_iter()
+            .map(|log| parse_intent_created(log, self.address, signature, from, to))
+            .collect()
+    }
+
     pub async fn deployment(&self) -> Result<Deployment> {
         let verifier = self
             .decode_call(IEthXmrIntentSwap::SP1_VERIFIERCall {})
@@ -607,13 +644,14 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         bid_xmr_amount: u64,
         bond: U256,
+        minimum_nonce: u64,
     ) -> Result<SignedTransaction> {
         let calldata = IEthXmrIntentSwap::placeBidCall {
             swapId: B256::from(swap_id),
             bidXmrAmount: bid_xmr_amount,
         }
         .abi_encode();
-        self.sign_contract_call(calldata, bond, self.bid_gas_limit)
+        self.sign_contract_call(calldata, bond, self.bid_gas_limit, minimum_nonce)
             .await
     }
 
@@ -624,6 +662,7 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         txid: [u8; 32],
         proof: Vec<u8>,
+        minimum_nonce: u64,
     ) -> Result<SignedTransaction> {
         ensure!(
             proof.starts_with(&SP1_GROTH16_SELECTOR),
@@ -635,7 +674,7 @@ impl ChainjumpContract {
             proof: Bytes::from(proof),
         }
         .abi_encode();
-        self.sign_contract_call(calldata, U256::ZERO, self.settle_gas_limit)
+        self.sign_contract_call(calldata, U256::ZERO, self.settle_gas_limit, minimum_nonce)
             .await
     }
 
@@ -644,6 +683,7 @@ impl ChainjumpContract {
         calldata: Vec<u8>,
         value: U256,
         gas_limit: u64,
+        minimum_nonce: u64,
     ) -> Result<SignedTransaction> {
         let signer = self
             .signer
@@ -666,7 +706,7 @@ impl ChainjumpContract {
                 json!([format!("{:#x}", signer.address()), "pending"]),
             )
             .await?;
-        let nonce = parse_quantity_u64(&nonce_text)?;
+        let nonce = parse_quantity_u64(&nonce_text)?.max(minimum_nonce);
         let transaction = TxEip1559 {
             chain_id: self.chain_id,
             nonce,
@@ -686,6 +726,7 @@ impl ChainjumpContract {
         signed.encode_2718(&mut raw);
         Ok(SignedTransaction {
             hash: keccak256(&raw),
+            nonce,
             raw,
         })
     }
@@ -858,6 +899,65 @@ struct RpcReceipt {
     status: String,
 }
 
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct RpcLog {
+    address: String,
+    topics: Vec<String>,
+    data: String,
+    block_number: String,
+    block_hash: String,
+    transaction_hash: String,
+    transaction_index: String,
+    log_index: String,
+    #[serde(default)]
+    removed: bool,
+}
+
+fn parse_intent_created(
+    log: RpcLog,
+    contract: Address,
+    signature: B256,
+    from: u64,
+    to: u64,
+) -> Result<IntentCreated> {
+    ensure!(
+        !log.removed,
+        "Ethereum provider returned a removed intent log"
+    );
+    let address = Address::from_str(&log.address).context("parsing intent log address")?;
+    ensure!(
+        address == contract,
+        "intent log belongs to another contract"
+    );
+    ensure!(
+        log.topics.len() == 3,
+        "IntentCreated log has the wrong topic count"
+    );
+    ensure!(
+        B256::from_str(&log.topics[0]).context("parsing intent event signature")? == signature,
+        "intent log has the wrong event signature"
+    );
+    ensure!(
+        !decode_data(&log.data)?.is_empty(),
+        "intent log data is empty"
+    );
+    B256::from_str(&log.transaction_hash).context("parsing intent log transaction hash")?;
+    parse_quantity_u64(&log.transaction_index)?;
+    parse_quantity_u64(&log.log_index)?;
+    let swap_id = B256::from_str(&log.topics[1]).context("parsing intent log swap ID")?;
+    let block_number = parse_quantity_u64(&log.block_number)?;
+    ensure!(
+        (from..=to).contains(&block_number),
+        "intent log is outside the requested block range"
+    );
+    Ok(IntentCreated {
+        swap_id: swap_id.0,
+        block_number,
+        block_hash: B256::from_str(&log.block_hash).context("parsing intent log block hash")?,
+    })
+}
+
 fn parse_clock(block: RpcBlock, description: &str) -> Result<ChainClock> {
     Ok(ChainClock {
         number: parse_quantity_u64(&block.number)?,
@@ -962,12 +1062,90 @@ mod tests {
     }
 
     #[test]
+    fn persisted_signed_transaction_recovers_its_nonce() {
+        let signer = PrivateKeySigner::from_str(&format!("0x{}", "01".repeat(32))).unwrap();
+        let transaction = TxEip1559 {
+            chain_id: 1,
+            nonce: 7,
+            gas_limit: 21_000,
+            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: Bytes::new(),
+        };
+        let signature = signer
+            .sign_hash_sync(&transaction.signature_hash())
+            .unwrap();
+        let signed = transaction.into_signed(signature);
+        let mut raw = Vec::new();
+        signed.encode_2718(&mut raw);
+        let recovered =
+            SignedTransaction::from_raw_hex(&format!("0x{}", hex::encode(raw))).unwrap();
+        assert_eq!(recovered.nonce, 7);
+    }
+
+    #[test]
     fn quantities_are_canonical_and_bounded() {
         assert_eq!(parse_quantity_u64("0x0").unwrap(), 0);
         assert_eq!(parse_quantity_u64("0xff").unwrap(), 255);
         assert!(parse_quantity_u64("0x00").is_err());
         assert!(parse_quantity_u64("ff").is_err());
         assert!(parse_quantity_u64("0x10000000000000000").is_err());
+    }
+
+    #[test]
+    fn intent_log_parser_binds_contract_signature_and_range() {
+        let contract = Address::repeat_byte(0x11);
+        let signature = keccak256(
+            b"IntentCreated(bytes32,address,bytes,uint256,uint64,uint64,uint128,uint256,uint256)",
+        );
+        let swap_id = B256::repeat_byte(0x22);
+        let event = parse_intent_created(
+            RpcLog {
+                address: format!("{contract:#x}"),
+                topics: vec![
+                    format!("{signature:#x}"),
+                    format!("{swap_id:#x}"),
+                    format!("{:#x}", B256::repeat_byte(0x33)),
+                ],
+                data: "0x01".to_owned(),
+                block_number: "0x64".to_owned(),
+                block_hash: format!("{:#x}", B256::repeat_byte(0x44)),
+                transaction_hash: format!("{:#x}", B256::repeat_byte(0x55)),
+                transaction_index: "0x0".to_owned(),
+                log_index: "0x0".to_owned(),
+                removed: false,
+            },
+            contract,
+            signature,
+            90,
+            110,
+        )
+        .unwrap();
+        assert_eq!(event.swap_id, swap_id.0);
+        assert_eq!(event.block_number, 100);
+
+        let error = parse_intent_created(
+            RpcLog {
+                address: format!("{contract:#x}"),
+                topics: vec![format!("{signature:#x}")],
+                data: "0x01".to_owned(),
+                block_number: "0x64".to_owned(),
+                block_hash: format!("{:#x}", B256::repeat_byte(0x44)),
+                transaction_hash: format!("{:#x}", B256::repeat_byte(0x55)),
+                transaction_index: "0x0".to_owned(),
+                log_index: "0x0".to_owned(),
+                removed: false,
+            },
+            contract,
+            signature,
+            90,
+            110,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("topic count"));
     }
 
     #[tokio::test]

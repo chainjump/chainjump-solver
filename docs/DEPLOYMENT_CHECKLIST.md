@@ -63,7 +63,11 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   review the privacy disclosure for sending a stalled raw transaction to one selected node.
 - Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request.
-- Review `maximum_xmr_atomic`, `maximum_bond_wei`, price conversion, fee/proof/EVM reserves,
+- Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
+  exact integer bid calculation against Kraken ETH/USD bid and XMR/USD ask snapshots, including the
+  1% discount and 0.003 XMR subtraction.
+- Review `maximum_xmr_atomic`, `maximum_bond_wei`, the independent derived economic check,
+  fee/proof/EVM reserves,
   qualification probability, confirmation depths, and all timeouts as explicit loss limits.
 - Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous
   responses, EVM nonce ambiguity, reorg rejection, deadline loss, backup restoration, and process

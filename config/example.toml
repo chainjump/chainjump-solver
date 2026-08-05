@@ -17,6 +17,7 @@ settle_gas_limit = 2000000
 max_fee_per_gas_wei = 100000000000
 max_priority_fee_per_gas_wei = 3000000000
 receipt_timeout_seconds = 600
+deployment_block = 1
 
 [monero]
 daemon_urls = [
@@ -40,10 +41,13 @@ fee_reserve_atomic = 100000000
 expected_block_seconds = 120
 payment_poll_seconds = 15
 
+[pricing]
+poll_seconds = 5
+request_timeout_seconds = 10
+
 [policy]
 maximum_xmr_atomic = 100000000000000
 maximum_bond_wei = 10000000000000000000
-wei_per_atomic_xmr = 50000
 minimum_profit_wei = 10000000000000000
 estimated_proof_cost_wei = 10000000000000000
 estimated_evm_cost_wei = 230000000000000000

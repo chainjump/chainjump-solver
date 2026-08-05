@@ -1,9 +1,10 @@
 //! Locked, atomically replaced solver state.
 //!
-//! The two irreversible remote actions—creating a Monero transaction and
-//! submitting a paid proof request—are bracketed by durable state. A process
-//! keeps the state lock while performing either action, preventing concurrent
-//! solver instances from duplicating it.
+//! Money-moving and paid remote actions are bracketed by durable state. A
+//! process keeps the state lock while performing them, preventing concurrent
+//! solver instances from duplicating work. An interrupted unrelayed Monero
+//! preparation is intentionally retryable because the wallet has not committed
+//! or broadcast the lost transaction.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -16,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 
 /// Monotonic local workflow phase for one swap.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -62,6 +63,15 @@ pub struct SwapRecord {
     /// Opaque wallet RPC relay metadata. This field is sensitive and the state
     /// file is required to be owner-only.
     pub payment_tx_metadata: Option<String>,
+    /// Exact signed transaction bytes returned by official `monero-wallet-rpc`.
+    /// They are retained solely for idempotent propagation to a second daemon.
+    pub payment_tx_blob: Option<String>,
+    /// Quorum-backed tip recorded before the first relay attempt.
+    pub payment_relay_tip: Option<u64>,
+    /// Deterministically selected propagation-only node and the quorum tip at
+    /// which that node accepted the exact transaction bytes.
+    pub payment_rebroadcast_daemon: Option<String>,
+    pub payment_rebroadcast_tip: Option<u64>,
     pub payment_height: Option<u64>,
     pub witness_path: Option<PathBuf>,
     pub witness_sha256: Option<String>,
@@ -90,6 +100,10 @@ impl Default for SwapRecord {
             award_confirmation_block: None,
             payment_txid: None,
             payment_tx_metadata: None,
+            payment_tx_blob: None,
+            payment_relay_tip: None,
+            payment_rebroadcast_daemon: None,
+            payment_rebroadcast_tip: None,
             payment_height: None,
             witness_path: None,
             witness_sha256: None,
@@ -181,6 +195,35 @@ impl SwapRecord {
                     .as_deref()
                     .is_some_and(is_unprefixed_hex_bytes),
                 "payment relay metadata is missing or malformed"
+            );
+            ensure!(
+                self.payment_tx_blob
+                    .as_deref()
+                    .is_some_and(is_unprefixed_hex_bytes),
+                "payment raw transaction is missing or malformed"
+            );
+        }
+        if self.phase >= PaymentPhase::PaymentRelayed {
+            ensure!(
+                self.payment_relay_tip.is_some(),
+                "payment relay tip is missing"
+            );
+        }
+        ensure!(
+            self.payment_rebroadcast_tip.is_none() || self.payment_rebroadcast_daemon.is_some(),
+            "payment rebroadcast completion omitted its daemon selection"
+        );
+        if let Some(daemon) = &self.payment_rebroadcast_daemon {
+            ensure!(
+                !daemon.is_empty() && daemon.len() <= 2_048 && daemon.is_ascii(),
+                "payment rebroadcast daemon is malformed"
+            );
+        }
+        if let Some(rebroadcast_tip) = self.payment_rebroadcast_tip {
+            ensure!(
+                self.payment_relay_tip
+                    .is_some_and(|relay_tip| rebroadcast_tip >= relay_tip),
+                "payment rebroadcast tip predates the first relay"
             );
         }
         if self.phase >= PaymentPhase::PaymentConfirmed {
@@ -576,6 +619,69 @@ mod tests {
         record.award_anchor_block_number = Some(10);
         record.award_anchor_block_hash = Some(TX.into());
         store.save().unwrap();
+    }
+
+    #[test]
+    fn payment_state_requires_raw_bytes_and_relay_tip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let record = store.state.record_mut(SWAP).unwrap();
+        record.bid_xmr_amount = Some(42);
+        record.intent_recipient_address = Some("A".repeat(95));
+        record.intent_eth_principal_wei = Some("1000".into());
+        record.intent_min_payment_height = Some(1);
+        record.intent_randomx_difficulty = Some(1);
+        record.intent_auction_end_timestamp = Some(10);
+        record.intent_deadline_timestamp = Some(20);
+        record.bid_transaction_hash = Some(TX.into());
+        record.bid_raw_transaction = Some("0x02".into());
+        record.award_anchor_block_number = Some(10);
+        record.award_anchor_block_hash = Some(TX.into());
+        record.award_confirmation_block = Some(11);
+        record.payment_txid = Some(TX.into());
+        record.payment_tx_metadata = Some("aabb".into());
+        record.phase = PaymentPhase::PaymentPrepared;
+        assert!(store.save().is_err());
+
+        let record = store.state.record_mut(SWAP).unwrap();
+        record.payment_tx_blob = Some("ccdd".into());
+        store.save().unwrap();
+        store.state.record_mut(SWAP).unwrap().phase = PaymentPhase::PaymentRelayed;
+        assert!(store.save().is_err());
+        store.state.record_mut(SWAP).unwrap().payment_relay_tip = Some(100);
+        store.save().unwrap();
+    }
+
+    #[test]
+    fn interrupted_unrelayed_preparation_is_durable_without_a_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        {
+            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            let record = store.state.record_mut(SWAP).unwrap();
+            record.bid_xmr_amount = Some(42);
+            record.intent_recipient_address = Some("A".repeat(95));
+            record.intent_eth_principal_wei = Some("1000".into());
+            record.intent_min_payment_height = Some(1);
+            record.intent_randomx_difficulty = Some(1);
+            record.intent_auction_end_timestamp = Some(10);
+            record.intent_deadline_timestamp = Some(20);
+            record.bid_transaction_hash = Some(TX.into());
+            record.bid_raw_transaction = Some("0x02".into());
+            record.award_anchor_block_number = Some(10);
+            record.award_anchor_block_hash = Some(TX.into());
+            record.award_confirmation_block = Some(11);
+            record.phase = PaymentPhase::PaymentPreparing;
+            store.save().unwrap();
+        }
+
+        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let record = store.state.record(SWAP).unwrap().unwrap();
+        assert_eq!(record.phase, PaymentPhase::PaymentPreparing);
+        assert!(record.payment_txid.is_none());
+        assert!(record.payment_tx_metadata.is_none());
+        assert!(record.payment_tx_blob.is_none());
     }
 
     #[test]

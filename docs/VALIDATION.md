@@ -11,17 +11,23 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --locked`: 56 library tests and 1 integration test passed, including strict
+- `cargo test --locked`: 66 library tests and 1 integration test passed, including strict
   configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
-  mocked wallet/two-daemon witness build, canonical Ethereum receipt/reorg mocks, and the Rust
-  public-values fixture shared with Solidity. The production preflight policy path rejects malformed
-  and valid-checksum wrong-network addresses, wallet/address-domain disagreement, unsupported or
-  uneconomic amounts, stale or excessive heights, and infeasible difficulty/window combinations.
-  Ethereum mocks also require the persisted auction-closure block hash to remain canonical at the
-  configured depth and reject a deep reorganization; state validation requires that finality anchor.
-  Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet, and prover RPCs
-  while permitting loopback HTTP (including IPv6).
-- `cargo test --release --locked`: the same 56 library tests and integration fixture passed under
+  mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
+  requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
+  public-values fixture shared with Solidity. Recovery tests permit automatic reconstruction only
+  from the unrelayed `payment_preparing` phase and require raw transaction state before relay;
+  propagation tests cover deterministic node choice and the exact two-block threshold.
+  The production preflight policy path rejects malformed and valid-checksum wrong-network addresses,
+  wallet/address-domain disagreement, unsupported or uneconomic amounts, stale heights, any height
+  above the quorum-backed common Monero tip plus one, settlement windows below 7,200 seconds,
+  difficulty above four times quorum-backed network difficulty, and additional infeasible
+  timing/probability combinations. Ethereum mocks also require secondary-provider agreement and the
+  conservative lowest provider height for finality. The persisted auction-closure block hash must
+  remain canonical at the configured depth; mocks reject receipt disagreement and deep
+  reorganizations. Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet,
+  and prover RPCs while permitting loopback HTTP (including IPv6).
+- `cargo test --release --locked`: the same 66 library tests and integration fixture passed under
   the optimized release profile.
 - `cargo check --all-features --locked`: passed for the feature-gated SP1 network client without
   invoking it.

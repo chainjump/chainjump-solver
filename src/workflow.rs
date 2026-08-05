@@ -11,8 +11,10 @@ use tokio::time::{Duration, sleep};
 use crate::{
     Config,
     ethereum::{ChainjumpContract, ConfirmedReceipt, SignedTransaction},
-    monero::WitnessBuilder,
-    preflight::{PreflightReport, daemon_tip_quorum, preflight},
+    monero::{WitnessBuilder, transaction_blob_id},
+    preflight::{
+        PreflightReport, daemon_tip_quorum, ensure_minimum_payment_height_is_relayable, preflight,
+    },
     rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
     state::{PaymentPhase, StateStore},
 };
@@ -27,11 +29,21 @@ pub struct SwapStatus {
     pub bid_transaction_hash: Option<String>,
     pub payment_txid: Option<String>,
     pub payment_height: Option<u64>,
+    pub payment_relay_tip: Option<u64>,
+    pub payment_rebroadcast_daemon: Option<String>,
+    pub payment_rebroadcast_tip: Option<u64>,
     pub witness_path: Option<String>,
     pub witness_sha256: Option<String>,
     pub proof_request_id: Option<String>,
     pub evm_proof_path: Option<String>,
     pub settlement_transaction_hash: Option<String>,
+}
+
+struct PaymentRebroadcast<'a> {
+    state_key: &'a str,
+    txid: &'a str,
+    tx_blob: &'a str,
+    relay_tip: u64,
 }
 
 pub async fn check_preflight(
@@ -166,9 +178,13 @@ pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
         return Ok(confirmation_block);
     }
     let first = contract.latest_clock().await?;
-    ensure!(first.timestamp >= auction_end, "auction has not ended");
-    let anchor_number = first.number;
-    let anchor_hash = first.hash;
+    let anchor = contract.block_clock(first.number).await?;
+    ensure!(
+        anchor.timestamp >= auction_end,
+        "auction has not ended at the common Ethereum provider height"
+    );
+    let anchor_number = anchor.number;
+    let anchor_hash = anchor.hash;
     let confirmation_block = contract
         .wait_canonical_confirmations(anchor_number, anchor_hash)
         .await?;
@@ -197,12 +213,14 @@ pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
 }
 
 /// Create and sign one unrelayed Monero transaction. A durable
-/// `payment_preparing` marker is committed first; after an interrupted wallet
-/// call the solver refuses to create another payment automatically.
+/// `payment_preparing` marker is committed first. Re-running from that phase
+/// safely asks the official wallet to create a replacement because
+/// `do_not_relay = true` neither commits the lost transaction nor marks its
+/// selected outputs spent.
 pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<String> {
     confirm_award(config, swap_id).await?;
     let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
-    let (_daemons, wallet) = monero_clients(config)?;
+    let (daemons, wallet) = monero_clients(config)?;
     let mut store = StateStore::open(
         &config.storage.state_file,
         config.ethereum.chain_id,
@@ -222,8 +240,8 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
             .context("prepared payment state omitted txid");
     }
     ensure!(
-        phase == PaymentPhase::Awarded,
-        "payment creation is blocked in phase {phase:?}; if a previous wallet call was interrupted, reconcile it manually"
+        payment_preparation_is_retryable(phase),
+        "payment creation is allowed only after an award and before a payment is durably prepared"
     );
     let live = contract.live_swap(swap_id).await?;
     ensure_live_matches_snapshot(&live, store.state.record(&key)?.expect("swap record"))?;
@@ -238,6 +256,8 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
         live.best_solver == contract.signer_address()?,
         "solver is no longer the winner"
     );
+    let (current_monero_tip, _, _) = daemon_tip_quorum(config, &daemons).await?;
+    ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
     let amount = live.best_xmr_amount;
     let address =
         std::str::from_utf8(&live.recipient_address).context("recipient address is not UTF-8")?;
@@ -272,15 +292,27 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
     );
     let txid = parse_unprefixed_bytes32(&prepared.tx_hash, "wallet payment txid")?;
     ensure!(
+        transaction_blob_id(&prepared.tx_blob)? == txid,
+        "wallet raw transaction does not match its payment txid"
+    );
+    ensure!(
         !contract.transaction_used(txid).await?,
         "payment txid is already consumed on chain"
     );
     let record = store.state.record_mut(&key)?;
     record.payment_txid = Some(normalized_txid.clone());
     record.payment_tx_metadata = Some(prepared.tx_metadata);
+    record.payment_tx_blob = Some(prepared.tx_blob);
     record.advance(PaymentPhase::PaymentPrepared)?;
     store.save()?;
     Ok(normalized_txid)
+}
+
+fn payment_preparation_is_retryable(phase: PaymentPhase) -> bool {
+    matches!(
+        phase,
+        PaymentPhase::Awarded | PaymentPhase::PaymentPreparing
+    )
 }
 
 /// Relay the exact transaction saved by `prepare_payment`.
@@ -324,30 +356,11 @@ pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String>
         live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
         "live award amount differs from the prepared payment"
     );
-    // A future height floor is safe only if the signed transaction remains
-    // unrelayed until every trusted quorum respondent has reached the block
-    // immediately before that floor. Otherwise it could be mined too early and
-    // become permanently unusable for this intent.
-    loop {
-        let (lowest_tip, _, _) = daemon_tip_quorum(config, &daemons).await?;
-        let next_height = lowest_tip
-            .checked_add(1)
-            .context("Monero tip height overflow while awaiting payment floor")?;
-        if next_height >= live.min_payment_height {
-            break;
-        }
-        let clock = contract.latest_clock().await?;
-        ensure_deadline_reserve(
-            live.deadline_timestamp,
-            clock.timestamp,
-            config.policy.minimum_seconds_before_payment,
-            "wait for the Monero minimum payment height",
-        )?;
-        sleep(Duration::from_secs(config.monero.payment_poll_seconds)).await;
-    }
-    // The height wait can be long. Re-read both chains' binding state at the
-    // irreversible boundary so an EVM reorganization during the wait cannot
-    // cause payment under an unfinalized or changed award.
+    let (current_monero_tip, _, _) = daemon_tip_quorum(config, &daemons).await?;
+    ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
+    // Re-read the EVM binding state after the Monero quorum call and at the
+    // irreversible boundary so a reorganization cannot cause payment under an
+    // unfinalized or changed award.
     let live = contract.live_swap(swap_id).await?;
     ensure_live_matches_snapshot(&live, record)?;
     ensure!(
@@ -366,11 +379,22 @@ pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String>
         config.policy.minimum_seconds_before_payment,
         "relay the Monero payment",
     )?;
-    let metadata = record
-        .payment_tx_metadata
-        .as_deref()
+    if store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?
+        .payment_relay_tip
+        .is_none()
+    {
+        store.state.record_mut(&key)?.payment_relay_tip = Some(current_monero_tip);
+        store.save()?;
+    }
+    let metadata = store
+        .state
+        .record(&key)?
+        .and_then(|record| record.payment_tx_metadata.clone())
         .context("payment state omitted relay metadata")?;
-    match wallet.relay_transfer(metadata).await {
+    match wallet.relay_transfer(&metadata).await {
         Ok(relayed) => ensure!(
             format!("0x{}", relayed.to_ascii_lowercase()) == expected,
             "wallet relayed a different payment transaction"
@@ -438,6 +462,15 @@ pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> 
         .as_deref()
         .context("payment state omitted txid")?
         .trim_start_matches("0x");
+    let txid_owned = txid.to_owned();
+    let tx_blob = record
+        .payment_tx_blob
+        .clone()
+        .context("payment state omitted raw transaction")?;
+    let relay_tip = record
+        .payment_relay_tip
+        .context("payment state omitted relay tip")?;
+    let rebroadcast_daemons = monero_rebroadcast_clients(config)?;
     let live = contract.live_swap(swap_id).await?;
     ensure_live_matches_snapshot(&live, record)?;
     ensure!(
@@ -456,7 +489,7 @@ pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> 
         .context("post-payment time reserve overflow")?;
     let transfer = loop {
         let transfer = wallet
-            .transfer_by_txid(txid, config.monero.account_index)
+            .transfer_by_txid(&txid_owned, config.monero.account_index)
             .await?;
         ensure!(
             transfer.transfer_type == "out",
@@ -473,6 +506,19 @@ pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> 
         if transfer.confirmations >= 1 && transfer.height != 0 {
             break transfer;
         }
+        maybe_rebroadcast_payment(
+            config,
+            &daemons,
+            &rebroadcast_daemons,
+            &mut store,
+            PaymentRebroadcast {
+                state_key: &key,
+                txid: &txid_owned,
+                tx_blob: &tx_blob,
+                relay_tip,
+            },
+        )
+        .await?;
         let clock = contract.latest_clock().await?;
         ensure_deadline_reserve(
             live.deadline_timestamp,
@@ -498,7 +544,7 @@ pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> 
         "wallet history does not contain exactly the awarded destination and amount"
     );
     let daemon_tx = daemons[0]
-        .transactions(&[txid.to_owned()], true)
+        .transactions(std::slice::from_ref(&txid_owned), true)
         .await?
         .into_iter()
         .next()
@@ -712,6 +758,9 @@ pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
         bid_transaction_hash: record.bid_transaction_hash,
         payment_txid: record.payment_txid,
         payment_height: record.payment_height,
+        payment_relay_tip: record.payment_relay_tip,
+        payment_rebroadcast_daemon: record.payment_rebroadcast_daemon,
+        payment_rebroadcast_tip: record.payment_rebroadcast_tip,
         witness_path: record.witness_path.map(|path| path.display().to_string()),
         witness_sha256: record.witness_sha256,
         proof_request_id: record.proof_request_id,
@@ -738,6 +787,131 @@ pub fn monero_clients(config: &Config) -> Result<(Vec<MoneroDaemon>, MoneroWalle
     };
     let wallet = MoneroWallet::new(config.monero.wallet_rpc_url.clone(), credentials)?;
     Ok((daemons, wallet))
+}
+
+fn monero_rebroadcast_clients(config: &Config) -> Result<Vec<MoneroDaemon>> {
+    config
+        .monero
+        .rebroadcast_daemon_urls
+        .iter()
+        .cloned()
+        .map(MoneroDaemon::new)
+        .collect()
+}
+
+async fn maybe_rebroadcast_payment(
+    config: &Config,
+    trusted_daemons: &[MoneroDaemon],
+    rebroadcast_daemons: &[MoneroDaemon],
+    store: &mut StateStore,
+    payment: PaymentRebroadcast<'_>,
+) -> Result<()> {
+    let (current_tip, _, _) = daemon_tip_quorum(config, trusted_daemons).await?;
+    if !payment_rebroadcast_due(payment.relay_tip, current_tip)? {
+        return Ok(());
+    }
+    let record = store
+        .state
+        .record(payment.state_key)?
+        .context("swap has no local state")?;
+    if record.payment_rebroadcast_tip.is_some() {
+        return Ok(());
+    }
+
+    // Avoid propagating an already-included transaction when wallet refresh is
+    // merely behind the trusted primary daemon.
+    if let Ok(transactions) = trusted_daemons[0]
+        .transactions(&[payment.txid.to_owned()], true)
+        .await
+        && let Some(transaction) = transactions.into_iter().next()
+    {
+        ensure!(
+            !transaction.double_spend_seen,
+            "trusted Monero daemon marks the stalled payment double-spent"
+        );
+        if transaction.block_height != 0 && !transaction.in_pool {
+            return Ok(());
+        }
+    }
+
+    ensure!(
+        !rebroadcast_daemons.is_empty(),
+        "no Monero rebroadcast daemon is configured"
+    );
+    let selected = match record.payment_rebroadcast_daemon.as_deref() {
+        Some(recorded) => config
+            .monero
+            .rebroadcast_daemon_urls
+            .iter()
+            .position(|url| url.as_str() == recorded)
+            .context("recorded Monero rebroadcast daemon is absent from configuration")?,
+        None => {
+            let index = rebroadcast_daemon_index(payment.txid, rebroadcast_daemons.len())?;
+            store
+                .state
+                .record_mut(payment.state_key)?
+                .payment_rebroadcast_daemon = Some(
+                config.monero.rebroadcast_daemon_urls[index]
+                    .as_str()
+                    .to_owned(),
+            );
+            // Commit the endpoint choice before the network call. A retry can
+            // resend the same bytes to the same node without widening exposure.
+            store.save()?;
+            index
+        }
+    };
+    let daemon = rebroadcast_daemons
+        .get(selected)
+        .context("recorded Monero rebroadcast daemon is absent from configuration")?;
+    if let Err(rebroadcast_error) = daemon.send_raw_transaction(payment.tx_blob).await {
+        // An independently operated node will often have learned the original
+        // transaction through P2P already. Treat an error or lost response as
+        // success only when that same node can return the exact precommitted
+        // txid from its pool or chain view.
+        let observed = daemon
+            .transactions(&[payment.txid.to_owned()], true)
+            .await
+            .with_context(|| format!("remote Monero rebroadcast failed ({rebroadcast_error:#}) and the exact transaction is not visible there"))?
+            .into_iter()
+            .next()
+            .context("remote Monero daemon omitted the precommitted transaction")?;
+        ensure!(
+            observed.tx_hash.is_empty() || observed.tx_hash.eq_ignore_ascii_case(payment.txid),
+            "remote Monero daemon returned a different transaction after rebroadcast ambiguity"
+        );
+        ensure!(
+            observed.in_pool || observed.block_height != 0,
+            "remote Monero daemon has not accepted the precommitted transaction"
+        );
+        ensure!(
+            !observed.double_spend_seen,
+            "remote Monero daemon marks the precommitted transaction double-spent"
+        );
+    }
+    store
+        .state
+        .record_mut(payment.state_key)?
+        .payment_rebroadcast_tip = Some(current_tip);
+    store.save()
+}
+
+fn payment_rebroadcast_due(relay_tip: u64, current_tip: u64) -> Result<bool> {
+    Ok(current_tip
+        >= relay_tip
+            .checked_add(2)
+            .context("Monero rebroadcast height overflow")?)
+}
+
+fn rebroadcast_daemon_index(txid: &str, daemon_count: usize) -> Result<usize> {
+    ensure!(daemon_count != 0, "Monero rebroadcast daemon list is empty");
+    let txid = parse_unprefixed_bytes32(txid, "payment txid")?;
+    let selector = u64::from_le_bytes(
+        txid[..8]
+            .try_into()
+            .expect("eight-byte transaction selector"),
+    );
+    Ok((selector % u64::try_from(daemon_count)?) as usize)
 }
 
 pub fn parse_bytes32(value: &str, description: &str) -> Result<[u8; 32]> {
@@ -876,7 +1050,11 @@ fn ensure_deadline_reserve(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_bytes32, read_hex_file};
+    use super::{
+        parse_bytes32, payment_preparation_is_retryable, payment_rebroadcast_due, read_hex_file,
+        rebroadcast_daemon_index,
+    };
+    use crate::state::PaymentPhase;
 
     #[test]
     fn bytes32_is_exact_and_prefixed() {
@@ -899,5 +1077,34 @@ mod tests {
         );
         std::fs::write(&path, "0x123").unwrap();
         assert!(read_hex_file(&path, "proof").is_err());
+    }
+
+    #[test]
+    fn rebroadcast_occurs_at_exactly_two_observed_blocks() {
+        assert!(!payment_rebroadcast_due(100, 101).unwrap());
+        assert!(payment_rebroadcast_due(100, 102).unwrap());
+        assert!(payment_rebroadcast_due(100, 103).unwrap());
+        assert!(payment_rebroadcast_due(u64::MAX, u64::MAX).is_err());
+        assert_eq!(
+            rebroadcast_daemon_index(&format!("01{}", "00".repeat(31)), 3).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_unrelayed_payment_preparation_is_retryable() {
+        assert!(payment_preparation_is_retryable(PaymentPhase::Awarded));
+        assert!(payment_preparation_is_retryable(
+            PaymentPhase::PaymentPreparing
+        ));
+        assert!(!payment_preparation_is_retryable(
+            PaymentPhase::BidConfirmed
+        ));
+        assert!(!payment_preparation_is_retryable(
+            PaymentPhase::PaymentPrepared
+        ));
+        assert!(!payment_preparation_is_retryable(
+            PaymentPhase::PaymentRelayed
+        ));
     }
 }

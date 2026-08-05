@@ -2,6 +2,7 @@
 //! transaction broadcast.
 
 use std::{
+    fmt::Debug,
     str::FromStr as _,
     time::{Duration, Instant},
 };
@@ -17,7 +18,7 @@ use alloy::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 use url::Url;
@@ -85,7 +86,9 @@ pub struct Deployment {
     pub minimum_gas_before_refund: U256,
 }
 
-/// Latest EVM block clock observed by RPC.
+/// Conservative EVM clock across providers. `number` and `hash` identify the
+/// lowest common tip, while timestamp and base fee use the greatest safe value
+/// observed within the configured tip-skew bound.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainClock {
     pub number: u64,
@@ -191,7 +194,10 @@ impl EthereumRpc {
 /// Client bound to one configured chain and contract. The signer is loaded from
 /// an owner-only file and never sent to an RPC endpoint.
 pub struct ChainjumpContract {
-    rpc: EthereumRpc,
+    /// The first RPC owns nonce and broadcast duties. Every entry, including
+    /// the first, must agree on integrity-critical reads.
+    rpcs: Vec<EthereumRpc>,
+    maximum_provider_block_skew: u64,
     chain_id: u64,
     address: Address,
     signer: Option<PrivateKeySigner>,
@@ -210,26 +216,44 @@ pub struct ChainjumpContract {
 impl ChainjumpContract {
     /// Connect read-only or load the local signer for transaction commands.
     pub async fn connect(config: &EthereumConfig, load_signer: bool) -> Result<Self> {
-        let rpc = EthereumRpc::new(config.rpc_url.clone())?;
+        let rpcs = std::iter::once(&config.rpc_url)
+            .chain(config.secondary_rpc_urls.iter())
+            .cloned()
+            .map(EthereumRpc::new)
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            rpcs.len() >= 2,
+            "Ethereum provider agreement requires a primary and a secondary RPC"
+        );
         let address = Address::from_str(&config.contract_address)
             .context("parsing settlement contract address")?;
-        let chain_id = parse_quantity_u64(&rpc.request::<String>("eth_chainId", json!([])).await?)?;
-        ensure!(
-            chain_id == config.chain_id,
-            "Ethereum RPC is on chain {chain_id}, expected {}",
-            config.chain_id
-        );
-        let code: String = rpc
-            .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
-            .await?;
-        let code = decode_data(&code)?;
-        ensure!(!code.is_empty(), "settlement address has no contract code");
         let expected_code_hash = B256::from_str(&config.contract_code_keccak)
             .context("parsing configured contract code Keccak")?;
-        ensure!(
-            keccak256(&code) == expected_code_hash,
-            "settlement contract runtime hash is not approved"
-        );
+        for (index, rpc) in rpcs.iter().enumerate() {
+            let chain_id = parse_quantity_u64(
+                &rpc.request::<String>("eth_chainId", json!([]))
+                    .await
+                    .with_context(|| format!("checking Ethereum provider {index}"))?,
+            )?;
+            ensure!(
+                chain_id == config.chain_id,
+                "Ethereum provider {index} is on chain {chain_id}, expected {}",
+                config.chain_id
+            );
+            let code: String = rpc
+                .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+                .await
+                .with_context(|| format!("checking contract code through provider {index}"))?;
+            let code = decode_data(&code)?;
+            ensure!(
+                !code.is_empty(),
+                "settlement address has no contract code through provider {index}"
+            );
+            ensure!(
+                keccak256(&code) == expected_code_hash,
+                "settlement contract runtime hash is not approved through provider {index}"
+            );
+        }
         let signer = if load_signer {
             let key = read_secret_file(&config.signer_key_file)?;
             Some(PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")?)
@@ -237,8 +261,9 @@ impl ChainjumpContract {
             None
         };
         Ok(Self {
-            rpc,
-            chain_id,
+            rpcs,
+            maximum_provider_block_skew: config.maximum_provider_block_skew,
+            chain_id: config.chain_id,
             address,
             signer,
             bid_gas_limit: config.bid_gas_limit,
@@ -262,6 +287,51 @@ impl ChainjumpContract {
 
     pub const fn confirmations(&self) -> u64 {
         self.confirmations
+    }
+
+    fn primary_rpc(&self) -> &EthereumRpc {
+        &self.rpcs[0]
+    }
+
+    async fn request_all<T>(&self, method: &str, params: Value) -> Result<Vec<T>>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let mut requests = tokio::task::JoinSet::new();
+        for (index, rpc) in self.rpcs.iter().cloned().enumerate() {
+            let method = method.to_owned();
+            let params = params.clone();
+            requests.spawn(async move { (index, rpc.request::<T>(&method, params).await) });
+        }
+        let mut values = Vec::with_capacity(self.rpcs.len());
+        while let Some(result) = requests.join_next().await {
+            let (index, value) = result.context("joining Ethereum provider request")?;
+            values.push((
+                index,
+                value.with_context(|| format!("Ethereum provider {index} failed {method}"))?,
+            ));
+        }
+        values.sort_by_key(|(index, _)| *index);
+        ensure!(
+            values.len() == self.rpcs.len(),
+            "Ethereum provider response count mismatch"
+        );
+        Ok(values.into_iter().map(|(_, value)| value).collect())
+    }
+
+    async fn request_consensus<T>(&self, method: &str, params: Value) -> Result<T>
+    where
+        T: DeserializeOwned + Debug + PartialEq + Send + 'static,
+    {
+        let mut values = self.request_all::<T>(method, params).await?;
+        let first = values
+            .first()
+            .context("Ethereum provider set returned no response")?;
+        ensure!(
+            values.iter().skip(1).all(|value| value == first),
+            "Ethereum providers disagree on {method}"
+        );
+        Ok(values.remove(0))
     }
 
     pub async fn wait_until_block(&self, minimum: u64) -> Result<ChainClock> {
@@ -307,17 +377,65 @@ impl ChainjumpContract {
     }
 
     pub async fn latest_clock(&self) -> Result<ChainClock> {
-        let block: RpcBlock = self
-            .rpc
-            .request("eth_getBlockByNumber", json!(["latest", false]))
+        let blocks = self
+            .request_all::<RpcBlock>("eth_getBlockByNumber", json!(["latest", false]))
             .await?;
-        parse_clock(block, "latest")
+        let clocks = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(index, block)| parse_clock(block, &format!("provider {index} latest")))
+            .collect::<Result<Vec<_>>>()?;
+        let lowest = clocks
+            .iter()
+            .map(|clock| clock.number)
+            .min()
+            .context("Ethereum provider set returned no clock")?;
+        let highest = clocks
+            .iter()
+            .map(|clock| clock.number)
+            .max()
+            .context("Ethereum provider set returned no clock")?;
+        ensure!(
+            highest - lowest <= self.maximum_provider_block_skew,
+            "Ethereum provider tips disagree by more than the configured bound"
+        );
+        // Agreement on the lowest shared height prevents slightly skewed
+        // provider views from silently following different forks. Equal latest
+        // clocks already carry the same block identity and need no extra call.
+        let common = if clocks.len() > 1
+            && !(lowest == highest && clocks.iter().skip(1).all(|clock| clock == &clocks[0]))
+        {
+            self.block_clock(lowest).await?
+        } else {
+            clocks[0].clone()
+        };
+        let mut highest_clocks = clocks.iter().filter(|clock| clock.number == highest);
+        let selected = highest_clocks
+            .next()
+            .context("Ethereum provider set omitted its highest clock")?;
+        ensure!(
+            highest_clocks.all(|clock| clock == selected),
+            "Ethereum providers disagree on the highest observed block"
+        );
+        ensure!(
+            clocks
+                .iter()
+                .all(|clock| clock.number == highest || clock.timestamp <= selected.timestamp),
+            "Ethereum provider timestamps are not monotonic across the observed tip range"
+        );
+        let mut conservative = common;
+        conservative.timestamp = selected.timestamp;
+        conservative.base_fee_per_gas = clocks
+            .iter()
+            .map(|clock| clock.base_fee_per_gas)
+            .max()
+            .context("Ethereum provider set omitted base fee")?;
+        Ok(conservative)
     }
 
     pub async fn block_clock(&self, number: u64) -> Result<ChainClock> {
         let block: RpcBlock = self
-            .rpc
-            .request(
+            .request_consensus(
                 "eth_getBlockByNumber",
                 json!([format!("0x{number:x}"), false]),
             )
@@ -449,16 +567,14 @@ impl ChainjumpContract {
 
     pub async fn account_balance(&self, address: Address) -> Result<U256> {
         let value: String = self
-            .rpc
-            .request("eth_getBalance", json!([format!("{address:#x}"), "latest"]))
+            .request_consensus("eth_getBalance", json!([format!("{address:#x}"), "latest"]))
             .await?;
         parse_quantity_u256(&value)
     }
 
     pub async fn account_code(&self, address: Address) -> Result<Vec<u8>> {
         let value: String = self
-            .rpc
-            .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+            .request_consensus("eth_getCode", json!([format!("{address:#x}"), "latest"]))
             .await?;
         decode_data(&value)
     }
@@ -544,7 +660,7 @@ impl ChainjumpContract {
         .await
         .context("pre-broadcast eth_call simulation failed")?;
         let nonce_text: String = self
-            .rpc
+            .primary_rpc()
             .request(
                 "eth_getTransactionCount",
                 json!([format!("{:#x}", signer.address()), "pending"]),
@@ -578,7 +694,7 @@ impl ChainjumpContract {
     /// treated as success only when the node can retrieve the exact hash.
     pub async fn broadcast(&self, transaction: &SignedTransaction) -> Result<B256> {
         let result = self
-            .rpc
+            .primary_rpc()
             .request::<String>(
                 "eth_sendRawTransaction",
                 json!([format!("0x{}", hex::encode(&transaction.raw))]),
@@ -595,7 +711,7 @@ impl ChainjumpContract {
             }
             Err(error) => {
                 let known: Option<Value> = self
-                    .rpc
+                    .primary_rpc()
                     .request(
                         "eth_getTransactionByHash",
                         json!([format!("{:#x}", transaction.hash)]),
@@ -617,14 +733,24 @@ impl ChainjumpContract {
                 started.elapsed() < self.receipt_timeout,
                 "timed out waiting for EVM receipt"
             );
-            let receipt: Option<RpcReceipt> = self
-                .rpc
-                .request(
+            let receipts = self
+                .request_all::<Option<RpcReceipt>>(
                     "eth_getTransactionReceipt",
                     json!([format!("{transaction_hash:#x}")]),
                 )
                 .await?;
-            if let Some(receipt) = receipt {
+            if receipts.iter().any(Option::is_some) && receipts.iter().any(Option::is_none) {
+                sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            if let Some(receipt) = receipts.first().and_then(Option::as_ref) {
+                ensure!(
+                    receipts
+                        .iter()
+                        .skip(1)
+                        .all(|candidate| candidate.as_ref() == Some(receipt)),
+                    "Ethereum providers disagree on the transaction receipt"
+                );
                 let status = parse_quantity_u64(&receipt.status)?;
                 ensure!(status == 1, "EVM transaction reverted");
                 let block_number = parse_quantity_u64(&receipt.block_number)?;
@@ -641,16 +767,9 @@ impl ChainjumpContract {
                     .checked_add(self.confirmations - 1)
                     .context("EVM confirmation height overflow")?;
                 if clock.number >= required {
-                    let canonical: RpcBlock = self
-                        .rpc
-                        .request(
-                            "eth_getBlockByNumber",
-                            json!([format!("0x{block_number:x}"), false]),
-                        )
-                        .await?;
+                    let canonical = self.block_clock(block_number).await?;
                     ensure!(
-                        B256::from_str(&canonical.hash).context("parsing canonical block hash")?
-                            == block_hash,
+                        canonical.hash == block_hash,
                         "receipt block is no longer canonical"
                     );
                     return Ok(ConfirmedReceipt {
@@ -693,8 +812,7 @@ impl ChainjumpContract {
             transaction.insert("gas".into(), json!(format!("0x{gas_limit:x}")));
         }
         let output: String = self
-            .rpc
-            .request("eth_call", json!([Value::Object(transaction), "latest"]))
+            .request_consensus("eth_call", json!([Value::Object(transaction), "latest"]))
             .await?;
         decode_data(&output)
     }
@@ -722,7 +840,7 @@ struct RpcError {
     message: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq)]
 struct RpcBlock {
     number: String,
     timestamp: String,
@@ -731,7 +849,7 @@ struct RpcBlock {
     base_fee_per_gas: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct RpcReceipt {
     transaction_hash: String,
@@ -967,6 +1085,80 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn secondary_provider_disagreement_fails_closed() {
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["0xa", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb1)),
+        }]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["0xa", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb2)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        assert!(contract.block_clock(10).await.is_err());
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn latest_clock_uses_lowest_agreed_provider_height() {
+        let common_hash = B256::repeat_byte(0xb3);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(12, B256::repeat_byte(0xb4)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+        ]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        let clock = contract.latest_clock().await.unwrap();
+        assert_eq!(clock.number, 10);
+        assert_eq!(clock.hash, common_hash);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn secondary_receipt_disagreement_fails_closed() {
+        let transaction_hash = B256::repeat_byte(0xc1);
+        let receipt = |block_hash: B256| RpcExpectation {
+            method: "eth_getTransactionReceipt",
+            params: json!([format!("{transaction_hash:#x}")]),
+            result: json!({
+                "transactionHash": format!("{transaction_hash:#x}"),
+                "blockNumber": "0xa",
+                "blockHash": format!("{block_hash:#x}"),
+                "status": "0x1"
+            }),
+        };
+        let (primary_url, primary) = serve_rpc(vec![receipt(B256::repeat_byte(0xc2))]);
+        let (secondary_url, secondary) = serve_rpc(vec![receipt(B256::repeat_byte(0xc3))]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        assert!(contract.wait_confirmed(transaction_hash).await.is_err());
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
     struct RpcExpectation {
         method: &'static str,
         params: Value,
@@ -983,8 +1175,17 @@ mod tests {
     }
 
     fn test_contract(url: Url, confirmations: u64) -> ChainjumpContract {
+        test_contract_with_urls(vec![url], confirmations)
+    }
+
+    fn test_contract_with_urls(urls: Vec<Url>, confirmations: u64) -> ChainjumpContract {
         ChainjumpContract {
-            rpc: EthereumRpc::new(url).unwrap(),
+            rpcs: urls
+                .into_iter()
+                .map(EthereumRpc::new)
+                .collect::<Result<Vec<_>>>()
+                .unwrap(),
+            maximum_provider_block_skew: 2,
             chain_id: 1,
             address: Address::repeat_byte(0x88),
             signer: None,
@@ -997,7 +1198,7 @@ mod tests {
             expected_bond_bps: 1_000,
             expected_auction_seconds: 60,
             expected_minimum_settlement_window_seconds: 600,
-            expected_maximum_settlement_window_seconds: 3_600,
+            expected_maximum_settlement_window_seconds: 7_200,
         }
     }
 

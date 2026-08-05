@@ -44,7 +44,7 @@ contract SolverBlockchainTest is Test {
 
     function setUp() public {
         verifier = new StrictSolverVerifier(VKEY);
-        swap = new EthXmrIntentSwap(address(verifier), VKEY, 1000, 60, 600, 3600);
+        swap = new EthXmrIntentSwap(address(verifier), VKEY, 1000, 60, 600, 7200);
         vm.deal(USER, 100 ether);
         vm.deal(SOLVER, 100 ether);
     }
@@ -208,7 +208,7 @@ contract SolverBlockchainTest is Test {
         }
         vm.prank(USER);
         swapId = swap.createIntent{ value: 10 ether }(
-            recipient, 1_000_000_000_000, 4_000_001, 1, 1800
+            recipient, 1_000_000_000_000, 4_000_001, 1, 7200
         );
     }
 }

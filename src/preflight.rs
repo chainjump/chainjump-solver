@@ -6,6 +6,7 @@ use num_bigint::BigUint;
 use serde::Serialize;
 
 use crate::{
+    SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER, SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
     config::Config,
     ethereum::{ChainjumpContract, LiveSwap},
     monero::{AddressKind, validate_mainnet_address},
@@ -31,7 +32,6 @@ pub struct PreflightReport {
     pub monero_lowest_tip: u64,
     pub monero_highest_tip: u64,
     pub minimum_payment_height: u64,
-    pub minimum_height_wait_blocks: u64,
     pub network_difficulty: u128,
     pub required_difficulty: u128,
     pub viable_candidate_blocks: usize,
@@ -68,10 +68,8 @@ pub async fn preflight(
     let strategy = validate_settlement_strategy(
         config,
         &swap,
-        intent.auction_end,
-        intent.deadline,
+        intent.settlement_window,
         lowest_tip,
-        highest_tip,
         network_difficulty,
     )?;
 
@@ -129,7 +127,6 @@ pub async fn preflight(
         monero_lowest_tip: lowest_tip,
         monero_highest_tip: highest_tip,
         minimum_payment_height: swap.min_payment_height,
-        minimum_height_wait_blocks: strategy.minimum_height_wait_blocks,
         network_difficulty,
         required_difficulty: swap.randomx_difficulty,
         viable_candidate_blocks: strategy.timing.candidate_blocks,
@@ -144,6 +141,7 @@ struct ValidatedIntent {
     local_address_kind: AddressKind,
     auction_end: u64,
     deadline: u64,
+    settlement_window: u64,
     maximum_economic_bid: u64,
 }
 
@@ -158,6 +156,13 @@ fn validate_intent_policy(
     validate_live_terms(swap)?;
     let auction_end = u256_to_u64(swap.auction_end_timestamp, "auction timestamp")?;
     let deadline = u256_to_u64(swap.deadline_timestamp, "deadline timestamp")?;
+    let settlement_window = deadline
+        .checked_sub(auction_end)
+        .context("deadline precedes auction end")?;
+    ensure!(
+        settlement_window >= SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
+        "intent settlement window must be at least two hours (7200 seconds)"
+    );
     ensure!(evm_timestamp < auction_end, "auction is closed");
     ensure!(
         proposed_bid > swap.best_xmr_amount,
@@ -182,6 +187,7 @@ fn validate_intent_policy(
         local_address_kind,
         auction_end,
         deadline,
+        settlement_window,
         maximum_economic_bid,
     })
 }
@@ -333,33 +339,32 @@ fn maximum_economic_bid(config: &Config, principal: U256) -> Result<u64> {
         .min(config.policy.maximum_xmr_atomic))
 }
 
-fn minimum_height_timing(
-    config: &Config,
-    lowest_tip: u64,
-    highest_tip: u64,
+pub(crate) fn ensure_minimum_payment_height_is_relayable(
+    current_tip: u64,
     minimum_payment_height: u64,
 ) -> Result<u64> {
-    ensure!(lowest_tip <= highest_tip, "Monero tip range is inverted");
-    let highest_next_height = highest_tip
+    let next_height = current_tip
         .checked_add(1)
-        .context("Monero tip height overflow")?;
-    let lowest_next_height = lowest_tip
-        .checked_add(1)
-        .context("Monero tip height overflow")?;
-    if minimum_payment_height <= highest_next_height {
-        ensure!(
-            highest_next_height - minimum_payment_height
-                <= config.policy.maximum_min_height_lag_blocks,
-            "intent minimum payment height is stale"
-        );
-    } else {
-        ensure!(
-            minimum_payment_height - highest_next_height
-                <= config.policy.maximum_min_height_ahead_blocks,
-            "intent minimum payment height is too far ahead"
-        );
-    }
-    Ok(minimum_payment_height.saturating_sub(lowest_next_height))
+        .context("quorum-backed Monero tip height overflow")?;
+    ensure!(
+        minimum_payment_height <= next_height,
+        "intent minimum payment height exceeds the next block after the quorum-backed Monero tip"
+    );
+    Ok(next_height)
+}
+
+fn validate_minimum_payment_height(
+    config: &Config,
+    current_tip: u64,
+    minimum_payment_height: u64,
+) -> Result<()> {
+    let next_height =
+        ensure_minimum_payment_height_is_relayable(current_tip, minimum_payment_height)?;
+    ensure!(
+        next_height - minimum_payment_height <= config.policy.maximum_min_height_lag_blocks,
+        "intent minimum payment height is stale"
+    );
+    Ok(())
 }
 
 struct QualificationTiming {
@@ -369,34 +374,25 @@ struct QualificationTiming {
 
 struct SettlementStrategy {
     settlement_window: u64,
-    minimum_height_wait_blocks: u64,
     timing: QualificationTiming,
 }
 
 fn validate_settlement_strategy(
     config: &Config,
     swap: &LiveSwap,
-    auction_end: u64,
-    deadline: u64,
-    lowest_tip: u64,
-    highest_tip: u64,
+    settlement_window: u64,
+    current_tip: u64,
     network_difficulty: u128,
 ) -> Result<SettlementStrategy> {
-    let minimum_height_wait_blocks =
-        minimum_height_timing(config, lowest_tip, highest_tip, swap.min_payment_height)?;
-    let settlement_window = deadline
-        .checked_sub(auction_end)
-        .context("deadline precedes auction end")?;
+    validate_minimum_payment_height(config, current_tip, swap.min_payment_height)?;
     let timing = qualification_timing(
         config,
         settlement_window,
-        minimum_height_wait_blocks,
         network_difficulty,
         swap.randomx_difficulty,
     )?;
     Ok(SettlementStrategy {
         settlement_window,
-        minimum_height_wait_blocks,
         timing,
     })
 }
@@ -404,13 +400,22 @@ fn validate_settlement_strategy(
 fn qualification_timing(
     config: &Config,
     settlement_window: u64,
-    minimum_height_wait_blocks: u64,
     network_difficulty: u128,
     required_difficulty: u128,
 ) -> Result<QualificationTiming> {
     ensure!(
         network_difficulty != 0 && required_difficulty != 0,
         "difficulty must be nonzero"
+    );
+    ensure!(
+        settlement_window >= SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
+        "intent settlement window must be at least two hours (7200 seconds)"
+    );
+    let maximum_difficulty =
+        network_difficulty.saturating_mul(SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER);
+    ensure!(
+        required_difficulty <= maximum_difficulty,
+        "intent RandomX difficulty exceeds four times the quorum-backed network difficulty"
     );
     let award_finality = config
         .ethereum
@@ -421,12 +426,7 @@ fn qualification_timing(
         .checked_add(config.policy.minimum_seconds_before_payment)
         .context("award and payment-start timing reserve overflow")?;
     let reserved = award_finality
-        .checked_add(
-            minimum_height_wait_blocks
-                .checked_mul(config.monero.expected_block_seconds)
-                .context("minimum-height wait estimate overflow")?,
-        )
-        .and_then(|value| value.checked_add(config.monero.expected_block_seconds))
+        .checked_add(config.monero.expected_block_seconds)
         .and_then(|value| value.checked_add(config.policy.proof_latency_seconds))
         .and_then(|value| value.checked_add(config.policy.evm_submission_seconds))
         .and_then(|value| value.checked_add(config.policy.timing_safety_margin_seconds))
@@ -481,8 +481,8 @@ fn u256_to_u64(value: U256, description: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        maximum_economic_bid, minimum_height_timing, parse_wide_difficulty, qualification_timing,
-        validate_intent_policy, validate_settlement_strategy, validate_wallet_recipient,
+        maximum_economic_bid, parse_wide_difficulty, qualification_timing, validate_intent_policy,
+        validate_minimum_payment_height, validate_settlement_strategy, validate_wallet_recipient,
     };
     use crate::{Config, ethereum::LiveSwap, monero::AddressKind, rpc::WalletAddressValidation};
     use alloy::primitives::{Address, U256};
@@ -503,10 +503,10 @@ mod tests {
             eth_principal: U256::from(1_000_000_000_000_000_000u128),
             best_solver: Address::ZERO,
             best_xmr_amount: 99,
-            min_payment_height: 104,
+            min_payment_height: 101,
             randomx_difficulty: 1,
             auction_end_timestamp: U256::from(1_000),
-            deadline_timestamp: U256::from(4_600),
+            deadline_timestamp: U256::from(8_200),
         }
     }
 
@@ -629,17 +629,22 @@ mod tests {
             "minimum payment height is zero",
         );
 
-        swap.min_payment_height = 82;
+        swap.min_payment_height = 80;
         assert_error(
-            validate_settlement_strategy(&config, &swap, 1_000, 4_600, 100, 103, 1),
+            validate_settlement_strategy(&config, &swap, 7_200, 100, 1),
             "minimum payment height is stale",
         );
 
-        swap.min_payment_height = 115;
+        swap.min_payment_height = 102;
         assert_error(
-            validate_settlement_strategy(&config, &swap, 1_000, 4_600, 100, 103, 1),
-            "minimum payment height is too far ahead",
+            validate_settlement_strategy(&config, &swap, 7_200, 100, 1),
+            "exceeds the next block",
         );
+
+        swap.min_payment_height = 81;
+        validate_settlement_strategy(&config, &swap, 7_200, 100, 1).unwrap();
+        swap.min_payment_height = 101;
+        validate_settlement_strategy(&config, &swap, 7_200, 100, 1).unwrap();
     }
 
     #[test]
@@ -660,14 +665,30 @@ mod tests {
         );
 
         swap = live_swap();
+        swap.deadline_timestamp = U256::from(8_199);
         assert_error(
-            validate_settlement_strategy(&config, &swap, 1_000, 2_000, 100, 103, 1),
-            "settlement window does not cover configured",
+            validate_intent_policy(&config, &swap, 999, 100),
+            "at least two hours",
         );
 
-        swap.randomx_difficulty = 1_000_000;
+        swap = live_swap();
+        swap.randomx_difficulty = 400;
+        validate_settlement_strategy(&config, &swap, 7_200, 100, 100).unwrap();
+        swap.randomx_difficulty = 401;
         assert_error(
-            validate_settlement_strategy(&config, &swap, 1_000, 4_600, 100, 103, 1),
+            validate_settlement_strategy(&config, &swap, 7_200, 100, 100),
+            "exceeds four times",
+        );
+        swap.randomx_difficulty = u128::MAX;
+        validate_settlement_strategy(&config, &swap, 7_200, 100, u128::MAX).unwrap();
+
+        let mut strict_probability = config.clone();
+        strict_probability
+            .policy
+            .minimum_qualification_probability_ppm = 1_000_000;
+        swap.randomx_difficulty = 2;
+        assert_error(
+            validate_settlement_strategy(&strict_probability, &swap, 7_200, 100, 1),
             "qualification probability",
         );
     }
@@ -691,7 +712,7 @@ mod tests {
     fn qualification_caps_at_protocol_link_limit() {
         let mut config = config();
         config.policy.minimum_qualification_probability_ppm = 1;
-        let timing = qualification_timing(&config, 100_000, 0, 1, 1_000).unwrap();
+        let timing = qualification_timing(&config, 100_000, 1_000, 1_000).unwrap();
         assert_eq!(
             timing.candidate_blocks,
             chainjump_protocol::MAX_BLOCK_LINKS + 1
@@ -702,36 +723,34 @@ mod tests {
     fn network_difficulty_at_or_above_requirement_is_certain() {
         let mut config = config();
         config.policy.minimum_qualification_probability_ppm = 1_000_000;
-        let timing = qualification_timing(&config, 10_000, 0, 100, 100).unwrap();
+        let timing = qualification_timing(&config, 10_000, 100, 100).unwrap();
         assert_eq!(timing.probability_ppm, 1_000_000);
     }
 
     #[test]
     fn too_short_window_is_rejected() {
-        assert!(qualification_timing(&config(), 60, 0, 1, 1).is_err());
+        assert!(qualification_timing(&config(), 7_199, 1, 1).is_err());
+        assert!(qualification_timing(&config(), 7_200, 1, 1).is_ok());
     }
 
     #[test]
     fn payment_start_reserve_is_in_addition_to_award_finality() {
-        let config = config();
+        let mut config = config();
+        config.policy.minimum_seconds_before_payment = 8_000;
         let award_finality = config.ethereum.confirmations * config.ethereum.expected_block_seconds;
         let minimum = award_finality + config.policy.minimum_seconds_before_payment;
-        assert!(qualification_timing(&config, minimum - 1, 0, 1, 1).is_err());
-        assert!(qualification_timing(&config, minimum, 0, 1, 1).is_ok());
+        assert!(qualification_timing(&config, minimum - 1, 1, 1).is_err());
+        assert!(qualification_timing(&config, minimum, 1, 1).is_ok());
     }
 
     #[test]
-    fn ahead_height_wait_consumes_settlement_budget() {
-        assert!(qualification_timing(&config(), 3_600, 20, 1, 1).is_err());
-    }
-
-    #[test]
-    fn height_wait_uses_the_lowest_quorum_tip_but_staleness_uses_the_highest() {
+    fn minimum_height_may_equal_the_next_height_after_the_quorum_tip() {
         let config = config();
-        assert_eq!(minimum_height_timing(&config, 100, 103, 104).unwrap(), 3);
-        assert_eq!(minimum_height_timing(&config, 100, 103, 114).unwrap(), 13);
-        assert!(minimum_height_timing(&config, 100, 103, 115).is_err());
-        assert!(minimum_height_timing(&config, 100, 103, 83).is_err());
+        validate_minimum_payment_height(&config, 100, 101).unwrap();
+        validate_minimum_payment_height(&config, 100, 81).unwrap();
+        assert!(validate_minimum_payment_height(&config, 100, 102).is_err());
+        assert!(validate_minimum_payment_height(&config, 100, 80).is_err());
+        assert!(validate_minimum_payment_height(&config, u64::MAX, u64::MAX).is_err());
     }
 
     #[test]

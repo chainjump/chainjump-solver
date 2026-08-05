@@ -4,8 +4,9 @@
 
 1. Verify the sibling protocol revision and clean worktree.
 2. Reproduce or checksum the reviewed guest artifact.
-3. Confirm the Ethereum RPC chain ID, deployed runtime hash, contract address, and immutable getters
-   through a second provider. Every non-loopback RPC URL must use HTTPS.
+3. Confirm the configured primary and secondary Ethereum providers are independently operated. The
+   solver itself requires them to agree on chain ID, runtime hash, contract reads, canonical blocks,
+   simulations, and receipts. Every non-loopback RPC URL must use HTTPS.
 4. Confirm every Monero daemon is independently operated, mainnet, synchronized, and within the
    configured tip skew.
 5. Confirm wallet unlocked balance, bidder ETH balance, prover balance, fee caps, and deadlines.
@@ -26,39 +27,66 @@ observed -> bid_broadcast -> bid_confirmed -> awarded
   -> settlement_broadcast -> settled
 ```
 
-`payment_preparing` and `proof_submitting` are deliberate uncertainty barriers. They prevent a
-restart from interpreting an absent response as proof that the remote action never occurred.
+`payment_preparing` is a durable retry marker for an unrelayed wallet call. `proof_submitting` is an
+uncertainty barrier because a paid remote request may exist even when its response is lost.
 
 ## Award finality and reorganizations
 
 `confirm-award` records the number and hash of the canonical block first observed at or after the
 auction-end timestamp, waits until that exact block has the configured confirmation depth, and then
 checks the live winner and bid-time snapshot. Re-running it revalidates that anchor. The relay path
-does the same check immediately before sending the prepared Monero transaction, after any wait for
-`minPaymentHeight`.
+does the same check immediately before sending the prepared Monero transaction.
 
 If the anchor hash is no longer canonical, stop. Do not edit the state file or relay wallet metadata.
-Reconcile the old and new chains through independent Ethereum providers and treat the prepared
-transaction as unrelayed until reviewed. Changing the configured confirmation count during an active
-swap is also rejected because it would change the recorded finality policy.
+Reconcile the old and new chains through independent Ethereum providers. Changing the configured
+confirmation count during an active swap is also rejected because it would change the recorded
+finality policy.
 
 ## Interrupted payment creation
 
-Do not delete or edit state first. Inspect the dedicated wallet's outgoing and pending transaction
-history, wallet logs, input lock state, and any captured RPC response. If a signed unrelayed
-transaction and relay metadata can be recovered, have a reviewer verify its txid, one destination,
-amount, `unlock_time`, and swap before adopting it through a reviewed state-recovery procedure. If
-it cannot be recovered, explicitly document why creating a replacement cannot cause both
-transactions to be relayed.
+Do not delete or edit state. Re-run the normal preparation command:
 
-There is intentionally no automatic reset command.
+```bash
+chainjump-solver --config config/solver.toml \
+  prepare-payment "$SWAP_ID"
+```
 
-## Future minimum payment height
+The solver recognizes `payment_preparing`, repeats every live award, deadline, height, fee, txid,
+and raw-byte check, and asks the official wallet to construct a replacement with
+`do_not_relay = true`. The original call did not invoke the wallet commit path, so it was not
+broadcast, was not entered into unconfirmed wallet history, and did not mark its selected outputs
+spent. If its response was lost, no retained transaction exists to relay.
 
-It is safe to prepare an unrelayed transaction while the height floor is in the future. The relay
-command then polls synchronized mainnet daemons, verifies a common block and difficulty quorum, and
-uses the lowest trusted tip. It relays only when `lowest_tip + 1 >= minPaymentHeight`, checking the
-EVM deadline on every poll. Do not bypass this wait by relaying wallet metadata manually.
+The replacement need not have the same inputs, decoys, fee, or txid. The solver durably records the
+successful response before `relay-payment` can use it. Once relay may have started, recovery never
+constructs a replacement: it checks the stored txid and resends only the stored transaction bytes.
+
+## Stalled payment propagation
+
+`relay-payment` records the quorum-backed common Monero tip before its first wallet relay attempt.
+While `confirm-payment` waits, it rechecks the trusted daemon quorum. At the first poll where the
+transaction is still not included and the common tip is at least two blocks beyond that recorded
+tip, the solver:
+
+1. checks the trusted primary once more for inclusion;
+2. deterministically selects one URL from `monero.rebroadcast_daemon_urls` using the txid;
+3. persists that exact URL before making the request; and
+4. sends the stored `tx_blob` to that daemon's official `send_raw_transaction` endpoint with daemon
+   sanity checks enabled.
+
+It never constructs, signs, fee-bumps, or sends a different transaction. It never selects a second
+node after a restart. An ambiguous response is accepted only if the selected node subsequently
+returns the exact precommitted txid from its pool or chain. Once acceptance is durably recorded, the
+attempt is not repeated; a crash before that record may resend the same bytes to the same node.
+These propagation-only nodes do not vote on tips, blocks, transaction contents, or difficulty.
+
+## Minimum payment height
+
+Preflight accepts `minPaymentHeight` only when it is no greater than `common_tip + 1` and no more
+stale than the configured lag bound. A payment can be included at exactly `tip + 1`, so this boundary
+does not require waiting. Preparation and relay repeat the check. There is no wait or retry path for
+anything higher: reject the intent before bidding. If this check fails after an award, stop and
+reconcile daemon state or a possible Monero reorganization; do not relay wallet metadata manually.
 
 ## Interrupted proof submission
 

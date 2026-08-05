@@ -1,12 +1,14 @@
 [ethereum]
 rpc_url = "https://ethereum.example.invalid"
+secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
+maximum_provider_block_skew = 2
 chain_id = 1
 contract_address = "0x1111111111111111111111111111111111111111"
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
 expected_bond_bps = 1000
 expected_auction_seconds = 60
 expected_minimum_settlement_window_seconds = 600
-expected_maximum_settlement_window_seconds = 3600
+expected_maximum_settlement_window_seconds = 7200
 signer_key_file = "state/ethereum.key"
 confirmations = 12
 expected_block_seconds = 12
@@ -21,6 +23,10 @@ daemon_urls = [
   "https://monero-a.example.invalid",
   "https://monero-b.example.invalid",
   "https://monero-c.example.invalid",
+]
+rebroadcast_daemon_urls = [
+  "https://monero-relay-a.example.invalid",
+  "https://monero-relay-b.example.invalid",
 ]
 minimum_daemon_responses = 2
 maximum_tip_skew_blocks = 3
@@ -42,7 +48,6 @@ minimum_profit_wei = 10000000000000000
 estimated_proof_cost_wei = 10000000000000000
 estimated_evm_cost_wei = 230000000000000000
 maximum_min_height_lag_blocks = 20
-maximum_min_height_ahead_blocks = 10
 minimum_qualification_probability_ppm = 950000
 proof_latency_seconds = 900
 evm_submission_seconds = 300

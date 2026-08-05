@@ -323,6 +323,42 @@ impl MoneroDaemon {
         );
         Ok(result.txs)
     }
+
+    /// Ask this daemon to propagate an already-signed transaction. The daemon
+    /// performs its normal transaction and sanity checks; it never contributes
+    /// trusted chain data merely because it accepted these bytes.
+    pub async fn send_raw_transaction(&self, tx_blob: &str) -> Result<()> {
+        ensure!(is_hex_blob(tx_blob), "raw Monero transaction is malformed");
+        let result: SendRawTransactionResult = self
+            .http
+            .endpoint(
+                "send_raw_transaction",
+                &json!({
+                    "tx_as_hex": tx_blob,
+                    "do_not_relay": false,
+                    "do_sanity_checks": true,
+                }),
+            )
+            .await?;
+        validate_status(&result.status, result.untrusted)?;
+        ensure!(
+            !result.double_spend
+                && !result.fee_too_low
+                && !result.invalid_input
+                && !result.invalid_output
+                && !result.low_mixin
+                && !result.nonzero_unlock_time
+                && !result.not_relayed
+                && !result.overspend
+                && !result.sanity_check_failed
+                && !result.too_big
+                && !result.too_few_outputs
+                && !result.tx_extra_too_big,
+            "remote Monero daemon rejected transaction propagation: {}",
+            result.reason
+        );
+        Ok(())
+    }
 }
 
 /// Monero wallet endpoint.
@@ -381,7 +417,7 @@ impl MoneroWallet {
                     "ring_size": 16,
                     "unlock_time": 0,
                     "get_tx_key": false,
-                    "get_tx_hex": false,
+                    "get_tx_hex": true,
                     "get_tx_metadata": true,
                     "do_not_relay": true,
                 }),
@@ -394,6 +430,10 @@ impl MoneroWallet {
         ensure!(
             is_hex_blob(&transfer.tx_metadata),
             "wallet omitted or malformed relay metadata"
+        );
+        ensure!(
+            is_hex_blob(&transfer.tx_blob),
+            "wallet omitted or malformed raw transaction"
         );
         ensure!(
             transfer.amount == request.amount,
@@ -556,6 +596,7 @@ pub struct PreparedTransfer {
     pub fee: u64,
     pub tx_hash: String,
     pub tx_metadata: String,
+    pub tx_blob: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -624,6 +665,39 @@ struct GetTransactionsResult {
 }
 
 #[derive(Deserialize)]
+struct SendRawTransactionResult {
+    status: String,
+    #[serde(default)]
+    untrusted: bool,
+    #[serde(default)]
+    double_spend: bool,
+    #[serde(default)]
+    fee_too_low: bool,
+    #[serde(default)]
+    invalid_input: bool,
+    #[serde(default)]
+    invalid_output: bool,
+    #[serde(default)]
+    low_mixin: bool,
+    #[serde(default)]
+    nonzero_unlock_time: bool,
+    #[serde(default)]
+    not_relayed: bool,
+    #[serde(default)]
+    overspend: bool,
+    #[serde(default)]
+    sanity_check_failed: bool,
+    #[serde(default)]
+    too_big: bool,
+    #[serde(default)]
+    too_few_outputs: bool,
+    #[serde(default)]
+    tx_extra_too_big: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize)]
 struct RelayTransfer {
     tx_hash: String,
 }
@@ -685,7 +759,7 @@ fn bounded_body(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpJsonClient, MoneroDaemon, endpoint, is_hash};
+    use super::{HttpJsonClient, MoneroDaemon, MoneroWallet, TransferRequest, endpoint, is_hash};
     use serde_json::{Value, json};
     use std::{
         io::{Read as _, Write as _},
@@ -771,6 +845,62 @@ mod tests {
             .to_string()
         });
         assert!(MoneroDaemon::new(url).unwrap().info().await.is_err());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_preparation_requests_and_retains_exact_raw_transaction() {
+        let (url, server) = serve_once(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "transfer");
+            assert_eq!(body["params"]["get_tx_hex"], true);
+            assert_eq!(body["params"]["get_tx_metadata"], true);
+            assert_eq!(body["params"]["do_not_relay"], true);
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "amount": 42,
+                    "fee": 3,
+                    "tx_hash": "11".repeat(32),
+                    "tx_metadata": "aabb",
+                    "tx_blob": "ccdd"
+                }
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let prepared = wallet
+            .prepare_transfer(&TransferRequest {
+                address: &"4".repeat(95),
+                amount: 42,
+                account_index: 0,
+                subaddress_indices: &[],
+                priority: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(prepared.tx_blob, "ccdd");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_transaction_rebroadcast_uses_daemon_sanity_checks() {
+        let (url, server) = serve_once(|request| {
+            assert!(request.starts_with("POST /proxy/send_raw_transaction HTTP/1.1\r\n"));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["tx_as_hex"], "aabb");
+            assert_eq!(body["do_not_relay"], false);
+            assert_eq!(body["do_sanity_checks"], true);
+            json!({"status": "OK", "untrusted": false}).to_string()
+        });
+        MoneroDaemon::new(url)
+            .unwrap()
+            .send_raw_transaction("aabb")
+            .await
+            .unwrap();
         server.join().unwrap();
     }
 

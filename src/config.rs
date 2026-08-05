@@ -28,7 +28,12 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EthereumConfig {
+    /// Primary endpoint used for nonce reads and raw transaction broadcast.
     pub rpc_url: Url,
+    /// Independent read endpoints which must agree with the primary before
+    /// the solver trusts contract state or canonical block identities.
+    pub secondary_rpc_urls: Vec<Url>,
+    pub maximum_provider_block_skew: u64,
     pub chain_id: u64,
     pub contract_address: String,
     pub contract_code_keccak: String,
@@ -53,6 +58,9 @@ pub struct MoneroConfig {
     /// The first endpoint is the fully synced primary used for block and
     /// transaction bodies. All endpoints vote on tips and block identities.
     pub daemon_urls: Vec<Url>,
+    /// Untrusted propagation-only nodes. These never contribute chain data or
+    /// quorum votes and receive only an already-relayed raw transaction.
+    pub rebroadcast_daemon_urls: Vec<Url>,
     pub minimum_daemon_responses: usize,
     pub maximum_tip_skew_blocks: u64,
     pub wallet_rpc_url: Url,
@@ -79,7 +87,6 @@ pub struct PolicyConfig {
     pub estimated_proof_cost_wei: u128,
     pub estimated_evm_cost_wei: u128,
     pub maximum_min_height_lag_blocks: u64,
-    pub maximum_min_height_ahead_blocks: u64,
     /// Required chance, in parts per million, of seeing a qualifying block
     /// within the usable link/time budget under the honest-chain model.
     pub minimum_qualification_probability_ppm: u32,
@@ -129,6 +136,24 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         validate_sensitive_rpc_url(&self.ethereum.rpc_url, "Ethereum RPC")?;
         ensure!(
+            !self.ethereum.secondary_rpc_urls.is_empty(),
+            "at least one independent secondary Ethereum RPC is required"
+        );
+        for url in &self.ethereum.secondary_rpc_urls {
+            validate_sensitive_rpc_url(url, "secondary Ethereum RPC")?;
+        }
+        let ethereum_rpcs: HashSet<_> = std::iter::once(&self.ethereum.rpc_url)
+            .chain(self.ethereum.secondary_rpc_urls.iter())
+            .collect();
+        ensure!(
+            ethereum_rpcs.len() == self.ethereum.secondary_rpc_urls.len() + 1,
+            "primary and secondary Ethereum RPC URLs must be distinct"
+        );
+        ensure!(
+            (1..=4).contains(&self.ethereum.maximum_provider_block_skew),
+            "maximum Ethereum provider block skew must be within 1..=4"
+        );
+        ensure!(
             self.ethereum.chain_id == 1,
             "production solver supports Ethereum mainnet only"
         );
@@ -153,6 +178,11 @@ impl Config {
                 && self.ethereum.expected_minimum_settlement_window_seconds
                     <= self.ethereum.expected_maximum_settlement_window_seconds,
             "expected settlement window bounds are invalid"
+        );
+        ensure!(
+            u64::from(self.ethereum.expected_maximum_settlement_window_seconds)
+                >= crate::SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
+            "expected contract maximum settlement window must permit the solver's two-hour floor"
         );
         ensure!(
             self.ethereum.confirmations != 0,
@@ -219,6 +249,30 @@ impl Config {
         ensure!(
             distinct_daemons.len() == self.monero.daemon_urls.len(),
             "Monero daemon URLs must be distinct"
+        );
+        ensure!(
+            !self.monero.rebroadcast_daemon_urls.is_empty(),
+            "at least one remote Monero rebroadcast daemon is required"
+        );
+        for url in &self.monero.rebroadcast_daemon_urls {
+            ensure!(
+                url.scheme() == "https",
+                "remote Monero rebroadcast daemons must use HTTPS"
+            );
+            validate_sensitive_rpc_url(url, "Monero rebroadcast daemon RPC")?;
+        }
+        let distinct_rebroadcast_daemons: HashSet<_> =
+            self.monero.rebroadcast_daemon_urls.iter().collect();
+        ensure!(
+            distinct_rebroadcast_daemons.len() == self.monero.rebroadcast_daemon_urls.len(),
+            "Monero rebroadcast daemon URLs must be distinct"
+        );
+        ensure!(
+            self.monero
+                .rebroadcast_daemon_urls
+                .iter()
+                .all(|url| !distinct_daemons.contains(url)),
+            "Monero rebroadcast daemons must be separate from trusted quorum daemons"
         );
         validate_sensitive_rpc_url(&self.monero.wallet_rpc_url, "Monero wallet RPC")?;
         match (
@@ -476,11 +530,19 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
+        config.ethereum.secondary_rpc_urls[0] = "http://192.0.2.2:8545".parse().unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
         config.monero.daemon_urls[0] = "http://192.0.2.1:18081".parse().unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
         config.monero.wallet_rpc_url = "http://192.0.2.1:18083".parse().unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.rebroadcast_daemon_urls[0] = "http://192.0.2.3:18081".parse().unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -508,13 +570,43 @@ mod tests {
     }
 
     #[test]
+    fn requires_distinct_secondary_ethereum_provider() {
+        let mut config = valid_config();
+        config.ethereum.secondary_rpc_urls.clear();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.secondary_rpc_urls[0] = config.ethereum.rpc_url.clone();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.maximum_provider_block_skew = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn rejects_duplicate_daemons_and_underreserved_timing() {
         let mut config = valid_config();
         config.monero.daemon_urls[1] = config.monero.daemon_urls[0].clone();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
+        config.monero.rebroadcast_daemon_urls[0] = config.monero.daemon_urls[0].clone();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.rebroadcast_daemon_urls.clear();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
         config.policy.minimum_seconds_before_payment = 1;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_contract_window_cap_below_solver_floor() {
+        let mut config = valid_config();
+        config.ethereum.expected_maximum_settlement_window_seconds = 7_199;
         assert!(config.validate().is_err());
     }
 

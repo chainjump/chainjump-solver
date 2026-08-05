@@ -16,9 +16,13 @@ is recorded in [docs/SPEC_TRACEABILITY.md](docs/SPEC_TRACEABILITY.md).
 The solver is fail-closed around money-moving actions:
 
 - a signed EVM transaction is stored before it is broadcast, so retries resend the same bytes;
-- Monero payment creation and paid proof submission receive durable pre-commit markers, so an
-  interrupted response never causes an automatic duplicate payment or proof request;
-- the Monero transaction is created with `do_not_relay`, persisted, and relayed separately;
+- integrity-critical Ethereum reads and confirmed receipts must agree across the primary and at
+  least one independently operated secondary provider;
+- Monero payment creation and paid proof submission receive durable pre-commit markers; an
+  interrupted unrelayed wallet call is safely retried, while an ambiguous paid proof request is
+  never duplicated;
+- the Monero transaction is created with `do_not_relay`; its official-wallet metadata and exact raw
+  bytes are persisted separately, and the raw bytes must derive the wallet-returned txid;
 - downloaded proofs are checked against the exact 320-byte journal and verified locally before
   settlement; and
 - the configured Ethereum chain, runtime code hash, gateway, guest vkey, verifier selector, and
@@ -49,13 +53,15 @@ release against an uncommitted or different protocol checkout.
 - the pinned `chainjump` repository as a sibling;
 - one fully synchronized, non-bootstrap Monero mainnet daemon as the primary data source;
 - at least one additional independently operated Monero mainnet daemon for quorum checks;
+- one primary and at least one independently operated Ethereum mainnet RPC provider;
+- one or more HTTPS Monero propagation-only nodes, separate from the trusted quorum daemons;
 - `monero-wallet-rpc` bound to loopback or protected by TLS, with an unlocked solver wallet; and
 - authenticated or otherwise access-controlled RPC services; every non-loopback Ethereum, Monero,
   wallet, and prover endpoint must use HTTPS.
 
 Monero wallet RPC supports the `transfer`, `relay_tx`, `get_tx_proof`, `validate_address`, and
 `get_transfer_by_txid` calls used here. The daemon must support `get_block`,
-`get_block_header_by_height`, `get_info`, and `get_transactions`. The solver requests
+`get_block_header_by_height`, `get_info`, `get_transactions`, and `send_raw_transaction`. The solver requests
 `prune=true, split=true` for the payment representation and `false, false` for the complete miner
 transaction. See the
 [official wallet RPC](https://docs.getmonero.org/rpc-library/wallet-rpc/) and
@@ -89,6 +95,13 @@ Validate local configuration without network access:
 cargo run --locked -- --config config/solver.toml check-config
 ```
 
+`ethereum.secondary_rpc_urls` is mandatory. Contract calls, canonical block identities, account
+reads, simulations, and receipts fail closed on disagreement. Only the primary `rpc_url` is used
+for pending nonce selection and raw EVM transaction broadcast. Confirmation depth uses the lowest
+agreed provider height; deadline and fee checks use the greatest observed timestamp and base fee.
+`monero.rebroadcast_daemon_urls` contains propagation-only nodes: they never contribute trusted
+chain data or quorum votes.
+
 ## Safe workflow
 
 Every swap ID and transaction ID is a `0x`-prefixed 32-byte value.
@@ -121,12 +134,31 @@ cargo run --release --locked -- --config config/solver.toml \
 
 `confirm-award` persists the exact auction-closed block number and hash, waits for the configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor
-is checked again immediately before `relay-payment` sends XMR, including after any wait for a future
-minimum payment height. A deep EVM reorganization therefore fails closed before payment.
+is checked again immediately before `relay-payment` sends XMR. A deep EVM reorganization therefore
+fails closed before payment.
 
-`relay-payment` automatically waits, with daemon quorum and repeated deadline checks, if the
-intent's minimum payment height is still in the future. It never relays a prepared transaction
-while the next possible quorum-backed block is below that floor.
+The solver accepts `minPaymentHeight` through the next block after the current quorum-backed Monero
+tip. Thus `tip + 1` is immediately relayable, while `tip + 2` is rejected rather than waited on.
+Payment preparation and relay repeat that check. Under normal conditions, run `prepare-payment` and
+`relay-payment` back-to-back.
+
+If `prepare-payment` is interrupted, run the same command again:
+
+```bash
+cargo run --release --locked -- --config config/solver.toml \
+  prepare-payment "$SWAP_ID"
+```
+
+From `payment_preparing`, the solver revalidates the award and asks the official wallet to construct
+a new unrelayed transaction. With `do_not_relay = true`, ordinary `monero-wallet-rpc` does not call
+its commit path, broadcast the lost transaction, add it to wallet history, or mark selected outputs
+spent. The replacement may have a different txid, inputs, and decoys; only the newly returned and
+durably stored transaction can proceed to relay.
+
+If a relayed payment is still not included after two quorum-observed Monero blocks,
+`confirm-payment` propagates the stored raw bytes to one deterministic node from
+`rebroadcast_daemon_urls`. The selected URL is durably fixed before the call; retries may resend to
+that node after an ambiguous result but never widen the set of nodes receiving the payment.
 
 At this point no proof request has been made. Review the deadline, witness digest, requester
 balance, and request cap before invoking the separate paid client:
@@ -160,7 +192,9 @@ Before every bid, the implementation checks:
 
 - exact fixed-guest mainnet address decoding, checksum, curve points, and wallet-RPC agreement;
 - synchronized, non-bootstrap daemon quorum and bounded tip disagreement;
-- signed height staleness/ahead limits;
+- a non-stale `minPaymentHeight` no greater than the current common Monero tip plus one;
+- a settlement window of at least 7,200 seconds and intent difficulty no greater than four times
+  quorum-backed network difficulty;
 - unlocked wallet balance, XMR and bond exposure caps, fee reserve, configured XMR cost, fixed
   costs, and minimum profit;
 - exact checked bond-floor arithmetic and bidder ETH balance;

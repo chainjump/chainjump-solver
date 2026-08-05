@@ -20,14 +20,22 @@ advisory lock serializes processes that share the file.
 - Auction finality is bound to the exact number and hash of an auction-closed canonical block. Its
   configured confirmation depth and live award are rechecked immediately before Monero relay, so a
   deep EVM reorganization fails before the irreversible payment.
-- The wallet call is preceded by `payment_preparing`. If the process loses the response, it refuses
-  to create another transaction automatically. Determine whether the wallet created a transaction
-  before taking any recovery action.
+- Integrity-critical Ethereum reads, simulations, canonical block hashes, and confirmed receipts
+  must agree between the primary and every configured independent secondary provider. Only nonce
+  selection and raw transaction broadcast are primary-provider operations. Confirmation depth uses
+  the lowest agreed provider height, while deadline and fee decisions use the greatest observed
+  timestamp and base fee within the configured skew bound.
+- The wallet call is preceded by `payment_preparing`. Because it uses `do_not_relay = true`, the
+  official wallet does not commit or broadcast the temporary transaction and does not mark its
+  selected outputs spent. If the response is lost, re-running preparation revalidates every live
+  boundary and safely constructs a replacement. After a response is durably stored, relay and
+  propagation use only those exact bytes.
 - The prover call is preceded by `proof_submitting`. If the response is lost, recover the existing
   request ID from requester history and adopt it. Never guess that a request failed.
 
-Replacement transactions are intentionally not automated. Resolve a stuck EVM nonce deliberately;
-changing fee fields changes the signed transaction hash and must be recorded as an audited recovery.
+Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
+deliberately; changing fee fields changes the signed transaction hash and must be recorded as an
+audited recovery.
 
 ## Secrets and RPC isolation
 
@@ -45,6 +53,11 @@ The private witness is sent to the remote prover and may be retained there. It c
 transaction representation, payment proof tuple, block paths/blobs, and RandomX key. It does not
 contain the Monero transaction secret key. Settlement publishes the txid and links the EVM swap to
 the Monero payment.
+
+The raw payment transaction is sent to one configured propagation-only Monero node if it remains
+unconfirmed for two quorum-observed blocks. That node learns the same transaction already sent to
+the wallet's daemon. Its URL is persisted before transmission and it never participates in tip,
+block, difficulty, or transaction-data quorum decisions.
 
 ## Deployment binding
 
@@ -75,9 +88,10 @@ RandomX; no host-provided PoW result enters the witness.
 The solver intentionally uses one distinct Monero transaction per swap. It creates one requested
 destination; ordinary wallet change is permitted. It requires one-block inclusion, matching wallet
 and daemon height, no observed double spend, and the signed height floor before witness generation.
-If that height floor is in the future, relay remains blocked until the next possible height from
-the lowest trusted quorum tip reaches it. Wallet history must later report exactly the awarded
-single destination and amount.
+Preflight accepts a height floor through `common_tip + 1`, the earliest possible height for the new
+payment, and rejects anything higher. Payment preparation and relay repeat the same rejection and
+never wait for a later floor. Wallet history must later report exactly the awarded single
+destination and amount.
 
 ## Dependency advisories
 

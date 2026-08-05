@@ -41,9 +41,12 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.
 - After deployment, record the transaction/block, address, every immutable getter, runtime bytes,
   and runtime Keccak-256 from at least two trusted Ethereum providers.
+- Configure a distinct primary Ethereum RPC and at least one independent secondary, then prove that
+  divergent contract results, block hashes, and receipts fail closed within the allowed tip skew.
 - Put that exact address, runtime hash, bond rate, auction duration, and settlement-window bounds in
   solver configuration. `check-config` validates syntax; `preflight` validates live bytecode and
-  getters.
+  getters. The deployed maximum settlement window must permit at least 7,200 seconds or solver
+  configuration is rejected.
 - Repeat the current proof's read-only gateway and production-settlement calls against the deployed
   environment. Do not publish the private witness.
 
@@ -54,11 +57,13 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 - Operate a fully synchronized primary Monero mainnet daemon plus independently operated quorum
   endpoints. Keep plain HTTP strictly on loopback; require validated TLS for every remote Ethereum,
   Monero daemon/wallet, and prover RPC, and authenticate private services.
+- Configure separately operated HTTPS Monero rebroadcast nodes that are not trusted quorum members;
+  review the privacy disclosure for sending a stalled raw transaction to one selected node.
 - Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request.
 - Review `maximum_xmr_atomic`, `maximum_bond_wei`, price conversion, fee/proof/EVM reserves,
   qualification probability, confirmation depths, and all timeouts as explicit loss limits.
-- Rehearse bid replacement, future-height waiting, wallet/prover ambiguous responses, EVM nonce
+- Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous responses, EVM nonce
   ambiguity, reorg rejection, deadline loss, backup restoration, and operator handoff without real
   funds.
 

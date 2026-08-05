@@ -509,7 +509,46 @@ pub fn decode_out_proof(text: &str, additional_key_count: usize) -> Result<Vec<O
 /// Split the daemon's canonical pruned transaction at the exact prefix/base
 /// boundary used by the guest.
 pub fn split_pruned_transaction(encoded_hex: &str) -> Result<(Vec<u8>, Vec<u8>, usize, usize)> {
-    let bytes = decode_hex_nonempty(encoded_hex, "pruned transaction")?;
+    let TransactionParts {
+        prefix,
+        base,
+        prunable,
+        output_count,
+        additional_count,
+    } = split_transaction_parts(encoded_hex, "pruned transaction")?;
+    ensure!(
+        prunable.is_empty(),
+        "pruned transaction contains trailing data"
+    );
+    Ok((prefix, base, output_count, additional_count))
+}
+
+/// Derive the consensus transaction ID from exact full v2 transaction bytes.
+/// This binds wallet-returned raw bytes to the precommitted txid before those
+/// bytes may be propagated through a second daemon.
+pub fn transaction_blob_id(encoded_hex: &str) -> Result<[u8; 32]> {
+    let parts = split_transaction_parts(encoded_hex, "full transaction")?;
+    ensure!(
+        !parts.prunable.is_empty(),
+        "full transaction omitted RingCT prunable data"
+    );
+    Ok(pruned_transaction_id(
+        &parts.prefix,
+        &parts.base,
+        cn_fast_hash(&parts.prunable),
+    ))
+}
+
+struct TransactionParts {
+    prefix: Vec<u8>,
+    base: Vec<u8>,
+    prunable: Vec<u8>,
+    output_count: usize,
+    additional_count: usize,
+}
+
+fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<TransactionParts> {
+    let bytes = decode_hex_nonempty(encoded_hex, description)?;
     let mut reader = Cursor::new(&bytes);
     ensure!(
         reader.varint()? == 2,
@@ -560,13 +599,14 @@ pub fn split_pruned_transaction(encoded_hex: &str) -> Result<(Vec<u8>, Vec<u8>, 
             .checked_mul(32)
             .context("commitment size overflow")?,
     )?;
-    reader.finish()?;
-    Ok((
-        bytes[..prefix_end].to_vec(),
-        bytes[base_start..].to_vec(),
+    let base_end = reader.position;
+    Ok(TransactionParts {
+        prefix: bytes[..prefix_end].to_vec(),
+        base: bytes[base_start..base_end].to_vec(),
+        prunable: bytes[base_end..].to_vec(),
         output_count,
         additional_count,
-    ))
+    })
 }
 
 fn parse_extra(extra: &[u8], output_count: usize) -> Result<usize> {
@@ -1086,6 +1126,10 @@ mod tests {
             "40f0160a5586076f0ccd307c4b60a54da508886a90a00ca891f205636af1776d"
         );
         assert!(split_pruned_transaction(&format!("{joined}00")).is_err());
+        assert_eq!(
+            transaction_blob_id(&format!("{joined}00")).unwrap(),
+            pruned_transaction_id(&prefix, &base, cn_fast_hash(&[0]))
+        );
     }
 
     fn pinned_pruned_parts() -> (&'static str, &'static str) {

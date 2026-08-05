@@ -19,6 +19,10 @@ pub use monero::{PreparedWitness, WitnessBuilder};
 pub use preflight::{PreflightReport, preflight};
 pub use state::{PaymentPhase, SolverState, StateStore, SwapRecord};
 
+/// Hard solver floor for the user-selected post-auction settlement window.
+pub const SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS: u64 = 2 * 60 * 60;
+/// Hard solver cap for intent difficulty relative to quorum-backed Monero difficulty.
+pub const SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER: u128 = 4;
 /// Reviewed Chainjump protocol source consumed by this solver.
 pub const CHAINJUMP_PROTOCOL_REVISION: &str = "3f32ebc2cb946c0d6ebef1dc587a6c88ad3769d1";
 /// SHA-256 of the reviewed release guest ELF.

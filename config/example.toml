@@ -1,0 +1,67 @@
+[ethereum]
+rpc_url = "https://ethereum.example.invalid"
+chain_id = 1
+contract_address = "0x1111111111111111111111111111111111111111"
+contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
+expected_bond_bps = 1000
+expected_auction_seconds = 60
+expected_minimum_settlement_window_seconds = 600
+expected_maximum_settlement_window_seconds = 3600
+signer_key_file = "state/ethereum.key"
+confirmations = 12
+expected_block_seconds = 12
+bid_gas_limit = 300000
+settle_gas_limit = 2000000
+max_fee_per_gas_wei = 100000000000
+max_priority_fee_per_gas_wei = 3000000000
+receipt_timeout_seconds = 600
+
+[monero]
+daemon_urls = [
+  "https://monero-a.example.invalid",
+  "https://monero-b.example.invalid",
+  "https://monero-c.example.invalid",
+]
+minimum_daemon_responses = 2
+maximum_tip_skew_blocks = 3
+wallet_rpc_url = "http://127.0.0.1:18083"
+wallet_rpc_username = "chainjump"
+wallet_rpc_password_file = "state/wallet-rpc.password"
+account_index = 0
+subaddress_indices = []
+transfer_priority = 1
+fee_reserve_atomic = 100000000
+expected_block_seconds = 120
+payment_poll_seconds = 15
+
+[policy]
+maximum_xmr_atomic = 100000000000000
+maximum_bond_wei = 10000000000000000000
+wei_per_atomic_xmr = 50000
+minimum_profit_wei = 10000000000000000
+estimated_proof_cost_wei = 10000000000000000
+estimated_evm_cost_wei = 230000000000000000
+maximum_min_height_lag_blocks = 20
+maximum_min_height_ahead_blocks = 10
+minimum_qualification_probability_ppm = 950000
+proof_latency_seconds = 900
+evm_submission_seconds = 300
+timing_safety_margin_seconds = 600
+minimum_seconds_before_payment = 2100
+allow_contract_bidder = false
+
+[proof]
+elf_path = "../chainjump/artifacts/chainjump-program"
+requester_key_file = "state/prover.key"
+network_rpc_url = "https://rpc.mainnet.succinct.xyz"
+cycle_limit = 6500000000
+pgu_limit = 8000000000
+request_timeout_seconds = 900
+auction_timeout_seconds = 600
+minimum_auction_period_seconds = 15
+maximum_market_price_age_seconds = 120
+maximum_price_per_pgu_wei = 1000000000
+maximum_total_cost_wei = 10000000000000000000
+
+[storage]
+state_file = "state/solver-state.json"

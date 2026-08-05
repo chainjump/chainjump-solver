@@ -1,0 +1,95 @@
+# Solver security model
+
+This software controls an Ethereum bond, an XMR-spending wallet, and a paid proving account. Treat
+the host as a high-value signing system. The protocol remains the research construction described
+in `../chainjump/SPECIFICATION.md`; a correct solver does not strengthen its certificate into
+canonical-chain validation.
+
+Do not deploy with real funds until every gate in
+[docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) is independently signed off. In
+particular, historical gateway evidence for another vkey does not validate the current guest.
+
+## Irreversible actions
+
+The state file is an operational safety boundary. Keep it on durable local storage, back it up, and
+never run two independently configured instances for the same bidder/deployment. An adjacent
+advisory lock serializes processes that share the file.
+
+- EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
+  identical raw envelope and verifies its local hash.
+- Auction finality is bound to the exact number and hash of an auction-closed canonical block. Its
+  configured confirmation depth and live award are rechecked immediately before Monero relay, so a
+  deep EVM reorganization fails before the irreversible payment.
+- The wallet call is preceded by `payment_preparing`. If the process loses the response, it refuses
+  to create another transaction automatically. Determine whether the wallet created a transaction
+  before taking any recovery action.
+- The prover call is preceded by `proof_submitting`. If the response is lost, recover the existing
+  request ID from requester history and adopt it. Never guess that a request failed.
+
+Replacement transactions are intentionally not automated. Resolve a stuck EVM nonce deliberately;
+changing fee fields changes the signed transaction hash and must be recorded as an audited recovery.
+
+## Secrets and RPC isolation
+
+Ethereum and prover private keys and the wallet RPC password are loaded only from owner-only regular
+files. They are not accepted as command-line arguments, URLs, or TOML values. Plain HTTP is accepted
+only on loopback for Ethereum, Monero daemon/wallet, and prover endpoints; every remote endpoint must
+use HTTPS. HTTP Basic and Digest challenges are supported without placing credentials in URLs.
+
+`monero-wallet-rpc` can spend the wallet. Bind it to loopback, use authentication, firewall it, and
+run it as a dedicated OS account. The primary daemon must be locally trusted, fully synchronized,
+mainnet, and not using an untrusted bootstrap response. Independent endpoints reduce accidental or
+single-endpoint equivocation risk but are not a consensus proof.
+
+The private witness is sent to the remote prover and may be retained there. It contains the payment
+transaction representation, payment proof tuple, block paths/blobs, and RandomX key. It does not
+contain the Monero transaction secret key. Settlement publishes the txid and links the EVM swap to
+the Monero payment.
+
+## Deployment binding
+
+The solver rejects any chain other than Ethereum mainnet and verifies all of the following before a
+bid:
+
+- configured deployed runtime Keccak-256;
+- canonical SP1 gateway address;
+- reviewed parent program vkey;
+- SP1 v6.1.0 Groth16 route selector;
+- exact configured bond, auction duration, and settlement-window bounds; and
+- the reviewed minimum refund-gas behavior.
+
+The configured runtime hash must come from the post-deployment verification record because Solidity
+immutables alter runtime bytes. If the protocol source, guest ELF, vkey, compiler, verifier route,
+or deployment constants change, stop and review a new release.
+
+## Monero-specific checks
+
+Witness construction rejects noncanonical varints and Base58, unsupported address/transaction/block
+versions, nonzero transaction `unlock_time`, non-16 rings, non-tagged outputs, wrong RingCT type,
+malformed `tx_extra`, proof tuple count mismatch, wrong pruned txid, inconsistent block roots,
+malformed tree paths, broken block links, wrong seed height, and nonqualifying daemon PoW hashes. It
+then invokes the production predicate with a zero-output test hasher to validate every bounded
+structural/payment check without performing RandomX. The SP1 guest later recomputes complete
+RandomX; no host-provided PoW result enters the witness.
+
+The solver intentionally uses one distinct Monero transaction per swap. It creates one requested
+destination; ordinary wallet change is permitted. It requires one-block inclusion, matching wallet
+and daemon height, no observed double spend, and the signed height floor before witness generation.
+If that height floor is in the future, relay remains blocked until the next possible height from
+the lowest trusted quorum tip reaches it. Wallet history must later report exactly the awarded
+single destination and amount.
+
+## Dependency advisories
+
+The lockfile must be audited at every release freeze. The current direct dependency set has no
+known vulnerability-class RustSec advisory. SP1 6.3.1 transitively pins `lru 0.12.5`, for which
+RustSec reports an `IterMut` soundness defect. Inspection of SP1 6.3.1's source found only `get`,
+`put`, and `push` use of that cache, not the affected iterator, but an upstream-patched SP1 release
+or an explicit independent acceptance is still required for mainnet release. Upgrading SP1 must be
+treated as a reviewed host/protocol dependency change, not a blind lockfile refresh.
+
+## Reporting
+
+Report vulnerabilities privately to the maintainers of the deployment you intend to use. Include
+the solver revision, protocol revision, chain/contract address, non-secret logs, and a minimal
+reproduction. Never attach keys, wallet metadata, private witnesses, or funded prover credentials.

@@ -1,0 +1,66 @@
+# Local validation record
+
+This record covers offline and read-only validation performed on 2026-08-05 UTC. It is engineering
+evidence, not an independent audit and not a mainnet authorization. No Monero/Ethereum write and no
+SP1 proof generation or request occurred.
+
+The recorded toolchains are Rust/Cargo 1.97.1 and Foundry 1.7.1 commit
+`4072e48705af9d93e3c0f6e29e93b5e9a40caed8`; Solidity is pinned to 0.8.35 with the Prague EVM,
+via-IR, optimizer, and metadata settings in `foundry.toml`.
+
+## Solver
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo test --locked`: 56 library tests and 1 integration test passed, including strict
+  configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
+  mocked wallet/two-daemon witness build, canonical Ethereum receipt/reorg mocks, and the Rust
+  public-values fixture shared with Solidity. The production preflight policy path rejects malformed
+  and valid-checksum wrong-network addresses, wallet/address-domain disagreement, unsupported or
+  uneconomic amounts, stale or excessive heights, and infeasible difficulty/window combinations.
+  Ethereum mocks also require the persisted auction-closure block hash to remain canonical at the
+  configured depth and reject a deep reorganization; state validation requires that finality anchor.
+  Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet, and prover RPCs
+  while permitting loopback HTTP (including IPv6).
+- `cargo test --release --locked`: the same 56 library tests and integration fixture passed under
+  the optimized release profile.
+- `cargo check --all-features --locked`: passed for the feature-gated SP1 network client without
+  invoking it.
+- The feature-gated ELF/vkey fail-closed unit test passed without a network call.
+- `cargo clippy --all-targets --all-features --locked -- -D warnings`: passed.
+- `forge fmt --check` and `forge lint`: passed for solver-owned Solidity.
+- `forge test --force`: 7 passed against the actual sibling production contract, covering exact
+  bid/settlement calldata and payout, public-value ABI bytes, deadline boundaries, txid replay,
+  proof-to-txid binding, and wrong-route rollback.
+
+## Pinned protocol
+
+- `cargo test --workspace --locked`: 30 passed, 0 failed, 1 documented fixture-printer ignored.
+- `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `forge fmt --check`, `forge lint`, and `forge test --force`: 38 passed, 0 failed; the two optional
+  read-only Ethereum fork tests skipped because no RPC URL was supplied.
+- Stateful invariants completed 512 runs and 65,536 calls per invariant with zero handler reverts.
+
+## Dependency audit
+
+`cargo audit` scanned 760 lockfile packages and reported no vulnerability-class advisory. It
+reported informational unmaintained warnings in the SP1/transitive graph and one soundness advisory,
+RUSTSEC-2026-0002, for SP1 6.3.1's `lru 0.12.5`. The affected API is `LruCache::IterMut`; source
+inspection found SP1's cache use limited to `get`, `put`, and `push`. The solver's previously pinned
+`anyhow 1.0.100` was affected by RUSTSEC-2026-0190 and was upgraded to patched `1.0.103`.
+
+The remaining informational findings still require explicit release review as described in
+`DEPLOYMENT_CHECKLIST.md`.
+
+Rust 1.97.1 also reports a future-incompatibility warning in `proc-macro-error2 2.0.1`, reached only
+through `dynasm -> sp1-jit -> sp1-sdk` in the feature-gated prover graph. The exact pinned toolchain
+still builds it; any Rust/SP1 upgrade must resolve or independently accept this upstream warning
+before release.
+
+## Intentionally open evidence
+
+- No proof exists for the current pinned ELF/vkey in the protocol repository.
+- Current production-input PGU consumption has not been measured by a fulfilled request.
+- No current-vkey mainnet gateway call or deployed Chainjump runtime exists to bind into a real
+  solver configuration.
+- Independent protocol and solver audits remain external gates.

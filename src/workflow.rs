@@ -1,0 +1,903 @@
+//! Crash-safe orchestration for the solver's irreversible actions.
+
+use std::{fs, path::Path};
+
+use anyhow::{Context, Result, bail, ensure};
+use chainjump_protocol::Statement;
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use tokio::time::{Duration, sleep};
+
+use crate::{
+    Config,
+    ethereum::{ChainjumpContract, ConfirmedReceipt, SignedTransaction},
+    monero::WitnessBuilder,
+    preflight::{PreflightReport, daemon_tip_quorum, preflight},
+    rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
+    state::{PaymentPhase, StateStore},
+};
+
+/// Non-secret status suitable for terminal/monitoring output.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwapStatus {
+    pub swap_id: String,
+    pub phase: PaymentPhase,
+    pub bid_xmr_amount: Option<u64>,
+    pub bid_transaction_hash: Option<String>,
+    pub payment_txid: Option<String>,
+    pub payment_height: Option<u64>,
+    pub witness_path: Option<String>,
+    pub witness_sha256: Option<String>,
+    pub proof_request_id: Option<String>,
+    pub evm_proof_path: Option<String>,
+    pub settlement_transaction_hash: Option<String>,
+}
+
+pub async fn check_preflight(
+    config: &Config,
+    swap_id: [u8; 32],
+    bid: u64,
+) -> Result<PreflightReport> {
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let (daemons, wallet) = monero_clients(config)?;
+    preflight(config, &contract, &daemons, &wallet, swap_id, bid).await
+}
+
+/// Persist a signed bid before broadcast, then wait for configured canonical
+/// confirmations. Re-running resumes the same raw transaction.
+pub async fn place_bid(config: &Config, swap_id: [u8; 32], bid: u64) -> Result<ConfirmedReceipt> {
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let existing_phase = store
+        .state
+        .record(&key)?
+        .map_or(PaymentPhase::Observed, |record| record.phase);
+    let transaction = if existing_phase >= PaymentPhase::BidBroadcast {
+        ensure!(
+            existing_phase <= PaymentPhase::BidConfirmed,
+            "bid rebroadcast is not allowed from phase {existing_phase:?}"
+        );
+        let record = store
+            .state
+            .record(&key)?
+            .expect("existing phase has record");
+        ensure!(
+            record.bid_xmr_amount == Some(bid),
+            "state contains a different bid amount"
+        );
+        let transaction = SignedTransaction::from_raw_hex(
+            record
+                .bid_raw_transaction
+                .as_deref()
+                .context("state omitted signed bid transaction")?,
+        )?;
+        ensure!(
+            Some(format!("{:#x}", transaction.hash)) == record.bid_transaction_hash,
+            "stored bid hash does not match signed transaction"
+        );
+        let live = contract.live_swap(swap_id).await?;
+        ensure_live_matches_snapshot(&live, record)?;
+        transaction
+    } else {
+        let (daemons, wallet) = monero_clients(config)?;
+        let report = preflight(config, &contract, &daemons, &wallet, swap_id, bid).await?;
+        let deployment = contract.deployment().await?;
+        let live = contract.live_swap(swap_id).await?;
+        ensure!(
+            report.recipient_address.as_bytes() == live.recipient_address
+                && report.eth_principal_wei == live.eth_principal.to_string()
+                && report.minimum_payment_height == live.min_payment_height
+                && report.required_difficulty == live.randomx_difficulty
+                && report.auction_end_timestamp
+                    == u64::try_from(live.auction_end_timestamp)
+                        .context("auction timestamp changed outside the host clock domain")?
+                && report.deadline_timestamp
+                    == u64::try_from(live.deadline_timestamp)
+                        .context("deadline timestamp changed outside the host clock domain")?,
+            "intent terms changed after preflight"
+        );
+        let bond = ChainjumpContract::solver_bond(live.eth_principal, deployment.bond_bps)?;
+        ensure!(
+            bond.to_string() == report.solver_bond_wei,
+            "preflight bond changed before signing"
+        );
+        let transaction = contract.sign_bid(swap_id, bid, bond).await?;
+        let record = store.state.record_mut(&key)?;
+        record.bid_xmr_amount = Some(bid);
+        save_live_snapshot(record, &live)?;
+        record.bid_transaction_hash = Some(format!("{:#x}", transaction.hash));
+        record.bid_raw_transaction = Some(transaction.raw_hex());
+        record.advance(PaymentPhase::BidBroadcast)?;
+        store.save()?;
+        transaction
+    };
+    contract.broadcast(&transaction).await?;
+    let receipt = contract.wait_confirmed(transaction.hash).await?;
+    if store.state.record(&key)?.expect("bid record").phase < PaymentPhase::BidConfirmed {
+        store
+            .state
+            .record_mut(&key)?
+            .advance(PaymentPhase::BidConfirmed)?;
+        store.save()?;
+    }
+    Ok(receipt)
+}
+
+/// Wait for the auction result itself to become final under configured EVM
+/// depth and verify this signer is still the awarded solver.
+pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let record = store
+        .state
+        .record(&key)?
+        .context("swap has no local bid state")?;
+    ensure!(
+        record.phase >= PaymentPhase::BidConfirmed,
+        "bid is not confirmed"
+    );
+    let auction_end = record
+        .intent_auction_end_timestamp
+        .context("bid state omitted auction timestamp")?;
+    let already_awarded = record.phase >= PaymentPhase::Awarded;
+    if already_awarded {
+        let award = contract.live_swap(swap_id).await?;
+        let confirmation_block = revalidate_award_anchor(&contract, record).await?;
+        ensure_live_matches_snapshot(&award, record)?;
+        ensure!(
+            award.best_solver == contract.signer_address()?,
+            "solver did not win the auction"
+        );
+        ensure!(
+            award.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
+            "winning quote differs from the locally confirmed bid"
+        );
+        return Ok(confirmation_block);
+    }
+    let first = contract.latest_clock().await?;
+    ensure!(first.timestamp >= auction_end, "auction has not ended");
+    let anchor_number = first.number;
+    let anchor_hash = first.hash;
+    let confirmation_block = contract
+        .wait_canonical_confirmations(anchor_number, anchor_hash)
+        .await?;
+    let award = contract.live_swap(swap_id).await?;
+    let canonical_anchor = contract.block_clock(anchor_number).await?;
+    ensure!(
+        canonical_anchor.hash == anchor_hash && canonical_anchor.timestamp >= auction_end,
+        "award anchor is no longer the canonical auction-closed block"
+    );
+    ensure_live_matches_snapshot(&award, record)?;
+    ensure!(
+        award.best_solver == contract.signer_address()?,
+        "solver did not win the auction"
+    );
+    ensure!(
+        award.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
+        "winning quote differs from the locally confirmed bid"
+    );
+    let record = store.state.record_mut(&key)?;
+    record.award_anchor_block_number = Some(anchor_number);
+    record.award_anchor_block_hash = Some(format!("{anchor_hash:#x}"));
+    record.award_confirmation_block = Some(confirmation_block);
+    record.advance(PaymentPhase::Awarded)?;
+    store.save()?;
+    Ok(confirmation_block)
+}
+
+/// Create and sign one unrelayed Monero transaction. A durable
+/// `payment_preparing` marker is committed first; after an interrupted wallet
+/// call the solver refuses to create another payment automatically.
+pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<String> {
+    confirm_award(config, swap_id).await?;
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let (_daemons, wallet) = monero_clients(config)?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let phase = store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?
+        .phase;
+    if phase >= PaymentPhase::PaymentPrepared {
+        return store
+            .state
+            .record(&key)?
+            .and_then(|record| record.payment_txid.clone())
+            .context("prepared payment state omitted txid");
+    }
+    ensure!(
+        phase == PaymentPhase::Awarded,
+        "payment creation is blocked in phase {phase:?}; if a previous wallet call was interrupted, reconcile it manually"
+    );
+    let live = contract.live_swap(swap_id).await?;
+    ensure_live_matches_snapshot(&live, store.state.record(&key)?.expect("swap record"))?;
+    let clock = contract.latest_clock().await?;
+    let deadline =
+        u64::try_from(live.deadline_timestamp).context("deadline does not fit host clock")?;
+    ensure!(
+        deadline.saturating_sub(clock.timestamp) >= config.policy.minimum_seconds_before_payment,
+        "too little settlement time remains to create the Monero payment"
+    );
+    ensure!(
+        live.best_solver == contract.signer_address()?,
+        "solver is no longer the winner"
+    );
+    let amount = live.best_xmr_amount;
+    let address =
+        std::str::from_utf8(&live.recipient_address).context("recipient address is not UTF-8")?;
+
+    store
+        .state
+        .record_mut(&key)?
+        .advance(PaymentPhase::PaymentPreparing)?;
+    store.save()?;
+    let prepared = wallet
+        .prepare_transfer(&TransferRequest {
+            address,
+            amount,
+            account_index: config.monero.account_index,
+            subaddress_indices: &config.monero.subaddress_indices,
+            priority: config.monero.transfer_priority,
+        })
+        .await?;
+    ensure!(
+        prepared.fee <= config.monero.fee_reserve_atomic,
+        "wallet fee exceeds configured reserve"
+    );
+    let normalized_txid = format!("0x{}", prepared.tx_hash.to_ascii_lowercase());
+    ensure!(
+        !store.state.swaps.values().any(|record| {
+            record
+                .payment_txid
+                .as_deref()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(&normalized_txid))
+        }),
+        "payment txid is already assigned to another local swap"
+    );
+    let txid = parse_unprefixed_bytes32(&prepared.tx_hash, "wallet payment txid")?;
+    ensure!(
+        !contract.transaction_used(txid).await?,
+        "payment txid is already consumed on chain"
+    );
+    let record = store.state.record_mut(&key)?;
+    record.payment_txid = Some(normalized_txid.clone());
+    record.payment_tx_metadata = Some(prepared.tx_metadata);
+    record.advance(PaymentPhase::PaymentPrepared)?;
+    store.save()?;
+    Ok(normalized_txid)
+}
+
+/// Relay the exact transaction saved by `prepare_payment`.
+pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String> {
+    confirm_award(config, swap_id).await?;
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let (daemons, wallet) = monero_clients(config)?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let record = store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?;
+    ensure!(
+        record.phase >= PaymentPhase::PaymentPrepared,
+        "payment is not prepared"
+    );
+    let expected = record
+        .payment_txid
+        .clone()
+        .context("payment state omitted txid")?;
+    if record.phase >= PaymentPhase::PaymentRelayed {
+        return Ok(expected);
+    }
+    ensure!(
+        record.phase == PaymentPhase::PaymentPrepared,
+        "payment relay is not allowed from phase {:?}",
+        record.phase
+    );
+    let live = contract.live_swap(swap_id).await?;
+    ensure_live_matches_snapshot(&live, record)?;
+    ensure!(
+        live.best_solver == contract.signer_address()?,
+        "solver is no longer the awarded winner"
+    );
+    ensure!(
+        live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
+        "live award amount differs from the prepared payment"
+    );
+    // A future height floor is safe only if the signed transaction remains
+    // unrelayed until every trusted quorum respondent has reached the block
+    // immediately before that floor. Otherwise it could be mined too early and
+    // become permanently unusable for this intent.
+    loop {
+        let (lowest_tip, _, _) = daemon_tip_quorum(config, &daemons).await?;
+        let next_height = lowest_tip
+            .checked_add(1)
+            .context("Monero tip height overflow while awaiting payment floor")?;
+        if next_height >= live.min_payment_height {
+            break;
+        }
+        let clock = contract.latest_clock().await?;
+        ensure_deadline_reserve(
+            live.deadline_timestamp,
+            clock.timestamp,
+            config.policy.minimum_seconds_before_payment,
+            "wait for the Monero minimum payment height",
+        )?;
+        sleep(Duration::from_secs(config.monero.payment_poll_seconds)).await;
+    }
+    // The height wait can be long. Re-read both chains' binding state at the
+    // irreversible boundary so an EVM reorganization during the wait cannot
+    // cause payment under an unfinalized or changed award.
+    let live = contract.live_swap(swap_id).await?;
+    ensure_live_matches_snapshot(&live, record)?;
+    ensure!(
+        live.best_solver == contract.signer_address()?,
+        "solver is no longer the awarded winner"
+    );
+    ensure!(
+        live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
+        "live award amount differs from the prepared payment"
+    );
+    revalidate_award_anchor(&contract, record).await?;
+    let clock = contract.latest_clock().await?;
+    ensure_deadline_reserve(
+        live.deadline_timestamp,
+        clock.timestamp,
+        config.policy.minimum_seconds_before_payment,
+        "relay the Monero payment",
+    )?;
+    let metadata = record
+        .payment_tx_metadata
+        .as_deref()
+        .context("payment state omitted relay metadata")?;
+    match wallet.relay_transfer(metadata).await {
+        Ok(relayed) => ensure!(
+            format!("0x{}", relayed.to_ascii_lowercase()) == expected,
+            "wallet relayed a different payment transaction"
+        ),
+        Err(relay_error) => {
+            // A lost wallet-RPC response is safe to recover only when the
+            // exact precommitted txid is already visible to the daemon.
+            let expected_unprefixed = expected.trim_start_matches("0x");
+            let observed = daemons[0]
+                .transactions(&[expected_unprefixed.to_owned()], true)
+                .await
+                .with_context(|| format!("wallet relay failed ({relay_error:#}); exact txid is not visible to the primary daemon"))?
+                .into_iter()
+                .next()
+                .context("primary daemon omitted the precommitted payment after relay ambiguity")?;
+            ensure!(
+                observed.tx_hash.is_empty()
+                    || observed.tx_hash.eq_ignore_ascii_case(expected_unprefixed),
+                "primary daemon returned a different transaction after relay ambiguity"
+            );
+            ensure!(
+                observed.in_pool || observed.block_height != 0,
+                "precommitted payment is neither in the pool nor included"
+            );
+            ensure!(
+                !observed.double_spend_seen,
+                "daemon marks the precommitted payment double-spent"
+            );
+        }
+    }
+    store
+        .state
+        .record_mut(&key)?
+        .advance(PaymentPhase::PaymentRelayed)?;
+    store.save()?;
+    Ok(expected)
+}
+
+/// Verify one-block inclusion and the exact outgoing destination before
+/// allowing witness construction.
+pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let (daemons, wallet) = monero_clients(config)?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let record = store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?;
+    ensure!(
+        record.phase >= PaymentPhase::PaymentRelayed,
+        "payment is not relayed"
+    );
+    if record.phase >= PaymentPhase::PaymentConfirmed {
+        return record
+            .payment_height
+            .context("payment state omitted height");
+    }
+    let txid = record
+        .payment_txid
+        .as_deref()
+        .context("payment state omitted txid")?
+        .trim_start_matches("0x");
+    let live = contract.live_swap(swap_id).await?;
+    ensure_live_matches_snapshot(&live, record)?;
+    ensure!(
+        live.best_solver == contract.signer_address()?,
+        "solver is no longer the awarded winner"
+    );
+    ensure!(
+        live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
+        "live award amount differs from the relayed payment"
+    );
+    let proof_reserve = config
+        .policy
+        .proof_latency_seconds
+        .checked_add(config.policy.evm_submission_seconds)
+        .and_then(|value| value.checked_add(config.policy.timing_safety_margin_seconds))
+        .context("post-payment time reserve overflow")?;
+    let transfer = loop {
+        let transfer = wallet
+            .transfer_by_txid(txid, config.monero.account_index)
+            .await?;
+        ensure!(
+            transfer.transfer_type == "out",
+            "wallet transfer is not outgoing"
+        );
+        ensure!(
+            !transfer.double_spend_seen,
+            "wallet marks payment double-spent"
+        );
+        ensure!(
+            transfer.unlock_time == 0,
+            "payment transaction has nonzero unlock_time"
+        );
+        if transfer.confirmations >= 1 && transfer.height != 0 {
+            break transfer;
+        }
+        let clock = contract.latest_clock().await?;
+        ensure_deadline_reserve(
+            live.deadline_timestamp,
+            clock.timestamp,
+            proof_reserve,
+            "wait for Monero payment inclusion",
+        )?;
+        sleep(Duration::from_secs(config.monero.payment_poll_seconds)).await;
+    };
+    ensure!(
+        transfer.fee <= config.monero.fee_reserve_atomic,
+        "confirmed wallet fee exceeds the configured reserve"
+    );
+    ensure!(
+        transfer.amount == live.best_xmr_amount,
+        "wallet history reports a payment amount different from the award"
+    );
+    let address = std::str::from_utf8(&live.recipient_address)?;
+    ensure!(
+        transfer.destinations.len() == 1
+            && transfer.destinations[0].address == address
+            && transfer.destinations[0].amount == live.best_xmr_amount,
+        "wallet history does not contain exactly the awarded destination and amount"
+    );
+    let daemon_tx = daemons[0]
+        .transactions(&[txid.to_owned()], true)
+        .await?
+        .into_iter()
+        .next()
+        .context("daemon omitted payment transaction")?;
+    ensure!(!daemon_tx.in_pool, "daemon still reports payment in pool");
+    ensure!(
+        !daemon_tx.double_spend_seen,
+        "daemon marks payment double-spent"
+    );
+    ensure!(
+        daemon_tx.block_height == transfer.height,
+        "wallet and daemon payment heights differ"
+    );
+    ensure!(
+        transfer.height >= live.min_payment_height,
+        "payment inclusion is below the intent height floor"
+    );
+    let record = store.state.record_mut(&key)?;
+    record.payment_height = Some(transfer.height);
+    record.advance(PaymentPhase::PaymentConfirmed)?;
+    store.save()?;
+    Ok(transfer.height)
+}
+
+/// Construct and save the canonical private guest vector. RandomX is not run
+/// locally here and no proof request is submitted.
+pub async fn build_witness(
+    config: &Config,
+    swap_id: [u8; 32],
+    output_path: &Path,
+) -> Result<String> {
+    confirm_payment(config, swap_id).await?;
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let (daemons, wallet) = monero_clients(config)?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let record = store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?;
+    if record.phase >= PaymentPhase::WitnessBuilt {
+        let expected_path = record
+            .witness_path
+            .as_deref()
+            .context("witness state omitted path")?;
+        ensure!(
+            expected_path == output_path,
+            "state records a different witness path"
+        );
+        let encoded = fs::read(output_path).context("reading recorded witness")?;
+        let digest = hex::encode(Sha256::digest(encoded));
+        ensure!(
+            Some(&digest) == record.witness_sha256.as_ref(),
+            "recorded witness digest mismatch"
+        );
+        return Ok(digest);
+    }
+    let live = contract.live_swap(swap_id).await?;
+    ensure_live_matches_snapshot(&live, record)?;
+    ensure!(
+        live.best_solver == contract.signer_address()?,
+        "solver is no longer the winner"
+    );
+    let txid_text = record
+        .payment_txid
+        .as_deref()
+        .context("payment state omitted txid")?;
+    let txid = parse_bytes32(txid_text, "payment txid")?;
+    ensure!(
+        !contract.transaction_used(txid).await?,
+        "payment txid was consumed before settlement"
+    );
+    let recipient_address: [u8; 95] = live
+        .recipient_address
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("recipient address is not 95 bytes"))?;
+    let statement = Statement {
+        swap_id,
+        recipient_address,
+        winning_xmr_amount: live.best_xmr_amount,
+        min_payment_height: live.min_payment_height,
+        randomx_difficulty: live.randomx_difficulty,
+    };
+    let prepared = WitnessBuilder::new(&daemons, &wallet, config.monero.minimum_daemon_responses)?
+        .build(statement, txid)
+        .await?;
+    prepared.write_new_or_verify(output_path)?;
+    let digest = hex::encode(prepared.sha256());
+    let record = store.state.record_mut(&key)?;
+    record.witness_path = Some(output_path.to_path_buf());
+    record.witness_sha256 = Some(digest.clone());
+    record.payment_height = Some(prepared.payment_height);
+    record.advance(PaymentPhase::WitnessBuilt)?;
+    store.save()?;
+    Ok(digest)
+}
+
+/// Persist signed settlement before broadcast and confirm exact txid
+/// consumption.
+pub async fn settle(config: &Config, swap_id: [u8; 32]) -> Result<ConfirmedReceipt> {
+    let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
+    let mut store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let record = store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?;
+    ensure!(
+        record.phase >= PaymentPhase::ProofReady,
+        "proof is not ready"
+    );
+    ensure!(
+        record.phase != PaymentPhase::Expired,
+        "expired swaps cannot be settled"
+    );
+    let txid = parse_bytes32(
+        record
+            .payment_txid
+            .as_deref()
+            .context("payment state omitted txid")?,
+        "payment txid",
+    )?;
+    let already_settled = record.phase == PaymentPhase::Settled;
+    let transaction = if record.phase >= PaymentPhase::SettlementBroadcast {
+        let transaction = SignedTransaction::from_raw_hex(
+            record
+                .settlement_raw_transaction
+                .as_deref()
+                .context("state omitted signed settlement")?,
+        )?;
+        ensure!(
+            Some(format!("{:#x}", transaction.hash)) == record.settlement_transaction_hash,
+            "stored settlement hash does not match raw transaction"
+        );
+        transaction
+    } else {
+        ensure!(
+            record.phase == PaymentPhase::ProofReady,
+            "new settlement signing is not allowed from phase {:?}",
+            record.phase
+        );
+        let live = contract.live_swap(swap_id).await?;
+        ensure_live_matches_snapshot(&live, record)?;
+        ensure!(
+            live.best_solver == contract.signer_address()?,
+            "solver is no longer the awarded winner"
+        );
+        let clock = contract.latest_clock().await?;
+        let reserve = config
+            .policy
+            .evm_submission_seconds
+            .checked_add(config.policy.timing_safety_margin_seconds)
+            .context("settlement time reserve overflow")?;
+        ensure_deadline_reserve(
+            live.deadline_timestamp,
+            clock.timestamp,
+            reserve,
+            "sign a settlement transaction",
+        )?;
+        let proof_path = record
+            .evm_proof_path
+            .as_deref()
+            .context("proof state omitted EVM proof")?;
+        let proof = read_hex_file(proof_path, "EVM proof")?;
+        let transaction = contract.sign_settlement(swap_id, txid, proof).await?;
+        let record = store.state.record_mut(&key)?;
+        record.settlement_transaction_hash = Some(format!("{:#x}", transaction.hash));
+        record.settlement_raw_transaction = Some(transaction.raw_hex());
+        record.advance(PaymentPhase::SettlementBroadcast)?;
+        store.save()?;
+        transaction
+    };
+    contract.broadcast(&transaction).await?;
+    let receipt = contract.wait_confirmed(transaction.hash).await?;
+    ensure!(
+        contract.transaction_used(txid).await?,
+        "confirmed settlement did not consume payment txid"
+    );
+    if already_settled {
+        return Ok(receipt);
+    }
+    store
+        .state
+        .record_mut(&key)?
+        .advance(PaymentPhase::Settled)?;
+    store.save()?;
+    Ok(receipt)
+}
+
+pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
+    let store = StateStore::open(
+        &config.storage.state_file,
+        config.ethereum.chain_id,
+        &config.ethereum.contract_address,
+    )?;
+    let key = format_bytes32(swap_id);
+    let record = store.state.record(&key)?.cloned().unwrap_or_default();
+    Ok(SwapStatus {
+        swap_id: key,
+        phase: record.phase,
+        bid_xmr_amount: record.bid_xmr_amount,
+        bid_transaction_hash: record.bid_transaction_hash,
+        payment_txid: record.payment_txid,
+        payment_height: record.payment_height,
+        witness_path: record.witness_path.map(|path| path.display().to_string()),
+        witness_sha256: record.witness_sha256,
+        proof_request_id: record.proof_request_id,
+        evm_proof_path: record.evm_proof_path.map(|path| path.display().to_string()),
+        settlement_transaction_hash: record.settlement_transaction_hash,
+    })
+}
+
+pub fn monero_clients(config: &Config) -> Result<(Vec<MoneroDaemon>, MoneroWallet)> {
+    let daemons = config
+        .monero
+        .daemon_urls
+        .iter()
+        .cloned()
+        .map(MoneroDaemon::new)
+        .collect::<Result<Vec<_>>>()?;
+    let credentials = match (
+        config.monero.wallet_rpc_username.as_ref(),
+        config.wallet_password()?,
+    ) {
+        (Some(username), Some(password)) => Some(RpcCredentials::new(username.clone(), password)),
+        (None, None) => None,
+        _ => bail!("incomplete wallet RPC credentials"),
+    };
+    let wallet = MoneroWallet::new(config.monero.wallet_rpc_url.clone(), credentials)?;
+    Ok((daemons, wallet))
+}
+
+pub fn parse_bytes32(value: &str, description: &str) -> Result<[u8; 32]> {
+    let digits = value
+        .strip_prefix("0x")
+        .ok_or_else(|| anyhow::anyhow!("{description} must be 0x-prefixed"))?;
+    parse_unprefixed_bytes32(digits, description)
+}
+
+fn parse_unprefixed_bytes32(value: &str, description: &str) -> Result<[u8; 32]> {
+    let bytes =
+        hex::decode(value).map_err(|error| anyhow::anyhow!("decoding {description}: {error}"))?;
+    ensure!(bytes.len() == 32, "{description} must be exactly 32 bytes");
+    Ok(bytes.try_into().expect("checked bytes32 length"))
+}
+
+fn format_bytes32(value: [u8; 32]) -> String {
+    format!("0x{}", hex::encode(value))
+}
+
+fn read_hex_file(path: &Path, description: &str) -> Result<Vec<u8>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading {description} {}", path.display()))?;
+    let digits = text.trim().strip_prefix("0x").unwrap_or(text.trim());
+    ensure!(
+        !digits.is_empty() && digits.len().is_multiple_of(2),
+        "{description} has invalid length"
+    );
+    hex::decode(digits).with_context(|| format!("decoding {description} {}", path.display()))
+}
+
+fn save_live_snapshot(record: &mut crate::state::SwapRecord, live: &crate::LiveSwap) -> Result<()> {
+    record.intent_recipient_address = Some(
+        String::from_utf8(live.recipient_address.clone())
+            .context("intent recipient is not valid UTF-8")?,
+    );
+    record.intent_eth_principal_wei = Some(live.eth_principal.to_string());
+    record.intent_min_payment_height = Some(live.min_payment_height);
+    record.intent_randomx_difficulty = Some(live.randomx_difficulty);
+    record.intent_auction_end_timestamp = Some(
+        u64::try_from(live.auction_end_timestamp)
+            .context("intent auction timestamp does not fit host clock")?,
+    );
+    record.intent_deadline_timestamp = Some(
+        u64::try_from(live.deadline_timestamp)
+            .context("intent deadline timestamp does not fit host clock")?,
+    );
+    Ok(())
+}
+
+fn ensure_live_matches_snapshot(
+    live: &crate::LiveSwap,
+    record: &crate::state::SwapRecord,
+) -> Result<()> {
+    ensure!(
+        record.intent_recipient_address.as_deref()
+            == Some(std::str::from_utf8(&live.recipient_address)?),
+        "live recipient differs from the bid-time intent snapshot"
+    );
+    ensure!(
+        record.intent_eth_principal_wei.as_deref() == Some(&live.eth_principal.to_string()),
+        "live principal differs from the bid-time intent snapshot"
+    );
+    ensure!(
+        record.intent_min_payment_height == Some(live.min_payment_height)
+            && record.intent_randomx_difficulty == Some(live.randomx_difficulty),
+        "live Monero terms differ from the bid-time intent snapshot"
+    );
+    ensure!(
+        record.intent_auction_end_timestamp
+            == Some(
+                u64::try_from(live.auction_end_timestamp)
+                    .context("live auction timestamp does not fit host clock")?
+            )
+            && record.intent_deadline_timestamp
+                == Some(
+                    u64::try_from(live.deadline_timestamp)
+                        .context("live deadline timestamp does not fit host clock")?
+                ),
+        "live timestamps differ from the bid-time intent snapshot"
+    );
+    Ok(())
+}
+
+async fn revalidate_award_anchor(
+    contract: &ChainjumpContract,
+    record: &crate::state::SwapRecord,
+) -> Result<u64> {
+    let anchor_number = record
+        .award_anchor_block_number
+        .context("award state omitted anchor block number")?;
+    let anchor_hash = alloy::primitives::B256::from(parse_bytes32(
+        record
+            .award_anchor_block_hash
+            .as_deref()
+            .context("award state omitted anchor block hash")?,
+        "award anchor block hash",
+    )?);
+    let recorded_confirmation = record
+        .award_confirmation_block
+        .context("award state omitted confirmation block")?;
+    let confirmation = contract
+        .wait_canonical_confirmations(anchor_number, anchor_hash)
+        .await?;
+    ensure!(
+        confirmation == recorded_confirmation,
+        "Ethereum confirmation policy changed during an active swap"
+    );
+    let auction_end = record
+        .intent_auction_end_timestamp
+        .context("bid state omitted auction timestamp")?;
+    let canonical_anchor = contract.block_clock(anchor_number).await?;
+    ensure!(
+        canonical_anchor.hash == anchor_hash && canonical_anchor.timestamp >= auction_end,
+        "award anchor is no longer the canonical auction-closed block"
+    );
+    Ok(confirmation)
+}
+
+fn ensure_deadline_reserve(
+    deadline: alloy::primitives::U256,
+    now: u64,
+    reserve: u64,
+    action: &str,
+) -> Result<()> {
+    let deadline =
+        u64::try_from(deadline).context("settlement deadline does not fit host clock")?;
+    ensure!(
+        deadline
+            .checked_sub(now)
+            .is_some_and(|remaining| remaining >= reserve),
+        "too little settlement time remains to {action}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_bytes32, read_hex_file};
+
+    #[test]
+    fn bytes32_is_exact_and_prefixed() {
+        assert_eq!(
+            parse_bytes32(&format!("0x{}", "11".repeat(32)), "value").unwrap(),
+            [0x11; 32]
+        );
+        assert!(parse_bytes32(&"11".repeat(32), "value").is_err());
+        assert!(parse_bytes32("0x11", "value").is_err());
+    }
+
+    #[test]
+    fn proof_hex_file_is_strict() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("proof.hex");
+        std::fs::write(&path, "0x4388a21c\n").unwrap();
+        assert_eq!(
+            read_hex_file(&path, "proof").unwrap(),
+            [0x43, 0x88, 0xa2, 0x1c]
+        );
+        std::fs::write(&path, "0x123").unwrap();
+        assert!(read_hex_file(&path, "proof").is_err());
+    }
+}

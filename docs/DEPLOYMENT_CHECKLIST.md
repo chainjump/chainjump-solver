@@ -1,0 +1,71 @@
+# Mainnet release gates
+
+This checklist separates implementation readiness from permission to risk real ETH, XMR, or PROVE.
+Every item is mandatory. A historical proof, a local mock, or an operator assertion does not close
+a gate that calls for independent evidence.
+
+## 1. Freeze reviewed source
+
+- Commit and tag this solver, the pinned `chainjump` revision
+  `3f32ebc2cb946c0d6ebef1dc587a6c88ad3769d1`, and the pinned `randomx-sp1` revision.
+- Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
+  reproducible build logs.
+- Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
+  RustSec, or dependency-provenance findings.
+- Obtain independent review of the solver's signing, crash recovery, amount/height/deadline policy,
+  Monero parsing, proof binding, and runbook.
+
+## 2. Close the protocol's existing release gates
+
+- Complete the independent reviews required by `../chainjump/SECURITY.md`,
+  `../chainjump/SPECIFICATION.md`, and `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography,
+  RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
+  privacy disclosures, and operations.
+- Reproduce the exact 418,976-byte ELF and confirm SHA-256
+  `83454156e181d5d7d220657a25208b1dbba8cdb82d272dbc2921aab5592cc164` and vkey
+  `0x00185582261b3ea230df6abf45ea8465a99af45f6b20be2b8a6e93409f56df66`.
+- Generate a fresh Groth16 proof for that exact current ELF/vkey, verify it locally with SP1 6.3.1,
+  and perform a read-only Ethereum-mainnet gateway call through the pinned gateway/route. The proof
+  under the protocol's historical evidence directory is for a different identity and is invalid
+  for this gate.
+- Record measured current cycle and PGU consumption and set conservative, independently reviewed
+  `cycle_limit`, `pgu_limit`, latency, price, and total-cost caps. Do not use the example values as
+  measurement evidence.
+
+No network proof was generated as part of this solver implementation because the task explicitly
+forbade it. Therefore the fresh-proof/measurement gate is open.
+
+## 3. Deploy and bind the immutable contract
+
+- Follow `../chainjump/docs/DEPLOYMENT.md`; independently review constructor values, deployer,
+  nonce, fee settings, predicted address, canonical SP1 gateway, and route.
+- After deployment, record the transaction/block, address, every immutable getter, runtime bytes,
+  and runtime Keccak-256 from at least two trusted Ethereum providers.
+- Put that exact address, runtime hash, bond rate, auction duration, and settlement-window bounds in
+  solver configuration. `check-config` validates syntax; `preflight` validates live bytecode and
+  getters.
+- Repeat the current proof's read-only gateway and production-settlement calls against the deployed
+  environment. Do not publish the private witness.
+
+## 4. Approve operational custody
+
+- Use dedicated, backed-up Ethereum, Monero, and prover identities with least-privilege host
+  accounts, owner-only secret/state files, encrypted backups, firewalling, and monitored balances.
+- Operate a fully synchronized primary Monero mainnet daemon plus independently operated quorum
+  endpoints. Keep plain HTTP strictly on loopback; require validated TLS for every remote Ethereum,
+  Monero daemon/wallet, and prover RPC, and authenticate private services.
+- Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
+  deadline, fee cap, daemon divergence, stuck transaction, and prover request.
+- Review `maximum_xmr_atomic`, `maximum_bond_wei`, price conversion, fee/proof/EVM reserves,
+  qualification probability, confirmation depths, and all timeouts as explicit loss limits.
+- Rehearse bid replacement, future-height waiting, wallet/prover ambiguous responses, EVM nonce
+  ambiguity, reorg rejection, deadline loss, backup restoration, and operator handoff without real
+  funds.
+
+## 5. Go/no-go record
+
+Two independent reviewers should sign a release record containing all source/artifact hashes,
+audit reports and accepted findings, current proof/request/gateway evidence, deployed runtime data,
+configuration digest, key-custody attestations, tested recovery procedures, and explicit maximum
+loss authorization. Any source, ELF, vkey, SDK, compiler, verifier route, contract, immutable,
+runtime hash, or material policy change reopens the applicable gates.

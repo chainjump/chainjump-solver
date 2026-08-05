@@ -1,0 +1,103 @@
+use std::{path::PathBuf, str::FromStr as _};
+
+use alloy::primitives::B256;
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use chainjump_solver::{
+    Config,
+    prover::{account, adopt_request, resume, submit},
+    workflow::parse_bytes32,
+};
+
+#[derive(Parser)]
+#[command(name = "chainjump-prover", version, about)]
+struct Cli {
+    #[arg(long, default_value = "config/solver.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Query requester balance and the configured fail-closed cost cap.
+    Account,
+    /// Submit one paid Groth16 request and wait for its proof.
+    Submit {
+        swap_id: String,
+        #[arg(long)]
+        sdk_proof: PathBuf,
+        #[arg(long)]
+        evm_proof: PathBuf,
+    },
+    /// Resume a previously recorded request without creating a new one.
+    Resume {
+        swap_id: String,
+        #[arg(long)]
+        sdk_proof: PathBuf,
+        #[arg(long)]
+        evm_proof: PathBuf,
+    },
+    /// Adopt an externally recovered request ID after an interrupted submit.
+    AdoptRequest { swap_id: String, request_id: String },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = Config::load(&cli.config)?;
+    match cli.command {
+        Command::Account => {
+            let quote = account(&config).await?;
+            println!("requester: {}", quote.requester);
+            println!("balance (PROVE wei): {}", quote.balance_wei);
+            println!(
+                "market price (PROVE wei/PGU): {}",
+                quote.market_price_per_pgu_wei
+            );
+            println!("market price timestamp: {}", quote.market_price_as_of);
+            println!("Groth16 base fee (PROVE wei): {}", quote.base_fee_wei);
+            println!(
+                "configured price cap (PROVE wei/PGU): {}",
+                quote.configured_price_per_pgu_wei
+            );
+            println!("PGU limit: {}", quote.pgu_limit);
+            println!(
+                "maximum request cost (PROVE wei): {}",
+                quote.maximum_cost_wei
+            );
+        }
+        Command::Submit {
+            swap_id,
+            sdk_proof,
+            evm_proof,
+        } => {
+            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+            let request = submit(&config, swap_id, &sdk_proof, &evm_proof).await?;
+            println!("request ID: {request:#x}");
+            println!("local verification: passed");
+        }
+        Command::Resume {
+            swap_id,
+            sdk_proof,
+            evm_proof,
+        } => {
+            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+            let request = resume(&config, swap_id, &sdk_proof, &evm_proof).await?;
+            println!("request ID: {request:#x}");
+            println!("local verification: passed");
+        }
+        Command::AdoptRequest {
+            swap_id,
+            request_id,
+        } => {
+            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+            let request_id = B256::from_str(&request_id)?;
+            adopt_request(&config, swap_id, request_id)?;
+            println!("request ID adopted: {request_id:#x}");
+            println!("new paid request submitted: no");
+        }
+    }
+    Ok(())
+}

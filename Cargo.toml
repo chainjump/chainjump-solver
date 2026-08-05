@@ -1,0 +1,76 @@
+[package]
+name = "chainjump-solver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "GPL-3.0-only"
+publish = false
+description = "Deployment-candidate solver for Chainjump bonded ETH-to-XMR intent swaps"
+default-run = "chainjump-solver"
+
+[features]
+default = []
+network-prover = ["dep:rustls", "dep:sp1-sdk"]
+
+[dependencies]
+alloy = { version = "=2.3.0", default-features = false, features = [
+    "contract",
+    "providers",
+    "reqwest-rustls-tls",
+    "rpc-types",
+    "signer-local",
+    "sol-types",
+    "std",
+] }
+anyhow = "=1.0.103"
+chainjump-protocol = { path = "../chainjump/crates/protocol" }
+clap = { version = "=4.5.50", features = ["derive"] }
+curve25519-dalek = { version = "=4.1.3", default-features = false, features = ["alloc", "precomputed-tables"] }
+fs4 = "=1.1.0"
+hex = "=0.4.3"
+http-auth = "=0.1.10"
+num-bigint = "=0.4.8"
+reqwest = { version = "=0.13.3", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "=0.23.35", optional = true, features = ["ring"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+sha2 = "=0.10.9"
+sp1-sdk = { version = "=6.3.1", optional = true, default-features = false, features = ["network"] }
+tempfile = "=3.23.0"
+thiserror = "=2.0.17"
+tiny-keccak = { version = "=2.0.2", features = ["keccak"] }
+tokio = { version = "=1.48.0", features = ["macros", "rt-multi-thread", "signal", "time"] }
+toml = "=0.9.8"
+url = { version = "=2.5.7", features = ["serde"] }
+zeroize = { version = "=1.8.2", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "=1.9.0"
+
+[[bin]]
+name = "chainjump-solver"
+path = "src/main.rs"
+
+[[bin]]
+name = "chainjump-prover"
+path = "src/bin/prover.rs"
+required-features = ["network-prover"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

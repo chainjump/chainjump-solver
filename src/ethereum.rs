@@ -1,0 +1,1069 @@
+//! Exact Ethereum contract reads, local EIP-1559 signing, and idempotent raw
+//! transaction broadcast.
+
+use std::{
+    str::FromStr as _,
+    time::{Duration, Instant},
+};
+
+use alloy::{
+    consensus::{SignableTransaction as _, TxEip1559},
+    eips::eip2718::Encodable2718 as _,
+    primitives::{Address, B256, Bytes, TxKind, U256, keccak256},
+    rpc::types::AccessList,
+    signers::{SignerSync as _, local::PrivateKeySigner},
+    sol,
+    sol_types::SolCall as _,
+};
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::sleep;
+use url::Url;
+
+use crate::{
+    CHAINJUMP_PROGRAM_VKEY, ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
+    config::{EthereumConfig, read_secret_file},
+};
+
+const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+sol! {
+    interface IEthXmrIntentSwap {
+        struct LiveSwapData {
+            address user;
+            bytes recipientAddress;
+            uint256 ethPrincipal;
+            address bestSolver;
+            uint64 bestXmrAmount;
+            uint64 minPaymentHeight;
+            uint128 randomxDifficulty;
+            uint256 auctionEndTimestamp;
+            uint256 deadlineTimestamp;
+        }
+
+        function getSwap(bytes32 swapId) external view returns (LiveSwapData memory swap);
+        function placeBid(bytes32 swapId, uint64 bidXmrAmount) external payable;
+        function settle(bytes32 swapId, bytes32 txid, bytes calldata proof) external;
+        function usedTxid(bytes32 txid) external view returns (bool consumed);
+        function SP1_VERIFIER() external view returns (address verifier);
+        function PROGRAM_VKEY() external view returns (bytes32 vkey);
+        function BOND_BPS() external view returns (uint32 bondBps);
+        function AUCTION_SECONDS() external view returns (uint32 auctionSeconds);
+        function MIN_SETTLEMENT_WINDOW_SECONDS() external view returns (uint32 seconds_);
+        function MAX_SETTLEMENT_WINDOW_SECONDS() external view returns (uint32 seconds_);
+        function SP1_VERIFIER_SELECTOR() external view returns (bytes4 selector);
+        function MIN_GAS_BEFORE_REFUND() external view returns (uint256 minimumGas);
+    }
+}
+
+/// Contract state required by the solver.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveSwap {
+    pub user: Address,
+    pub recipient_address: Vec<u8>,
+    pub eth_principal: U256,
+    pub best_solver: Address,
+    pub best_xmr_amount: u64,
+    pub min_payment_height: u64,
+    pub randomx_difficulty: u128,
+    pub auction_end_timestamp: U256,
+    pub deadline_timestamp: U256,
+}
+
+/// Reviewed immutable deployment values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Deployment {
+    pub verifier: Address,
+    pub program_vkey: B256,
+    pub bond_bps: u32,
+    pub auction_seconds: u32,
+    pub minimum_settlement_window_seconds: u32,
+    pub maximum_settlement_window_seconds: u32,
+    pub verifier_selector: [u8; 4],
+    pub minimum_gas_before_refund: U256,
+}
+
+/// Latest EVM block clock observed by RPC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChainClock {
+    pub number: u64,
+    pub timestamp: u64,
+    pub hash: B256,
+    pub base_fee_per_gas: u128,
+}
+
+/// Locally signed raw transaction. Persist this value before broadcasting it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedTransaction {
+    pub hash: B256,
+    pub raw: Vec<u8>,
+}
+
+impl SignedTransaction {
+    pub fn raw_hex(&self) -> String {
+        format!("0x{}", hex::encode(&self.raw))
+    }
+
+    pub fn from_raw_hex(value: &str) -> Result<Self> {
+        let raw = decode_data(value)?;
+        ensure!(!raw.is_empty(), "signed transaction is empty");
+        Ok(Self {
+            hash: keccak256(&raw),
+            raw,
+        })
+    }
+}
+
+/// Receipt after the configured canonical confirmation depth.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfirmedReceipt {
+    pub transaction_hash: B256,
+    pub block_number: u64,
+    pub block_hash: B256,
+}
+
+#[derive(Clone)]
+struct EthereumRpc {
+    client: Client,
+    url: Url,
+}
+
+impl EthereumRpc {
+    fn new(url: Url) -> Result<Self> {
+        Ok(Self {
+            client: Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .context("building Ethereum RPC client")?,
+            url,
+        })
+    }
+
+    async fn request<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
+        let response = self
+            .client
+            .post(self.url.clone())
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .send()
+            .await
+            .with_context(|| format!("sending Ethereum {method}"))?;
+        let status = response.status();
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("reading Ethereum {method}"))?
+        {
+            ensure!(
+                bytes.len().saturating_add(chunk.len()) <= MAX_RPC_RESPONSE_BYTES,
+                "Ethereum {method} response exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        ensure!(
+            status.is_success(),
+            "Ethereum {method} HTTP failure {status}: {}",
+            bounded_body(&bytes)
+        );
+        let envelope: RpcEnvelope<T> = serde_json::from_slice(&bytes)
+            .with_context(|| format!("decoding Ethereum {method}: {}", bounded_body(&bytes)))?;
+        ensure!(
+            envelope.jsonrpc.as_deref() == Some("2.0") && envelope.id == Some(Value::from(1)),
+            "Ethereum {method} response has the wrong JSON-RPC version or ID"
+        );
+        if let Some(error) = envelope.error {
+            bail!("Ethereum {method} error {}: {}", error.code, error.message);
+        }
+        envelope
+            .result
+            .with_context(|| format!("Ethereum {method} omitted result"))
+    }
+}
+
+/// Client bound to one configured chain and contract. The signer is loaded from
+/// an owner-only file and never sent to an RPC endpoint.
+pub struct ChainjumpContract {
+    rpc: EthereumRpc,
+    chain_id: u64,
+    address: Address,
+    signer: Option<PrivateKeySigner>,
+    bid_gas_limit: u64,
+    settle_gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    confirmations: u64,
+    receipt_timeout: Duration,
+    expected_bond_bps: u32,
+    expected_auction_seconds: u32,
+    expected_minimum_settlement_window_seconds: u32,
+    expected_maximum_settlement_window_seconds: u32,
+}
+
+impl ChainjumpContract {
+    /// Connect read-only or load the local signer for transaction commands.
+    pub async fn connect(config: &EthereumConfig, load_signer: bool) -> Result<Self> {
+        let rpc = EthereumRpc::new(config.rpc_url.clone())?;
+        let address = Address::from_str(&config.contract_address)
+            .context("parsing settlement contract address")?;
+        let chain_id = parse_quantity_u64(&rpc.request::<String>("eth_chainId", json!([])).await?)?;
+        ensure!(
+            chain_id == config.chain_id,
+            "Ethereum RPC is on chain {chain_id}, expected {}",
+            config.chain_id
+        );
+        let code: String = rpc
+            .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+            .await?;
+        let code = decode_data(&code)?;
+        ensure!(!code.is_empty(), "settlement address has no contract code");
+        let expected_code_hash = B256::from_str(&config.contract_code_keccak)
+            .context("parsing configured contract code Keccak")?;
+        ensure!(
+            keccak256(&code) == expected_code_hash,
+            "settlement contract runtime hash is not approved"
+        );
+        let signer = if load_signer {
+            let key = read_secret_file(&config.signer_key_file)?;
+            Some(PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")?)
+        } else {
+            None
+        };
+        Ok(Self {
+            rpc,
+            chain_id,
+            address,
+            signer,
+            bid_gas_limit: config.bid_gas_limit,
+            settle_gas_limit: config.settle_gas_limit,
+            max_fee_per_gas: config.max_fee_per_gas_wei,
+            max_priority_fee_per_gas: config.max_priority_fee_per_gas_wei,
+            confirmations: config.confirmations,
+            receipt_timeout: Duration::from_secs(config.receipt_timeout_seconds),
+            expected_bond_bps: config.expected_bond_bps,
+            expected_auction_seconds: config.expected_auction_seconds,
+            expected_minimum_settlement_window_seconds: config
+                .expected_minimum_settlement_window_seconds,
+            expected_maximum_settlement_window_seconds: config
+                .expected_maximum_settlement_window_seconds,
+        })
+    }
+
+    pub const fn address(&self) -> Address {
+        self.address
+    }
+
+    pub const fn confirmations(&self) -> u64 {
+        self.confirmations
+    }
+
+    pub async fn wait_until_block(&self, minimum: u64) -> Result<ChainClock> {
+        let started = Instant::now();
+        loop {
+            ensure!(
+                started.elapsed() < self.receipt_timeout,
+                "timed out waiting for EVM confirmation block"
+            );
+            let clock = self.latest_clock().await?;
+            if clock.number >= minimum {
+                return Ok(clock);
+            }
+            sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    /// Wait until `block_number` has the configured depth, then require its
+    /// exact hash to remain canonical. This is used to anchor auction closure
+    /// before the irreversible Monero payment.
+    pub async fn wait_canonical_confirmations(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+    ) -> Result<u64> {
+        let required = block_number
+            .checked_add(self.confirmations - 1)
+            .context("EVM confirmation height overflow")?;
+        self.wait_until_block(required).await?;
+        let canonical = self.block_clock(block_number).await?;
+        ensure!(
+            canonical.hash == block_hash,
+            "award anchor block is no longer canonical"
+        );
+        Ok(required)
+    }
+
+    pub fn signer_address(&self) -> Result<Address> {
+        self.signer
+            .as_ref()
+            .map(PrivateKeySigner::address)
+            .context("this command requires the Ethereum signer")
+    }
+
+    pub async fn latest_clock(&self) -> Result<ChainClock> {
+        let block: RpcBlock = self
+            .rpc
+            .request("eth_getBlockByNumber", json!(["latest", false]))
+            .await?;
+        parse_clock(block, "latest")
+    }
+
+    pub async fn block_clock(&self, number: u64) -> Result<ChainClock> {
+        let block: RpcBlock = self
+            .rpc
+            .request(
+                "eth_getBlockByNumber",
+                json!([format!("0x{number:x}"), false]),
+            )
+            .await?;
+        let clock = parse_clock(block, "numbered")?;
+        ensure!(
+            clock.number == number,
+            "Ethereum RPC returned the wrong numbered block"
+        );
+        Ok(clock)
+    }
+
+    /// Refuse to sign a transaction whose configured cap cannot pay the
+    /// current base fee plus its configured priority fee.
+    pub fn ensure_fee_cap(&self, clock: &ChainClock) -> Result<()> {
+        let required = clock
+            .base_fee_per_gas
+            .checked_add(self.max_priority_fee_per_gas)
+            .context("current EVM fee requirement overflows u128")?;
+        ensure!(
+            self.max_fee_per_gas >= required,
+            "configured max fee per gas is below current base fee plus priority fee"
+        );
+        Ok(())
+    }
+
+    pub async fn live_swap(&self, swap_id: [u8; 32]) -> Result<LiveSwap> {
+        let output = self
+            .call(
+                IEthXmrIntentSwap::getSwapCall {
+                    swapId: B256::from(swap_id),
+                }
+                .abi_encode(),
+                None,
+                None,
+            )
+            .await?;
+        let decoded = IEthXmrIntentSwap::getSwapCall::abi_decode_returns(&output)
+            .context("decoding getSwap result")?;
+        let swap = decoded;
+        Ok(LiveSwap {
+            user: swap.user,
+            recipient_address: swap.recipientAddress.to_vec(),
+            eth_principal: swap.ethPrincipal,
+            best_solver: swap.bestSolver,
+            best_xmr_amount: swap.bestXmrAmount,
+            min_payment_height: swap.minPaymentHeight,
+            randomx_difficulty: swap.randomxDifficulty,
+            auction_end_timestamp: swap.auctionEndTimestamp,
+            deadline_timestamp: swap.deadlineTimestamp,
+        })
+    }
+
+    pub async fn deployment(&self) -> Result<Deployment> {
+        let verifier = self
+            .decode_call(IEthXmrIntentSwap::SP1_VERIFIERCall {})
+            .await?;
+        let program_vkey = self
+            .decode_call(IEthXmrIntentSwap::PROGRAM_VKEYCall {})
+            .await?;
+        let bond_bps = self.decode_call(IEthXmrIntentSwap::BOND_BPSCall {}).await?;
+        let auction_seconds = self
+            .decode_call(IEthXmrIntentSwap::AUCTION_SECONDSCall {})
+            .await?;
+        let minimum_settlement_window_seconds = self
+            .decode_call(IEthXmrIntentSwap::MIN_SETTLEMENT_WINDOW_SECONDSCall {})
+            .await?;
+        let maximum_settlement_window_seconds = self
+            .decode_call(IEthXmrIntentSwap::MAX_SETTLEMENT_WINDOW_SECONDSCall {})
+            .await?;
+        let verifier_selector = self
+            .decode_call(IEthXmrIntentSwap::SP1_VERIFIER_SELECTORCall {})
+            .await?
+            .0;
+        let minimum_gas_before_refund = self
+            .decode_call(IEthXmrIntentSwap::MIN_GAS_BEFORE_REFUNDCall {})
+            .await?;
+        Ok(Deployment {
+            verifier,
+            program_vkey,
+            bond_bps,
+            auction_seconds,
+            minimum_settlement_window_seconds,
+            maximum_settlement_window_seconds,
+            verifier_selector,
+            minimum_gas_before_refund,
+        })
+    }
+
+    /// Require the live deployment to use the reviewed guest/gateway route.
+    pub async fn verify_reviewed_deployment(&self) -> Result<Deployment> {
+        let deployment = self.deployment().await?;
+        let expected_gateway = Address::from_str(ETHEREUM_SP1_GATEWAY).expect("constant gateway");
+        let expected_vkey = B256::from_str(CHAINJUMP_PROGRAM_VKEY).expect("constant vkey");
+        ensure!(
+            deployment.verifier == expected_gateway,
+            "contract uses an unreviewed SP1 gateway"
+        );
+        ensure!(
+            deployment.program_vkey == expected_vkey,
+            "contract uses an unreviewed guest vkey"
+        );
+        ensure!(
+            deployment.verifier_selector == SP1_GROTH16_SELECTOR,
+            "contract uses an unreviewed SP1 verifier selector"
+        );
+        ensure!(deployment.bond_bps != 0, "contract has a zero bond rate");
+        ensure!(
+            deployment.bond_bps == self.expected_bond_bps,
+            "contract bond rate differs from reviewed configuration"
+        );
+        ensure!(
+            deployment.auction_seconds == self.expected_auction_seconds,
+            "contract auction duration differs from reviewed configuration"
+        );
+        ensure!(
+            deployment.minimum_settlement_window_seconds
+                == self.expected_minimum_settlement_window_seconds
+                && deployment.maximum_settlement_window_seconds
+                    == self.expected_maximum_settlement_window_seconds,
+            "contract settlement window bounds differ from reviewed configuration"
+        );
+        ensure!(
+            deployment.minimum_gas_before_refund >= U256::from(100_000),
+            "contract refund gas reserve is below reviewed value"
+        );
+        Ok(deployment)
+    }
+
+    pub async fn account_balance(&self, address: Address) -> Result<U256> {
+        let value: String = self
+            .rpc
+            .request("eth_getBalance", json!([format!("{address:#x}"), "latest"]))
+            .await?;
+        parse_quantity_u256(&value)
+    }
+
+    pub async fn account_code(&self, address: Address) -> Result<Vec<u8>> {
+        let value: String = self
+            .rpc
+            .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+            .await?;
+        decode_data(&value)
+    }
+
+    pub async fn transaction_used(&self, txid: [u8; 32]) -> Result<bool> {
+        let output = self
+            .call(
+                IEthXmrIntentSwap::usedTxidCall {
+                    txid: B256::from(txid),
+                }
+                .abi_encode(),
+                None,
+                None,
+            )
+            .await?;
+        IEthXmrIntentSwap::usedTxidCall::abi_decode_returns(&output)
+            .context("decoding usedTxid result")
+    }
+
+    pub fn solver_bond(principal: U256, bond_bps: u32) -> Result<U256> {
+        principal
+            .checked_mul(U256::from(bond_bps))
+            .map(|product| product / U256::from(10_000))
+            .context("solver bond multiplication overflows uint256")
+    }
+
+    /// Sign but do not broadcast a bid. The caller must persist the result.
+    pub async fn sign_bid(
+        &self,
+        swap_id: [u8; 32],
+        bid_xmr_amount: u64,
+        bond: U256,
+    ) -> Result<SignedTransaction> {
+        let calldata = IEthXmrIntentSwap::placeBidCall {
+            swapId: B256::from(swap_id),
+            bidXmrAmount: bid_xmr_amount,
+        }
+        .abi_encode();
+        self.sign_contract_call(calldata, bond, self.bid_gas_limit)
+            .await
+    }
+
+    /// Sign but do not broadcast settlement. The proof must already contain
+    /// the route selector required by the contract.
+    pub async fn sign_settlement(
+        &self,
+        swap_id: [u8; 32],
+        txid: [u8; 32],
+        proof: Vec<u8>,
+    ) -> Result<SignedTransaction> {
+        ensure!(
+            proof.starts_with(&SP1_GROTH16_SELECTOR),
+            "settlement proof has the wrong SP1 route selector"
+        );
+        let calldata = IEthXmrIntentSwap::settleCall {
+            swapId: B256::from(swap_id),
+            txid: B256::from(txid),
+            proof: Bytes::from(proof),
+        }
+        .abi_encode();
+        self.sign_contract_call(calldata, U256::ZERO, self.settle_gas_limit)
+            .await
+    }
+
+    async fn sign_contract_call(
+        &self,
+        calldata: Vec<u8>,
+        value: U256,
+        gas_limit: u64,
+    ) -> Result<SignedTransaction> {
+        let signer = self
+            .signer
+            .as_ref()
+            .context("this command requires the Ethereum signer")?;
+        let clock = self.latest_clock().await?;
+        self.ensure_fee_cap(&clock)?;
+        self.call_with_gas(
+            calldata.clone(),
+            Some(signer.address()),
+            Some(value),
+            Some(gas_limit),
+        )
+        .await
+        .context("pre-broadcast eth_call simulation failed")?;
+        let nonce_text: String = self
+            .rpc
+            .request(
+                "eth_getTransactionCount",
+                json!([format!("{:#x}", signer.address()), "pending"]),
+            )
+            .await?;
+        let nonce = parse_quantity_u64(&nonce_text)?;
+        let transaction = TxEip1559 {
+            chain_id: self.chain_id,
+            nonce,
+            gas_limit,
+            max_fee_per_gas: self.max_fee_per_gas,
+            max_priority_fee_per_gas: self.max_priority_fee_per_gas,
+            to: TxKind::Call(self.address),
+            value,
+            access_list: AccessList::default(),
+            input: Bytes::from(calldata),
+        };
+        let signature = signer
+            .sign_hash_sync(&transaction.signature_hash())
+            .context("signing EIP-1559 transaction")?;
+        let signed = transaction.into_signed(signature);
+        let mut raw = Vec::new();
+        signed.encode_2718(&mut raw);
+        Ok(SignedTransaction {
+            hash: keccak256(&raw),
+            raw,
+        })
+    }
+
+    /// Broadcast an already persisted raw transaction. "Already known" is
+    /// treated as success only when the node can retrieve the exact hash.
+    pub async fn broadcast(&self, transaction: &SignedTransaction) -> Result<B256> {
+        let result = self
+            .rpc
+            .request::<String>(
+                "eth_sendRawTransaction",
+                json!([format!("0x{}", hex::encode(&transaction.raw))]),
+            )
+            .await;
+        match result {
+            Ok(hash) => {
+                let hash = B256::from_str(&hash).context("parsing broadcast transaction hash")?;
+                ensure!(
+                    hash == transaction.hash,
+                    "RPC returned a different transaction hash"
+                );
+                Ok(hash)
+            }
+            Err(error) => {
+                let known: Option<Value> = self
+                    .rpc
+                    .request(
+                        "eth_getTransactionByHash",
+                        json!([format!("{:#x}", transaction.hash)]),
+                    )
+                    .await?;
+                if known.is_some() {
+                    Ok(transaction.hash)
+                } else {
+                    Err(error).context("broadcasting raw transaction")
+                }
+            }
+        }
+    }
+
+    pub async fn wait_confirmed(&self, transaction_hash: B256) -> Result<ConfirmedReceipt> {
+        let started = Instant::now();
+        loop {
+            ensure!(
+                started.elapsed() < self.receipt_timeout,
+                "timed out waiting for EVM receipt"
+            );
+            let receipt: Option<RpcReceipt> = self
+                .rpc
+                .request(
+                    "eth_getTransactionReceipt",
+                    json!([format!("{transaction_hash:#x}")]),
+                )
+                .await?;
+            if let Some(receipt) = receipt {
+                let status = parse_quantity_u64(&receipt.status)?;
+                ensure!(status == 1, "EVM transaction reverted");
+                let block_number = parse_quantity_u64(&receipt.block_number)?;
+                let block_hash =
+                    B256::from_str(&receipt.block_hash).context("parsing receipt block hash")?;
+                let returned_hash =
+                    B256::from_str(&receipt.transaction_hash).context("parsing receipt tx hash")?;
+                ensure!(
+                    returned_hash == transaction_hash,
+                    "receipt has the wrong transaction hash"
+                );
+                let clock = self.latest_clock().await?;
+                let required = block_number
+                    .checked_add(self.confirmations - 1)
+                    .context("EVM confirmation height overflow")?;
+                if clock.number >= required {
+                    let canonical: RpcBlock = self
+                        .rpc
+                        .request(
+                            "eth_getBlockByNumber",
+                            json!([format!("0x{block_number:x}"), false]),
+                        )
+                        .await?;
+                    ensure!(
+                        B256::from_str(&canonical.hash).context("parsing canonical block hash")?
+                            == block_hash,
+                        "receipt block is no longer canonical"
+                    );
+                    return Ok(ConfirmedReceipt {
+                        transaction_hash,
+                        block_number,
+                        block_hash,
+                    });
+                }
+            }
+            sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    async fn call(
+        &self,
+        calldata: Vec<u8>,
+        from: Option<Address>,
+        value: Option<U256>,
+    ) -> Result<Vec<u8>> {
+        self.call_with_gas(calldata, from, value, None).await
+    }
+
+    async fn call_with_gas(
+        &self,
+        calldata: Vec<u8>,
+        from: Option<Address>,
+        value: Option<U256>,
+        gas_limit: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let mut transaction = serde_json::Map::new();
+        transaction.insert("to".into(), json!(format!("{:#x}", self.address)));
+        transaction.insert("data".into(), json!(format!("0x{}", hex::encode(calldata))));
+        if let Some(from) = from {
+            transaction.insert("from".into(), json!(format!("{from:#x}")));
+        }
+        if let Some(value) = value {
+            transaction.insert("value".into(), json!(format!("0x{value:x}")));
+        }
+        if let Some(gas_limit) = gas_limit {
+            transaction.insert("gas".into(), json!(format!("0x{gas_limit:x}")));
+        }
+        let output: String = self
+            .rpc
+            .request("eth_call", json!([Value::Object(transaction), "latest"]))
+            .await?;
+        decode_data(&output)
+    }
+
+    async fn decode_call<C>(&self, call: C) -> Result<C::Return>
+    where
+        C: alloy::sol_types::SolCall,
+    {
+        let output = self.call(call.abi_encode(), None, None).await?;
+        C::abi_decode_returns(&output).context("decoding immutable getter")
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcEnvelope<T> {
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    result: Option<T>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct RpcBlock {
+    number: String,
+    timestamp: String,
+    hash: String,
+    #[serde(rename = "baseFeePerGas")]
+    base_fee_per_gas: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcReceipt {
+    transaction_hash: String,
+    block_number: String,
+    block_hash: String,
+    status: String,
+}
+
+fn parse_clock(block: RpcBlock, description: &str) -> Result<ChainClock> {
+    Ok(ChainClock {
+        number: parse_quantity_u64(&block.number)?,
+        timestamp: parse_quantity_u64(&block.timestamp)?,
+        hash: B256::from_str(&block.hash)
+            .with_context(|| format!("parsing {description} block hash"))?,
+        base_fee_per_gas: u128::try_from(parse_quantity_u256(&block.base_fee_per_gas)?)
+            .with_context(|| format!("{description} block base fee does not fit u128"))?,
+    })
+}
+
+fn parse_quantity_u64(value: &str) -> Result<u64> {
+    let digits = value
+        .strip_prefix("0x")
+        .context("Ethereum quantity is not 0x-prefixed")?;
+    ensure!(!digits.is_empty(), "Ethereum quantity is empty");
+    ensure!(
+        digits == "0" || !digits.starts_with('0'),
+        "Ethereum quantity has leading zeroes"
+    );
+    u64::from_str_radix(digits, 16).context("Ethereum quantity does not fit u64")
+}
+
+fn parse_quantity_u256(value: &str) -> Result<U256> {
+    let digits = value
+        .strip_prefix("0x")
+        .context("Ethereum quantity is not 0x-prefixed")?;
+    ensure!(!digits.is_empty(), "Ethereum quantity is empty");
+    ensure!(
+        digits == "0" || !digits.starts_with('0'),
+        "Ethereum quantity has leading zeroes"
+    );
+    U256::from_str_radix(digits, 16).context("Ethereum quantity does not fit uint256")
+}
+
+fn decode_data(value: &str) -> Result<Vec<u8>> {
+    let digits = value
+        .strip_prefix("0x")
+        .context("Ethereum data is not 0x-prefixed")?;
+    ensure!(
+        digits.len().is_multiple_of(2),
+        "Ethereum data has odd hex length"
+    );
+    hex::decode(digits).context("Ethereum data is malformed hex")
+}
+
+fn bounded_body(body: &[u8]) -> String {
+    const LIMIT: usize = 512;
+    let mut rendered = String::from_utf8_lossy(&body[..body.len().min(LIMIT)]).into_owned();
+    if body.len() > LIMIT {
+        rendered.push('…');
+    }
+    rendered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn exact_contract_calldata_matches_solidity_abi() {
+        let swap = [0x11; 32];
+        let bid = IEthXmrIntentSwap::placeBidCall {
+            swapId: B256::from(swap),
+            bidXmrAmount: 0x0102_0304_0506_0708,
+        }
+        .abi_encode();
+        assert_eq!(&bid[..4], &keccak256("placeBid(bytes32,uint64)")[..4]);
+        assert_eq!(&bid[4..36], &swap);
+        assert_eq!(&bid[60..68], &0x0102_0304_0506_0708u64.to_be_bytes());
+
+        let proof = SP1_GROTH16_SELECTOR.to_vec();
+        let settle = IEthXmrIntentSwap::settleCall {
+            swapId: B256::from(swap),
+            txid: B256::repeat_byte(0x22),
+            proof: Bytes::from(proof.clone()),
+        }
+        .abi_encode();
+        assert_eq!(
+            &settle[..4],
+            &keccak256("settle(bytes32,bytes32,bytes)")[..4]
+        );
+        assert!(settle.windows(4).any(|window| window == proof));
+    }
+
+    #[test]
+    fn bond_is_exact_checked_floor_arithmetic() {
+        assert_eq!(
+            ChainjumpContract::solver_bond(U256::from(99), 100).unwrap(),
+            U256::ZERO
+        );
+        assert_eq!(
+            ChainjumpContract::solver_bond(U256::from(10_001), 333).unwrap(),
+            U256::from(333)
+        );
+        assert!(ChainjumpContract::solver_bond(U256::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn quantities_are_canonical_and_bounded() {
+        assert_eq!(parse_quantity_u64("0x0").unwrap(), 0);
+        assert_eq!(parse_quantity_u64("0xff").unwrap(), 255);
+        assert!(parse_quantity_u64("0x00").is_err());
+        assert!(parse_quantity_u64("ff").is_err());
+        assert!(parse_quantity_u64("0x10000000000000000").is_err());
+    }
+
+    #[tokio::test]
+    async fn confirmed_receipt_is_rechecked_against_the_canonical_block() {
+        let transaction_hash = B256::repeat_byte(0x11);
+        let receipt_block_hash = B256::repeat_byte(0x22);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({
+                    "transactionHash": format!("{transaction_hash:#x}"),
+                    "blockNumber": "0xa",
+                    "blockHash": format!("{receipt_block_hash:#x}"),
+                    "status": "0x1"
+                }),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(11, B256::repeat_byte(0x33)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, receipt_block_hash),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+        let receipt = contract.wait_confirmed(transaction_hash).await.unwrap();
+        assert_eq!(receipt.block_number, 10);
+        assert_eq!(receipt.block_hash, receipt_block_hash);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmed_receipt_rejects_a_reorged_block() {
+        let transaction_hash = B256::repeat_byte(0x44);
+        let receipt_block_hash = B256::repeat_byte(0x55);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({
+                    "transactionHash": format!("{transaction_hash:#x}"),
+                    "blockNumber": "0x20",
+                    "blockHash": format!("{receipt_block_hash:#x}"),
+                    "status": "0x1"
+                }),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(33, B256::repeat_byte(0x66)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x20", false]),
+                result: rpc_block(32, B256::repeat_byte(0x77)),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+        assert!(contract.wait_confirmed(transaction_hash).await.is_err());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn award_anchor_requires_canonical_confirmation_depth() {
+        let anchor_hash = B256::repeat_byte(0x91);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(11, B256::repeat_byte(0x92)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, anchor_hash),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+        assert_eq!(
+            contract
+                .wait_canonical_confirmations(10, anchor_hash)
+                .await
+                .unwrap(),
+            11
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn award_anchor_rejects_a_deep_reorganization() {
+        let anchor_hash = B256::repeat_byte(0xa1);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(11, B256::repeat_byte(0xa2)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, B256::repeat_byte(0xa3)),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+        assert!(
+            contract
+                .wait_canonical_confirmations(10, anchor_hash)
+                .await
+                .is_err()
+        );
+        server.join().unwrap();
+    }
+
+    struct RpcExpectation {
+        method: &'static str,
+        params: Value,
+        result: Value,
+    }
+
+    fn rpc_block(number: u64, hash: B256) -> Value {
+        json!({
+            "number": format!("0x{number:x}"),
+            "timestamp": "0x6553f100",
+            "hash": format!("{hash:#x}"),
+            "baseFeePerGas": "0x1"
+        })
+    }
+
+    fn test_contract(url: Url, confirmations: u64) -> ChainjumpContract {
+        ChainjumpContract {
+            rpc: EthereumRpc::new(url).unwrap(),
+            chain_id: 1,
+            address: Address::repeat_byte(0x88),
+            signer: None,
+            bid_gas_limit: 300_000,
+            settle_gas_limit: 2_000_000,
+            max_fee_per_gas: 100_000_000_000,
+            max_priority_fee_per_gas: 3_000_000_000,
+            confirmations,
+            receipt_timeout: Duration::from_secs(2),
+            expected_bond_bps: 1_000,
+            expected_auction_seconds: 60,
+            expected_minimum_settlement_window_seconds: 600,
+            expected_maximum_settlement_window_seconds: 3_600,
+        }
+    }
+
+    fn serve_rpc(expectations: Vec<RpcExpectation>) -> (Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for expectation in expectations {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_http_request(&mut stream);
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                let request: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(request["jsonrpc"], "2.0");
+                assert_eq!(request["id"], 1);
+                assert_eq!(request["method"], expectation.method);
+                assert_eq!(request["params"], expectation.params);
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": expectation.result
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{address}").parse().unwrap(), server)
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "client closed before sending headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(str::trim)
+                    .map(str::parse)
+            })
+            .unwrap()
+            .unwrap();
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "client closed before sending its body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        request.truncate(header_end + content_length);
+        String::from_utf8(request).unwrap()
+    }
+}

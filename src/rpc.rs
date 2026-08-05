@@ -1,0 +1,829 @@
+//! Minimal strict clients for the pinned Monero daemon and wallet RPC methods.
+
+use std::{
+    convert::TryFrom as _,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use http_auth::{PasswordClient, PasswordParams};
+use reqwest::{Client, StatusCode, header};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use url::Url;
+use zeroize::Zeroizing;
+
+static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Optional HTTP Basic/Digest credentials. Passwords are zeroized on drop.
+#[derive(Clone)]
+pub struct RpcCredentials {
+    username: String,
+    password: Zeroizing<String>,
+}
+
+impl RpcCredentials {
+    pub fn new(username: String, password: Zeroizing<String>) -> Self {
+        Self { username, password }
+    }
+}
+
+/// HTTP JSON client with optional RFC-compliant challenge authentication.
+#[derive(Clone)]
+pub struct HttpJsonClient {
+    client: Client,
+    base_url: Url,
+    credentials: Option<RpcCredentials>,
+}
+
+impl HttpJsonClient {
+    pub fn new(base_url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building HTTP RPC client")?;
+        Ok(Self {
+            client,
+            base_url,
+            credentials,
+        })
+    }
+
+    async fn post<T: DeserializeOwned>(&self, endpoint: &Url, body: &[u8]) -> Result<T> {
+        let response = self
+            .client
+            .post(endpoint.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec())
+            .send()
+            .await
+            .with_context(|| format!("sending RPC request to {endpoint}"))?;
+
+        let response = if response.status() == StatusCode::UNAUTHORIZED {
+            let credentials = self.credentials.as_ref().context(
+                "RPC endpoint requested authentication but no credentials are configured",
+            )?;
+            let challenge = response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .context("RPC authentication response omitted WWW-Authenticate")?
+                .to_str()
+                .context("RPC authentication challenge is not ASCII")?;
+            let mut password_client = PasswordClient::try_from(challenge).map_err(|error| {
+                anyhow::anyhow!("unsupported RPC authentication challenge: {error}")
+            })?;
+            let uri = match endpoint.query() {
+                Some(query) => format!("{}?{query}", endpoint.path()),
+                None => endpoint.path().to_owned(),
+            };
+            let authorization = password_client
+                .respond(&PasswordParams {
+                    username: &credentials.username,
+                    password: &credentials.password,
+                    uri: &uri,
+                    method: "POST",
+                    body: Some(body),
+                })
+                .map_err(|error| anyhow::anyhow!("constructing RPC authorization: {error}"))?;
+            self.client
+                .post(endpoint.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, authorization)
+                .body(body.to_vec())
+                .send()
+                .await
+                .with_context(|| format!("sending authenticated RPC request to {endpoint}"))?
+        } else {
+            response
+        };
+
+        let status = response.status();
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .with_context(|| format!("reading RPC response from {endpoint}"))?
+        {
+            ensure!(
+                bytes.len().saturating_add(chunk.len()) <= MAX_RPC_RESPONSE_BYTES,
+                "RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        ensure!(
+            status.is_success(),
+            "RPC HTTP failure from {endpoint}: {status}: {}",
+            bounded_body(&bytes)
+        );
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "decoding RPC JSON from {endpoint}: {}",
+                bounded_body(&bytes)
+            )
+        })
+    }
+
+    pub async fn json_rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
+        let endpoint = endpoint(&self.base_url, "json_rpc")?;
+        let request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": method,
+            "params": params,
+        }))
+        .context("encoding JSON-RPC request")?;
+        let envelope: JsonRpcEnvelope<T> = self.post(&endpoint, &body).await?;
+        ensure!(
+            envelope.jsonrpc.as_deref() == Some("2.0"),
+            "{method} JSON-RPC response has the wrong version"
+        );
+        ensure!(
+            envelope.id == Some(Value::from(request_id)),
+            "{method} JSON-RPC response has the wrong request ID"
+        );
+        if let Some(error) = envelope.error {
+            bail!("{method} JSON-RPC error {}: {}", error.code, error.message);
+        }
+        envelope
+            .result
+            .with_context(|| format!("{method} JSON-RPC response omitted result"))
+    }
+
+    pub async fn endpoint<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let endpoint = endpoint(&self.base_url, path)?;
+        let body = serde_json::to_vec(body).context("encoding RPC request")?;
+        self.post(&endpoint, &body).await
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonRpcEnvelope<T> {
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    result: Option<T>,
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Deserialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+/// Monero daemon endpoint.
+#[derive(Clone)]
+pub struct MoneroDaemon {
+    http: HttpJsonClient,
+}
+
+impl MoneroDaemon {
+    pub fn new(url: Url) -> Result<Self> {
+        Ok(Self {
+            http: HttpJsonClient::new(url, None)?,
+        })
+    }
+
+    pub async fn info(&self) -> Result<DaemonInfo> {
+        let info: DaemonInfo = self.http.endpoint("get_info", &json!({})).await?;
+        validate_status(&info.status, info.untrusted)?;
+        ensure!(info.mainnet, "Monero daemon is not on mainnet");
+        ensure!(!info.busy_syncing, "Monero daemon is still syncing");
+        ensure!(
+            info.synchronized,
+            "Monero daemon does not report synchronized state"
+        );
+        ensure!(
+            info.height != 0,
+            "Monero daemon returned zero blockchain height"
+        );
+        ensure!(
+            is_hash(&info.top_block_hash),
+            "Monero daemon returned a malformed top block hash"
+        );
+        Ok(info)
+    }
+
+    pub async fn block(&self, height: u64, fill_pow_hash: bool) -> Result<DaemonBlock> {
+        let result: GetBlockResult = self
+            .http
+            .json_rpc(
+                "get_block",
+                json!({"height": height, "fill_pow_hash": fill_pow_hash}),
+            )
+            .await?;
+        validate_status(&result.status, result.untrusted)?;
+        let decoded: BlockJson =
+            serde_json::from_str(&result.json).context("decoding daemon's embedded block JSON")?;
+        ensure!(
+            result.block_header.height == height,
+            "daemon returned the wrong block height"
+        );
+        ensure!(
+            decoded.major_version == result.block_header.major_version,
+            "block version mismatch"
+        );
+        ensure!(
+            decoded.minor_version == result.block_header.minor_version,
+            "block minor version mismatch"
+        );
+        ensure!(
+            decoded.timestamp == result.block_header.timestamp,
+            "block timestamp mismatch"
+        );
+        ensure!(
+            decoded.prev_id == result.block_header.prev_hash,
+            "block previous hash mismatch"
+        );
+        ensure!(
+            decoded.nonce == result.block_header.nonce,
+            "block nonce mismatch"
+        );
+        ensure!(
+            u64::try_from(decoded.tx_hashes.len()).context("block transaction count overflow")?
+                == result.block_header.num_txes,
+            "block transaction count mismatch"
+        );
+        ensure!(
+            result
+                .miner_tx_hash
+                .eq_ignore_ascii_case(&result.block_header.miner_tx_hash),
+            "miner transaction hash mismatch"
+        );
+        Ok(DaemonBlock {
+            height,
+            blob_hex: result.blob,
+            block_hash: result.block_header.hash,
+            major_version: result.block_header.major_version,
+            minor_version: result.block_header.minor_version,
+            timestamp: result.block_header.timestamp,
+            previous_hash: result.block_header.prev_hash,
+            nonce: result.block_header.nonce,
+            miner_tx_hash: result.miner_tx_hash,
+            tx_hashes: decoded.tx_hashes,
+            pow_hash: nonempty(result.block_header.pow_hash),
+            wide_difficulty: result.block_header.wide_difficulty,
+            orphan: result.block_header.orphan_status,
+        })
+    }
+
+    pub async fn header(&self, height: u64, fill_pow_hash: bool) -> Result<BlockHeader> {
+        let result: GetHeaderResult = self
+            .http
+            .json_rpc(
+                "get_block_header_by_height",
+                json!({"height": height, "fill_pow_hash": fill_pow_hash}),
+            )
+            .await?;
+        validate_status(&result.status, result.untrusted)?;
+        ensure!(
+            result.block_header.height == height,
+            "daemon returned the wrong block height"
+        );
+        Ok(result.block_header)
+    }
+
+    pub async fn transactions(
+        &self,
+        hashes: &[String],
+        prune: bool,
+    ) -> Result<Vec<DaemonTransaction>> {
+        ensure!(!hashes.is_empty(), "transaction request must not be empty");
+        let result: GetTransactionsResult = self
+            .http
+            .endpoint(
+                "get_transactions",
+                &json!({
+                    "txs_hashes": hashes,
+                    "decode_as_json": false,
+                    "prune": prune,
+                    // Monero leaves `as_hex` empty whenever `split` is true.
+                    // Payment transactions need the split-pruned form, while
+                    // miner transactions need the complete `as_hex` blob.
+                    "split": prune,
+                }),
+            )
+            .await?;
+        validate_status(&result.status, result.untrusted)?;
+        ensure!(
+            result.missed_tx.is_empty(),
+            "daemon did not find transactions: {:?}",
+            result.missed_tx
+        );
+        ensure!(
+            result.txs.len() == hashes.len(),
+            "daemon returned the wrong transaction count"
+        );
+        Ok(result.txs)
+    }
+}
+
+/// Monero wallet endpoint.
+#[derive(Clone)]
+pub struct MoneroWallet {
+    http: HttpJsonClient,
+}
+
+impl MoneroWallet {
+    pub fn new(url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
+        Ok(Self {
+            http: HttpJsonClient::new(url, credentials)?,
+        })
+    }
+
+    pub async fn validate_address(&self, address: &str) -> Result<WalletAddressValidation> {
+        self.http
+            .json_rpc(
+                "validate_address",
+                json!({
+                    "address": address,
+                    "any_net_type": false,
+                    "allow_openalias": false,
+                }),
+            )
+            .await
+    }
+
+    pub async fn balance(&self, account_index: u32) -> Result<WalletBalance> {
+        self.http
+            .json_rpc(
+                "get_balance",
+                json!({"account_index": account_index, "strict": true}),
+            )
+            .await
+    }
+
+    /// Create and sign exactly one unrelayed transaction. The response's tx
+    /// secret key is intentionally not represented in `PreparedTransfer`.
+    pub async fn prepare_transfer(
+        &self,
+        request: &TransferRequest<'_>,
+    ) -> Result<PreparedTransfer> {
+        let transfer: PreparedTransfer = self
+            .http
+            .json_rpc(
+                "transfer",
+                json!({
+                    "destinations": [{
+                        "amount": request.amount,
+                        "address": request.address,
+                    }],
+                    "account_index": request.account_index,
+                    "subaddr_indices": request.subaddress_indices,
+                    "priority": request.priority,
+                    "ring_size": 16,
+                    "unlock_time": 0,
+                    "get_tx_key": false,
+                    "get_tx_hex": false,
+                    "get_tx_metadata": true,
+                    "do_not_relay": true,
+                }),
+            )
+            .await?;
+        ensure!(
+            is_hash(&transfer.tx_hash),
+            "wallet returned malformed payment txid"
+        );
+        ensure!(
+            is_hex_blob(&transfer.tx_metadata),
+            "wallet omitted or malformed relay metadata"
+        );
+        ensure!(
+            transfer.amount == request.amount,
+            "wallet prepared a different destination amount"
+        );
+        Ok(transfer)
+    }
+
+    pub async fn relay_transfer(&self, tx_metadata: &str) -> Result<String> {
+        let result: RelayTransfer = self
+            .http
+            .json_rpc("relay_tx", json!({"hex": tx_metadata}))
+            .await?;
+        ensure!(
+            is_hash(&result.tx_hash),
+            "wallet returned malformed relayed txid"
+        );
+        Ok(result.tx_hash)
+    }
+
+    pub async fn transaction_proof(
+        &self,
+        txid: &str,
+        address: &str,
+        message: &str,
+    ) -> Result<String> {
+        let result: TransactionProof = self
+            .http
+            .json_rpc(
+                "get_tx_proof",
+                json!({"txid": txid, "address": address, "message": message}),
+            )
+            .await?;
+        ensure!(
+            result.signature.starts_with("OutProofV2"),
+            "wallet did not return OutProofV2"
+        );
+        Ok(result.signature)
+    }
+
+    pub async fn transfer_by_txid(&self, txid: &str, account_index: u32) -> Result<WalletTransfer> {
+        let result: GetTransferResult = self
+            .http
+            .json_rpc(
+                "get_transfer_by_txid",
+                json!({"txid": txid, "account_index": account_index}),
+            )
+            .await?;
+        ensure!(
+            result.transfer.txid.eq_ignore_ascii_case(txid),
+            "wallet returned wrong transfer"
+        );
+        Ok(result.transfer)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DaemonInfo {
+    pub height: u64,
+    #[serde(default)]
+    pub target_height: u64,
+    #[serde(default)]
+    pub top_block_hash: String,
+    #[serde(default)]
+    pub busy_syncing: bool,
+    #[serde(default)]
+    pub synchronized: bool,
+    #[serde(default)]
+    pub mainnet: bool,
+    pub status: String,
+    #[serde(default)]
+    pub untrusted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DaemonBlock {
+    pub height: u64,
+    pub blob_hex: String,
+    pub block_hash: String,
+    pub major_version: u64,
+    pub minor_version: u64,
+    pub timestamp: u64,
+    pub previous_hash: String,
+    pub nonce: u32,
+    pub miner_tx_hash: String,
+    pub tx_hashes: Vec<String>,
+    pub pow_hash: Option<String>,
+    pub wide_difficulty: String,
+    pub orphan: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BlockHeader {
+    pub hash: String,
+    pub height: u64,
+    pub major_version: u64,
+    pub minor_version: u64,
+    pub timestamp: u64,
+    pub prev_hash: String,
+    pub nonce: u32,
+    pub miner_tx_hash: String,
+    #[serde(default)]
+    pub num_txes: u64,
+    #[serde(default)]
+    pub orphan_status: bool,
+    #[serde(default)]
+    pub pow_hash: String,
+    pub wide_difficulty: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct DaemonTransaction {
+    #[serde(default)]
+    pub as_hex: String,
+    #[serde(default)]
+    pub pruned_as_hex: String,
+    #[serde(default)]
+    pub prunable_hash: String,
+    #[serde(default)]
+    pub tx_hash: String,
+    #[serde(default)]
+    pub block_height: u64,
+    #[serde(default)]
+    pub block_timestamp: u64,
+    #[serde(default)]
+    pub in_pool: bool,
+    #[serde(default)]
+    pub double_spend_seen: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WalletAddressValidation {
+    pub valid: bool,
+    pub integrated: bool,
+    pub subaddress: bool,
+    pub nettype: String,
+    #[serde(default)]
+    pub openalias_address: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WalletBalance {
+    pub balance: u64,
+    pub unlocked_balance: u64,
+    #[serde(default)]
+    pub blocks_to_unlock: u64,
+}
+
+pub struct TransferRequest<'a> {
+    pub address: &'a str,
+    pub amount: u64,
+    pub account_index: u32,
+    pub subaddress_indices: &'a [u32],
+    pub priority: u32,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PreparedTransfer {
+    pub amount: u64,
+    pub fee: u64,
+    pub tx_hash: String,
+    pub tx_metadata: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WalletTransfer {
+    pub txid: String,
+    pub height: u64,
+    pub confirmations: u64,
+    pub amount: u64,
+    pub fee: u64,
+    pub unlock_time: u64,
+    #[serde(default)]
+    pub double_spend_seen: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub destinations: Vec<WalletDestination>,
+    #[serde(rename = "type")]
+    pub transfer_type: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WalletDestination {
+    pub address: String,
+    pub amount: u64,
+}
+
+#[derive(Deserialize)]
+struct GetBlockResult {
+    blob: String,
+    block_header: BlockHeader,
+    miner_tx_hash: String,
+    json: String,
+    status: String,
+    #[serde(default)]
+    untrusted: bool,
+}
+
+#[derive(Deserialize)]
+struct BlockJson {
+    major_version: u64,
+    minor_version: u64,
+    timestamp: u64,
+    prev_id: String,
+    nonce: u32,
+    #[serde(default)]
+    tx_hashes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct GetHeaderResult {
+    block_header: BlockHeader,
+    status: String,
+    #[serde(default)]
+    untrusted: bool,
+}
+
+#[derive(Deserialize)]
+struct GetTransactionsResult {
+    #[serde(default)]
+    missed_tx: Vec<String>,
+    #[serde(default)]
+    txs: Vec<DaemonTransaction>,
+    status: String,
+    #[serde(default)]
+    untrusted: bool,
+}
+
+#[derive(Deserialize)]
+struct RelayTransfer {
+    tx_hash: String,
+}
+
+#[derive(Deserialize)]
+struct TransactionProof {
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct GetTransferResult {
+    transfer: WalletTransfer,
+}
+
+fn endpoint(base: &Url, method_path: &str) -> Result<Url> {
+    let mut endpoint = base.clone();
+    endpoint.set_query(None);
+    endpoint.set_fragment(None);
+    let current = endpoint.path().trim_end_matches('/');
+    if !current.ends_with(method_path) {
+        let prefix = if current.is_empty() { "" } else { current };
+        endpoint.set_path(&format!("{prefix}/{method_path}"));
+    }
+    Ok(endpoint)
+}
+
+fn validate_status(status: &str, untrusted: bool) -> Result<()> {
+    ensure!(status == "OK", "Monero RPC status is not OK: {status}");
+    ensure!(
+        !untrusted,
+        "Monero RPC response came from an untrusted bootstrap daemon"
+    );
+    Ok(())
+}
+
+fn nonempty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
+fn is_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_hex_blob(value: &str) -> bool {
+    !value.is_empty()
+        && value.len().is_multiple_of(2)
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn bounded_body(body: &[u8]) -> String {
+    const LIMIT: usize = 512;
+    let slice = &body[..body.len().min(LIMIT)];
+    let mut rendered = String::from_utf8_lossy(slice).into_owned();
+    if body.len() > LIMIT {
+        rendered.push('…');
+    }
+    rendered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HttpJsonClient, MoneroDaemon, endpoint, is_hash};
+    use serde_json::{Value, json};
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn endpoint_preserves_reverse_proxy_prefix() {
+        let base = "https://example.invalid/monero".parse().unwrap();
+        assert_eq!(
+            endpoint(&base, "json_rpc").unwrap().as_str(),
+            "https://example.invalid/monero/json_rpc"
+        );
+        let exact = "https://example.invalid/monero/json_rpc".parse().unwrap();
+        assert_eq!(endpoint(&exact, "json_rpc").unwrap(), exact);
+    }
+
+    #[test]
+    fn hashes_are_exact_unprefixed_bytes() {
+        assert!(is_hash(&"ab".repeat(32)));
+        assert!(!is_hash(&format!("0x{}", "ab".repeat(32))));
+        assert!(!is_hash(&"ab".repeat(31)));
+    }
+
+    #[tokio::test]
+    async fn json_rpc_uses_prefixed_path_and_validates_envelope() {
+        let (url, server) = serve_once(|request| {
+            assert!(request.starts_with("POST /proxy/json_rpc HTTP/1.1\r\n"));
+            let body = request.split_once("\r\n\r\n").unwrap().1;
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["jsonrpc"], "2.0");
+            assert_eq!(body["method"], "get_balance");
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"balance": 7}
+            })
+            .to_string()
+        });
+        let client = HttpJsonClient::new(url, None).unwrap();
+        let result: Value = client.json_rpc("get_balance", json!({})).await.unwrap();
+        assert_eq!(result["balance"], 7);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn json_rpc_rejects_mismatched_response_id() {
+        let (url, server) = serve_once(|request| {
+            let body = request.split_once("\r\n\r\n").unwrap().1;
+            let body: Value = serde_json::from_str(body).unwrap();
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"].as_u64().unwrap() + 1,
+                "result": null
+            })
+            .to_string()
+        });
+        let client = HttpJsonClient::new(url, None).unwrap();
+        assert!(
+            client
+                .json_rpc::<Value>("get_balance", json!({}))
+                .await
+                .is_err()
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_info_rejects_bootstrap_responses() {
+        let (url, server) = serve_once(|request| {
+            assert!(request.starts_with("POST /proxy/get_info HTTP/1.1\r\n"));
+            json!({
+                "height": 100,
+                "top_block_hash": "11".repeat(32),
+                "busy_syncing": false,
+                "synchronized": true,
+                "mainnet": true,
+                "status": "OK",
+                "untrusted": true
+            })
+            .to_string()
+        });
+        assert!(MoneroDaemon::new(url).unwrap().info().await.is_err());
+        server.join().unwrap();
+    }
+
+    fn serve_once<F>(handler: F) -> (url::Url, thread::JoinHandle<()>)
+    where
+        F: FnOnce(&str) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "client closed before sending headers");
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(str::trim)
+                        .map(str::parse)
+                })
+                .unwrap()
+                .unwrap();
+            while request.len() < header_end + content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "client closed before sending its body");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            request.truncate(header_end + content_length);
+            let request = String::from_utf8(request).unwrap();
+            let body = handler(&request);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{address}/proxy").parse().unwrap(), server)
+    }
+}

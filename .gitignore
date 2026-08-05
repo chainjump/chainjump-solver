@@ -1,0 +1,9 @@
+/target/
+/cache/
+/out/
+/state/
+/.env
+*.key
+*.proof
+*.witness
+*.request-id

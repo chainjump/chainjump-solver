@@ -54,6 +54,8 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 
 - Use dedicated, backed-up Ethereum, Monero, and prover identities with least-privilege host
   accounts, owner-only secret/state files, encrypted backups, firewalling, and monitored balances.
+  The prover requester key must not be used outside this solver/state domain because automatic
+  submission recovery relies on its nonce and request history.
 - Operate a fully synchronized primary Monero mainnet daemon plus independently operated quorum
   endpoints. Keep plain HTTP strictly on loopback; require validated TLS for every remote Ethereum,
   Monero daemon/wallet, and prover RPC, and authenticate private services.
@@ -63,9 +65,10 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   deadline, fee cap, daemon divergence, stuck transaction, and prover request.
 - Review `maximum_xmr_atomic`, `maximum_bond_wei`, price conversion, fee/proof/EVM reserves,
   qualification probability, confirmation depths, and all timeouts as explicit loss limits.
-- Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous responses, EVM nonce
-  ambiguity, reorg rejection, deadline loss, backup restoration, and operator handoff without real
-  funds.
+- Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous
+  responses, EVM nonce ambiguity, reorg rejection, deadline loss, backup restoration, and process
+  restart without real funds. Every normal restart must resume through the same `run` command,
+  without operator-selected phase commands.
 
 ## 5. Go/no-go record
 

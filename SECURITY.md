@@ -27,11 +27,13 @@ advisory lock serializes processes that share the file.
   timestamp and base fee within the configured skew bound.
 - The wallet call is preceded by `payment_preparing`. Because it uses `do_not_relay = true`, the
   official wallet does not commit or broadcast the temporary transaction and does not mark its
-  selected outputs spent. If the response is lost, re-running preparation revalidates every live
-  boundary and safely constructs a replacement. After a response is durably stored, relay and
-  propagation use only those exact bytes.
-- The prover call is preceded by `proof_submitting`. If the response is lost, recover the existing
-  request ID from requester history and adopt it. Never guess that a request failed.
+  selected outputs spent. If the response is lost, the runner revalidates every live boundary and
+  safely constructs a replacement. After a response is durably stored, relay and propagation use
+  only those exact bytes.
+- The prover call is preceded by `proof_submitting`, which records the dedicated requester nonce
+  and start time. If the response is lost, the runner searches exact-parameter requester history,
+  adopts a match automatically, and refuses to resubmit after an unexplained nonce advance. A
+  request ID already in state is resumed directly.
 
 Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
 deliberately; changing fee fields changes the signed transaction hash and must be recorded as an
@@ -43,6 +45,12 @@ Ethereum and prover private keys and the wallet RPC password are loaded only fro
 files. They are not accepted as command-line arguments, URLs, or TOML values. Plain HTTP is accepted
 only on loopback for Ethereum, Monero daemon/wallet, and prover endpoints; every remote endpoint must
 use HTTPS. HTTP Basic and Digest challenges are supported without placing credentials in URLs.
+
+The prover requester key must be dedicated to this solver and state file. Automatic interrupted
+submission recovery treats its nonce and filtered request history as one serialized request domain;
+using the same key elsewhere invalidates that assumption. The solver allows only one unresolved paid
+request in that domain at a time and excludes request IDs already assigned to another local swap
+when reconciling history.
 
 `monero-wallet-rpc` can spend the wallet. Bind it to loopback, use authentication, firewall it, and
 run it as a dedicated OS account. The primary daemon must be locally trusted, fully synchronized,

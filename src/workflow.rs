@@ -19,6 +19,10 @@ use crate::{
     state::{PaymentPhase, StateStore},
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("solver did not win the auction")]
+pub(crate) struct AuctionNotAwarded;
+
 /// Non-secret status suitable for terminal/monitoring output.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,10 +171,9 @@ pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
         let award = contract.live_swap(swap_id).await?;
         let confirmation_block = revalidate_award_anchor(&contract, record).await?;
         ensure_live_matches_snapshot(&award, record)?;
-        ensure!(
-            award.best_solver == contract.signer_address()?,
-            "solver did not win the auction"
-        );
+        if award.best_solver != contract.signer_address()? {
+            return Err(AuctionNotAwarded.into());
+        }
         ensure!(
             award.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
             "winning quote differs from the locally confirmed bid"
@@ -195,10 +198,9 @@ pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
         "award anchor is no longer the canonical auction-closed block"
     );
     ensure_live_matches_snapshot(&award, record)?;
-    ensure!(
-        award.best_solver == contract.signer_address()?,
-        "solver did not win the auction"
-    );
+    if award.best_solver != contract.signer_address()? {
+        return Err(AuctionNotAwarded.into());
+    }
     ensure!(
         award.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
         "winning quote differs from the locally confirmed bid"

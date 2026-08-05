@@ -39,7 +39,7 @@ enum Command {
         #[arg(long)]
         evm_proof: PathBuf,
     },
-    /// Adopt an externally recovered request ID after an interrupted submit.
+    /// Diagnostic override for automatic interrupted-request discovery.
     AdoptRequest { swap_id: String, request_id: String },
 }
 

@@ -12,6 +12,8 @@ pub mod workflow;
 
 #[cfg(feature = "network-prover")]
 pub mod prover;
+#[cfg(feature = "network-prover")]
+pub mod runner;
 
 pub use config::Config;
 pub use ethereum::{ChainjumpContract, LiveSwap};

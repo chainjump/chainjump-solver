@@ -11,7 +11,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --locked`: 66 library tests and 1 integration test passed, including strict
+- `cargo test --locked`: 71 library tests and 1 integration test passed, including strict
   configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
   mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
   requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
@@ -26,13 +26,19 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   conservative lowest provider height for finality. The persisted auction-closure block hash must
   remain canonical at the configured depth; mocks reject receipt disagreement and deep
   reorganizations. Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet,
-  and prover RPCs while permitting loopback HTTP (including IPv6).
-- `cargo test --release --locked`: the same 66 library tests and integration fixture passed under
+  and prover RPCs while permitting loopback HTTP (including IPv6). The state-driven runner test
+  maps every durable phase to its automatic next action and fixes witness/proof paths from the swap
+  ID. Proof recovery tests require an exact capped-request history match, adopt a discovered ID,
+  wait after any unexplained requester nonce advance, and permit resubmission only after an
+  unchanged nonce and visibility grace period.
+- `cargo test --release --locked`: the same 71 library tests and integration fixture passed under
   the optimized release profile.
-- `cargo check --all-features --locked`: passed for the feature-gated SP1 network client without
-  invoking it.
-- The feature-gated ELF/vkey fail-closed unit test passed without a network call.
-- `cargo clippy --all-targets --all-features --locked -- -D warnings`: passed.
+- `cargo check --all-features --locked` and
+  `cargo check --release --all-targets --no-default-features --locked`: passed for both the normal
+  end-to-end solver and the core-only diagnostic build without invoking a network.
+- The default SP1 client ELF/vkey and interrupted-request recovery tests passed without a network
+  call.
+- `cargo clippy --release --all-targets --all-features --locked -- -D warnings`: passed.
 - `forge fmt --check` and `forge lint`: passed for solver-owned Solidity.
 - `forge test --force`: 7 passed against the actual sibling production contract, covering exact
   bid/settlement calldata and payout, public-value ABI bytes, deadline boundaries, txid replay,
@@ -59,7 +65,7 @@ The remaining informational findings still require explicit release review as de
 `DEPLOYMENT_CHECKLIST.md`.
 
 Rust 1.97.1 also reports a future-incompatibility warning in `proc-macro-error2 2.0.1`, reached only
-through `dynasm -> sp1-jit -> sp1-sdk` in the feature-gated prover graph. The exact pinned toolchain
+through `dynasm -> sp1-jit -> sp1-sdk` in the default prover graph. The exact pinned toolchain
 still builds it; any Rust/SP1 upgrade must resolve or independently accept this upstream warning
 before release.
 

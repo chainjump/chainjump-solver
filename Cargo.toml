@@ -9,7 +9,7 @@ description = "Deployment-candidate solver for Chainjump bonded ETH-to-XMR inten
 default-run = "chainjump-solver"
 
 [features]
-default = []
+default = ["network-prover"]
 network-prover = ["dep:rustls", "dep:sp1-sdk"]
 
 [dependencies]

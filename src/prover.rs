@@ -1,21 +1,26 @@
-//! Paid SP1 network proof orchestration (feature-gated from the core solver).
+//! Paid SP1 network proof orchestration used by the state-driven solver.
 
 use std::{
+    collections::HashSet,
     fs,
     path::Path,
     str::FromStr as _,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use alloy::primitives::B256;
+use alloy::primitives::{Address, B256};
 use anyhow::{Context, Result, bail, ensure};
 use chainjump_protocol::{PublicValues, Statement, Witness};
 use sha2::{Digest as _, Sha256};
 use sp1_sdk::{
     Elf, HashableKey as _, NetworkProver, ProveRequest as _, Prover as _, ProvingKey as _,
-    SP1Proof, SP1ProofWithPublicValues, SP1Stdin,
+    SP1_CIRCUIT_VERSION, SP1Proof, SP1ProofWithPublicValues, SP1Stdin,
     network::{
-        NetworkClient, NetworkMode, proto::GetProofRequestParamsResponse as ParamsResponse,
+        NetworkClient, NetworkMode,
+        proto::{
+            GetFilteredProofRequestsResponse, GetProofRequestParamsResponse as ParamsResponse,
+            auction_types::{FulfillmentStrategy, ProofMode, ProofRequest as NetworkProofRequest},
+        },
         signer::NetworkSigner,
     },
 };
@@ -27,6 +32,8 @@ use crate::{
     state::{PaymentPhase, StateStore},
     workflow::parse_bytes32,
 };
+
+const SUBMISSION_VISIBILITY_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct NetworkQuote {
@@ -52,6 +59,58 @@ struct ProofOutputPaths<'a> {
     evm: &'a Path,
 }
 
+struct NetworkProofContext {
+    job: ProofJob,
+    requester: Address,
+    client: NetworkClient,
+    prover: NetworkProver,
+    proving_key: sp1_sdk::SP1ProvingKey,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SubmissionRecovery {
+    Adopt(B256),
+    Resubmit,
+    WaitForHistory,
+}
+
+/// Submit, recover, or resume the one proof request associated with a swap.
+/// This is the state-driven entry point used by the one-command runner.
+pub async fn advance_proof(
+    config: &Config,
+    swap_id: [u8; 32],
+    sdk_proof_path: &Path,
+    evm_proof_path: &Path,
+) -> Result<B256> {
+    let key = format!("0x{}", hex::encode(swap_id));
+    let phase = open_state(config)?
+        .state
+        .record(&key)?
+        .context("swap has no local state")?
+        .phase;
+    match phase {
+        PaymentPhase::WitnessBuilt => submit(config, swap_id, sdk_proof_path, evm_proof_path).await,
+        PaymentPhase::ProofSubmitting => {
+            recover_submission(config, swap_id, sdk_proof_path, evm_proof_path).await
+        }
+        PaymentPhase::ProofRequested => {
+            resume(config, swap_id, sdk_proof_path, evm_proof_path).await
+        }
+        phase if phase >= PaymentPhase::ProofReady => {
+            let store = open_state(config)?;
+            B256::from_str(
+                store
+                    .state
+                    .record(&key)?
+                    .and_then(|record| record.proof_request_id.as_deref())
+                    .context("proof-ready state omitted request ID")?,
+            )
+            .context("parsing proof request ID")
+        }
+        _ => bail!("swap has not reached proof submission"),
+    }
+}
+
 /// Read-only account and request-cap check.
 pub async fn account(config: &Config) -> Result<NetworkQuote> {
     install_crypto_provider();
@@ -65,10 +124,9 @@ pub async fn account(config: &Config) -> Result<NetworkQuote> {
     query_quote(config, &client, requester).await
 }
 
-/// Submit exactly one paid request. A `proof_submitting` marker is durable
-/// before the network call. If interrupted before its request ID is recorded,
-/// automatic resubmission is refused and `adopt_request` must be used after
-/// resolving requester history.
+/// Submit a paid request from `witness_built`. The requester nonce and start time are
+/// durable before the network call so an interrupted response can be recovered
+/// automatically.
 pub async fn submit(
     config: &Config,
     swap_id: [u8; 32],
@@ -77,16 +135,172 @@ pub async fn submit(
 ) -> Result<B256> {
     install_crypto_provider();
     ensure_proof_outputs_absent(sdk_proof_path, evm_proof_path)?;
+    let context = network_proof_context(config, swap_id).await?;
+    ensure_program_registered(&context).await?;
+    ensure_live_proof_context(config, &context.job).await?;
+    let requester = format!("{:#x}", context.requester);
+    let quote = query_quote(config, &context.client, requester).await?;
+    let request_id = request_new_proof(config, swap_id, &context, &quote).await?;
+
+    wait_verify_and_save(
+        config,
+        &context.prover,
+        &context.proving_key,
+        request_id,
+        swap_id,
+        &context.job.expected_public_values,
+        ProofOutputPaths {
+            sdk: sdk_proof_path,
+            evm: evm_proof_path,
+        },
+    )
+    .await?;
+    Ok(request_id)
+}
+
+async fn recover_submission(
+    config: &Config,
+    swap_id: [u8; 32],
+    sdk_proof_path: &Path,
+    evm_proof_path: &Path,
+) -> Result<B256> {
+    install_crypto_provider();
+    ensure_proof_outputs_absent(sdk_proof_path, evm_proof_path)?;
+    let context = network_proof_context(config, swap_id).await?;
+    let key = format!("0x{}", hex::encode(swap_id));
+    let mut store = open_state(config)?;
+    let record = store
+        .state
+        .record(&key)?
+        .context("swap has no local state")?;
+    ensure!(
+        record.phase == PaymentPhase::ProofSubmitting,
+        "proof recovery is allowed only from proof_submitting"
+    );
+    let submitted_nonce = record
+        .proof_submission_requester_nonce
+        .context("proof state omitted requester nonce")?;
+    let started_at = record
+        .proof_submission_started_at
+        .context("proof state omitted submission time")?;
+    let current_nonce = context.client.get_nonce().await?;
+    let assigned_request_ids = store
+        .state
+        .swaps
+        .iter()
+        .filter(|(candidate_key, _)| *candidate_key != &key)
+        .filter_map(|(_, candidate)| candidate.proof_request_id.as_deref())
+        .filter_map(|request_id| B256::from_str(request_id).ok())
+        .map(|request_id| request_id.to_vec())
+        .collect::<HashSet<_>>();
+
+    let recovered = discover_submitted_request(
+        config,
+        &context.client,
+        context.requester.as_slice(),
+        started_at,
+        &assigned_request_ids,
+    )
+    .await?;
+    let elapsed = unix_time()?.saturating_sub(started_at);
+    let request_id =
+        match submission_recovery_action(submitted_nonce, current_nonce, elapsed, recovered)? {
+            SubmissionRecovery::Adopt(request_id) => {
+                record_request_id(&mut store, &key, request_id)?;
+                store.save()?;
+                request_id
+            }
+            SubmissionRecovery::Resubmit => {
+                ensure_program_registered(&context).await?;
+                ensure_live_proof_context(config, &context.job).await?;
+                let requester = format!("{:#x}", context.requester);
+                let quote = query_quote(config, &context.client, requester).await?;
+                request_new_proof_with_store(
+                    config,
+                    swap_id,
+                    &context,
+                    &quote,
+                    store,
+                    PaymentPhase::ProofSubmitting,
+                )
+                .await?
+            }
+            SubmissionRecovery::WaitForHistory => {
+                bail!("interrupted proof request is not visible yet; waiting before resubmission")
+            }
+        };
+
+    wait_verify_and_save(
+        config,
+        &context.prover,
+        &context.proving_key,
+        request_id,
+        swap_id,
+        &context.job.expected_public_values,
+        ProofOutputPaths {
+            sdk: sdk_proof_path,
+            evm: evm_proof_path,
+        },
+    )
+    .await?;
+    Ok(request_id)
+}
+
+fn submission_recovery_action(
+    submitted_nonce: u64,
+    current_nonce: u64,
+    elapsed_seconds: u64,
+    recovered: Option<B256>,
+) -> Result<SubmissionRecovery> {
+    ensure!(
+        current_nonce >= submitted_nonce,
+        "SP1 requester nonce moved backwards"
+    );
+    if let Some(request_id) = recovered {
+        return Ok(SubmissionRecovery::Adopt(request_id));
+    }
+    if current_nonce > submitted_nonce || elapsed_seconds < SUBMISSION_VISIBILITY_GRACE.as_secs() {
+        return Ok(SubmissionRecovery::WaitForHistory);
+    }
+    Ok(SubmissionRecovery::Resubmit)
+}
+
+async fn ensure_program_registered(context: &NetworkProofContext) -> Result<()> {
+    let expected = B256::from_str(CHAINJUMP_PROGRAM_VKEY)?;
+    let registered = context
+        .prover
+        .register_program(
+            context.proving_key.verifying_key(),
+            context.proving_key.elf(),
+        )
+        .await
+        .context("registering the reviewed Chainjump program")?;
+    ensure!(
+        registered == expected,
+        "SP1 registered an unexpected program vkey"
+    );
+    ensure!(
+        context
+            .client
+            .get_program(expected)
+            .await
+            .context("confirming reviewed Chainjump program registration")?
+            .is_some(),
+        "reviewed Chainjump program registration is not visible"
+    );
+    Ok(())
+}
+
+async fn network_proof_context(config: &Config, swap_id: [u8; 32]) -> Result<NetworkProofContext> {
     let job = load_job(config, swap_id, PaymentPhase::WitnessBuilt)?;
     let elf = load_approved_elf(&config.proof.elf_path)?;
     let signer = read_network_signer(&config.proof.requester_key_file)?;
-    let requester = format!("{:#x}", signer.address());
+    let requester = signer.address();
     let client = NetworkClient::new(
         signer.clone(),
         config.proof.network_rpc_url.as_str(),
         NetworkMode::Mainnet,
     );
-    let quote = query_quote(config, &client, requester).await?;
     let prover = NetworkProver::new(
         signer,
         config.proof.network_rpc_url.as_str(),
@@ -98,28 +312,71 @@ pub async fn submit(
         .await
         .context("setting up reviewed Chainjump ELF")?;
     ensure_approved_vkey(&proving_key.verifying_key().bytes32())?;
-    ensure_live_proof_context(config, &job).await?;
+    Ok(NetworkProofContext {
+        job,
+        requester,
+        client,
+        prover,
+        proving_key,
+    })
+}
 
+async fn request_new_proof(
+    config: &Config,
+    swap_id: [u8; 32],
+    context: &NetworkProofContext,
+    quote: &NetworkQuote,
+) -> Result<B256> {
+    let store = open_state(config)?;
+    request_new_proof_with_store(
+        config,
+        swap_id,
+        context,
+        quote,
+        store,
+        PaymentPhase::WitnessBuilt,
+    )
+    .await
+}
+
+async fn request_new_proof_with_store(
+    config: &Config,
+    swap_id: [u8; 32],
+    context: &NetworkProofContext,
+    quote: &NetworkQuote,
+    mut store: StateStore,
+    expected_phase: PaymentPhase,
+) -> Result<B256> {
     let key = format!("0x{}", hex::encode(swap_id));
-    let mut store = open_state(config)?;
-    let record = store
+    let phase = store
         .state
         .record(&key)?
-        .context("swap has no local state")?;
+        .context("swap has no local state")?
+        .phase;
+    ensure!(phase == expected_phase, "proof submission phase changed");
     ensure!(
-        record.phase == PaymentPhase::WitnessBuilt,
-        "proof request is not in a submit-ready phase"
+        !store.state.swaps.iter().any(|(candidate_key, record)| {
+            candidate_key != &key
+                && matches!(
+                    record.phase,
+                    PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
+                )
+        }),
+        "another swap has an unresolved proof request in this requester domain"
     );
-    store
-        .state
-        .record_mut(&key)?
-        .advance(PaymentPhase::ProofSubmitting)?;
+    let nonce = context.client.get_nonce().await?;
+    let started_at = unix_time()?;
+    let record = store.state.record_mut(&key)?;
+    record.proof_submission_requester_nonce = Some(nonce);
+    record.proof_submission_started_at = Some(started_at);
+    record.advance(PaymentPhase::ProofSubmitting)?;
     store.save()?;
 
     let mut stdin = SP1Stdin::new();
-    stdin.write_vec(job.witness);
-    let request_id = prover
-        .prove(&proving_key, stdin)
+    stdin.write_vec(context.job.witness.clone());
+    let request_id = context
+        .prover
+        .prove(&context.proving_key, stdin)
         .groth16()
         .cycle_limit(config.proof.cycle_limit)
         .gas_limit(config.proof.pgu_limit)
@@ -130,26 +387,131 @@ pub async fn submit(
         .request()
         .await
         .context("submitting Chainjump Groth16 proof request")?;
-    let record = store.state.record_mut(&key)?;
-    record.proof_request_id = Some(format!("{request_id:#x}"));
-    record.advance(PaymentPhase::ProofRequested)?;
+    record_request_id(&mut store, &key, request_id)?;
     store.save()?;
-    drop(store);
-
-    wait_verify_and_save(
-        config,
-        &prover,
-        &proving_key,
-        request_id,
-        swap_id,
-        &job.expected_public_values,
-        ProofOutputPaths {
-            sdk: sdk_proof_path,
-            evm: evm_proof_path,
-        },
-    )
-    .await?;
     Ok(request_id)
+}
+
+async fn discover_submitted_request(
+    config: &Config,
+    client: &NetworkClient,
+    requester: &[u8],
+    started_at: u64,
+    assigned_request_ids: &HashSet<Vec<u8>>,
+) -> Result<Option<B256>> {
+    let now = unix_time()?;
+    let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY)
+        .context("parsing approved program vkey")?
+        .to_vec();
+    let response = client
+        .get_filtered_proof_requests(
+            Some(format!("sp1-{SP1_CIRCUIT_VERSION}")),
+            None,
+            None,
+            None,
+            Some(vk_hash.clone()),
+            Some(requester.to_vec()),
+            None,
+            Some(started_at.saturating_sub(5)),
+            Some(now.saturating_add(5)),
+            Some(100),
+            None,
+            Some(ProofMode::Groth16 as i32),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .context("discovering interrupted proof request")?;
+    let GetFilteredProofRequestsResponse::Auction(response) = response else {
+        bail!("SP1 mainnet returned a non-auction request list");
+    };
+    let mut candidates = response
+        .requests
+        .into_iter()
+        .filter(|request| {
+            !assigned_request_ids.contains(&request.request_id)
+                && is_recovery_candidate(config, request, requester, &vk_hash, started_at, now)
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        right
+            .fulfilled_at
+            .is_some()
+            .cmp(&left.fulfilled_at.is_some())
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| right.request_id.cmp(&left.request_id))
+    });
+    let Some(request) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    ensure!(
+        request.request_id.len() == 32,
+        "recovered proof request ID is not 32 bytes"
+    );
+    Ok(Some(B256::from_slice(&request.request_id)))
+}
+
+fn is_recovery_candidate(
+    config: &Config,
+    request: &NetworkProofRequest,
+    requester: &[u8],
+    vk_hash: &[u8],
+    started_at: u64,
+    now: u64,
+) -> bool {
+    request.request_id.len() == 32
+        && request.requester == requester
+        && request.vk_hash == vk_hash
+        && request.version == format!("sp1-{SP1_CIRCUIT_VERSION}")
+        && request.mode == ProofMode::Groth16 as i32
+        && request.strategy == FulfillmentStrategy::Auction as i32
+        && request.cycle_limit == config.proof.cycle_limit
+        && request.gas_limit == config.proof.pgu_limit
+        && request.min_auction_period == config.proof.minimum_auction_period_seconds
+        && request
+            .max_price_per_pgu
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+            == Some(config.proof.maximum_price_per_pgu_wei)
+        && request.created_at >= started_at.saturating_sub(5)
+        && request.created_at <= now.saturating_add(30)
+        && request.deadline >= started_at
+        && request.deadline
+            <= started_at
+                .saturating_add(config.proof.request_timeout_seconds)
+                .saturating_add(30)
+        && !request.is_canceled
+        && request.error == 0
+}
+
+fn record_request_id(store: &mut StateStore, key: &str, request_id: B256) -> Result<()> {
+    let request_text = format!("{request_id:#x}");
+    ensure!(
+        !store.state.swaps.iter().any(|(candidate_key, record)| {
+            candidate_key != key
+                && record
+                    .proof_request_id
+                    .as_deref()
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&request_text))
+        }),
+        "proof request ID is already assigned to another swap"
+    );
+    let record = store.state.record_mut(key)?;
+    ensure!(
+        record.phase == PaymentPhase::ProofSubmitting,
+        "proof request ID can be recorded only from proof_submitting"
+    );
+    record.proof_request_id = Some(request_text);
+    record.advance(PaymentPhase::ProofRequested)
+}
+
+fn unix_time() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs())
 }
 
 /// Resume a recorded request without submitting another paid request.
@@ -209,29 +571,11 @@ pub async fn resume(
     Ok(request_id)
 }
 
-/// Recover an interrupted submission only after the operator identifies the
-/// already-created request from external requester history.
+/// Manually override automatic request discovery with a known request ID.
 pub fn adopt_request(config: &Config, swap_id: [u8; 32], request_id: B256) -> Result<()> {
     let key = format!("0x{}", hex::encode(swap_id));
     let mut store = open_state(config)?;
-    let request_text = format!("{request_id:#x}");
-    ensure!(
-        !store.state.swaps.iter().any(|(candidate_key, record)| {
-            candidate_key != &key
-                && record
-                    .proof_request_id
-                    .as_deref()
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&request_text))
-        }),
-        "proof request ID is already assigned to another swap"
-    );
-    let record = store.state.record_mut(&key)?;
-    ensure!(
-        record.phase == PaymentPhase::ProofSubmitting,
-        "request adoption is allowed only from proof_submitting"
-    );
-    record.proof_request_id = Some(request_text);
-    record.advance(PaymentPhase::ProofRequested)?;
+    record_request_id(&mut store, &key, request_id)?;
     store.save()
 }
 
@@ -648,8 +992,41 @@ fn install_crypto_provider() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_approved_vkey, load_approved_elf};
-    use crate::CHAINJUMP_PROGRAM_VKEY;
+    use std::str::FromStr as _;
+
+    use alloy::primitives::B256;
+    use sp1_sdk::{
+        SP1_CIRCUIT_VERSION,
+        network::proto::auction_types::{FulfillmentStrategy, ProofMode, ProofRequest},
+    };
+
+    use super::{
+        SUBMISSION_VISIBILITY_GRACE, SubmissionRecovery, ensure_approved_vkey,
+        is_recovery_candidate, load_approved_elf, submission_recovery_action,
+    };
+    use crate::{CHAINJUMP_PROGRAM_VKEY, Config};
+
+    fn config() -> Config {
+        toml::from_str(include_str!("../config/example.toml")).unwrap()
+    }
+
+    fn matching_request(config: &Config, requester: &[u8], started_at: u64) -> ProofRequest {
+        ProofRequest {
+            request_id: vec![0x11; 32],
+            vk_hash: B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap().to_vec(),
+            version: format!("sp1-{SP1_CIRCUIT_VERSION}"),
+            mode: ProofMode::Groth16 as i32,
+            strategy: FulfillmentStrategy::Auction as i32,
+            deadline: started_at + config.proof.request_timeout_seconds,
+            cycle_limit: config.proof.cycle_limit,
+            requester: requester.to_vec(),
+            created_at: started_at,
+            gas_limit: config.proof.pgu_limit,
+            min_auction_period: config.proof.minimum_auction_period_seconds,
+            max_price_per_pgu: Some(config.proof.maximum_price_per_pgu_wei.to_string()),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn reviewed_elf_and_vkey_are_fail_closed() {
@@ -662,5 +1039,61 @@ mod tests {
         assert!(load_approved_elf(std::path::Path::new("Cargo.toml")).is_err());
         assert!(ensure_approved_vkey(CHAINJUMP_PROGRAM_VKEY).is_ok());
         assert!(ensure_approved_vkey(&format!("0x{}", "00".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn interrupted_request_discovery_matches_every_paid_request_cap() {
+        let config = config();
+        let requester = [0x22; 20];
+        let started_at = 1_800_000_000;
+        let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap();
+        let mut request = matching_request(&config, &requester, started_at);
+        assert!(is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            started_at,
+            started_at + 10,
+        ));
+
+        request.max_price_per_pgu = Some((config.proof.maximum_price_per_pgu_wei + 1).to_string());
+        assert!(!is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            started_at,
+            started_at + 10,
+        ));
+    }
+
+    #[test]
+    fn interrupted_request_recovery_never_resubmits_after_nonce_advance() {
+        let request_id = B256::repeat_byte(0x33);
+        assert_eq!(
+            submission_recovery_action(7, 8, u64::MAX, None).unwrap(),
+            SubmissionRecovery::WaitForHistory
+        );
+        assert_eq!(
+            submission_recovery_action(7, 7, SUBMISSION_VISIBILITY_GRACE.as_secs() - 1, None)
+                .unwrap(),
+            SubmissionRecovery::WaitForHistory
+        );
+        assert_eq!(
+            submission_recovery_action(
+                7,
+                8,
+                SUBMISSION_VISIBILITY_GRACE.as_secs(),
+                Some(request_id),
+            )
+            .unwrap(),
+            SubmissionRecovery::Adopt(request_id)
+        );
+        assert_eq!(
+            submission_recovery_action(7, 7, SUBMISSION_VISIBILITY_GRACE.as_secs(), None,).unwrap(),
+            SubmissionRecovery::Resubmit
+        );
+        assert!(submission_recovery_action(8, 7, u64::MAX, None).is_err());
     }
 }

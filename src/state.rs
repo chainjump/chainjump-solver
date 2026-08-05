@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
-const STATE_VERSION: u32 = 3;
+const STATE_VERSION: u32 = 4;
 
 /// Monotonic local workflow phase for one swap.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -75,6 +75,11 @@ pub struct SwapRecord {
     pub payment_height: Option<u64>,
     pub witness_path: Option<PathBuf>,
     pub witness_sha256: Option<String>,
+    /// Requester nonce and local timestamp captured immediately before a paid
+    /// proof request. They allow automatic discovery or safe resubmission when
+    /// the request response is interrupted.
+    pub proof_submission_requester_nonce: Option<u64>,
+    pub proof_submission_started_at: Option<u64>,
     pub proof_request_id: Option<String>,
     pub sdk_proof_path: Option<PathBuf>,
     pub evm_proof_path: Option<PathBuf>,
@@ -107,6 +112,8 @@ impl Default for SwapRecord {
             payment_height: None,
             witness_path: None,
             witness_sha256: None,
+            proof_submission_requester_nonce: None,
+            proof_submission_started_at: None,
             proof_request_id: None,
             sdk_proof_path: None,
             evm_proof_path: None,
@@ -238,6 +245,15 @@ impl SwapRecord {
                 "witness digest is missing or malformed"
             );
         }
+        if self.phase >= PaymentPhase::ProofSubmitting {
+            ensure!(
+                self.proof_submission_requester_nonce.is_some()
+                    && self
+                        .proof_submission_started_at
+                        .is_some_and(|started_at| started_at != 0),
+                "proof submission recovery marker is missing"
+            );
+        }
         if self.phase >= PaymentPhase::ProofRequested {
             ensure!(
                 self.proof_request_id.as_deref().is_some_and(is_hash),
@@ -305,6 +321,7 @@ impl SolverState {
         );
         let mut payment_txids = HashSet::new();
         let mut proof_requests = HashSet::new();
+        let mut unresolved_proof_swap = None;
         for (swap_id, record) in &self.swaps {
             ensure!(is_hash(swap_id), "malformed swap ID in state: {swap_id}");
             ensure!(
@@ -314,6 +331,16 @@ impl SolverState {
             record
                 .validate()
                 .with_context(|| format!("invalid state for swap {swap_id}"))?;
+            if matches!(
+                record.phase,
+                PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
+            ) {
+                ensure!(
+                    unresolved_proof_swap.is_none(),
+                    "multiple swaps have unresolved requests in one prover domain"
+                );
+                unresolved_proof_swap = Some(swap_id);
+            }
             if let Some(txid) = &record.payment_txid {
                 ensure!(
                     payment_txids.insert(txid.to_ascii_lowercase()),

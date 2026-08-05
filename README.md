@@ -19,8 +19,8 @@ The solver is fail-closed around money-moving actions:
 - integrity-critical Ethereum reads and confirmed receipts must agree across the primary and at
   least one independently operated secondary provider;
 - Monero payment creation and paid proof submission receive durable pre-commit markers; an
-  interrupted unrelayed wallet call is safely retried, while an ambiguous paid proof request is
-  never duplicated;
+  interrupted unrelayed wallet call is safely retried, while an ambiguous paid proof response is
+  reconciled against the dedicated requester's nonce and request history before any resubmission;
 - the Monero transaction is created with `do_not_relay`; its official-wallet metadata and exact raw
   bytes are persisted separately, and the raw bytes must derive the wallet-returned txid;
 - downloaded proofs are checked against the exact 320-byte journal and verified locally before
@@ -28,8 +28,10 @@ The solver is fail-closed around money-moving actions:
 - the configured Ethereum chain, runtime code hash, gateway, guest vkey, verifier selector, and
   economic immutables are all checked before bidding.
 
-The core solver never generates or requests a proof. Paid proof submission exists only in the
-separate, feature-gated `chainjump-prover` executable and requires an explicit `submit` command.
+Normal operation is one state-driven `chainjump-solver run` command. It uses the official Monero
+daemon and wallet RPC interfaces for payment, the official SP1 SDK for the Groth16 request, and the
+pinned Chainjump protocol types and guest artifact for witness/proof binding. The individual phase
+commands and `chainjump-prover` binary remain available only as diagnostic tools.
 
 ## Source and release pins
 
@@ -104,84 +106,58 @@ chain data or quorum votes.
 
 ## Safe workflow
 
-Every swap ID and transaction ID is a `0x`-prefixed 32-byte value.
+Every swap ID and transaction ID is a `0x`-prefixed 32-byte value. Build once, then start one swap
+with one command:
 
 ```bash
-# Full non-mutating bid preflight.
-cargo run --release --locked -- --config config/solver.toml \
-  preflight "$SWAP_ID" "$BID_ATOMIC_XMR"
-
-# Sign, persist, broadcast, and confirm the exact-bond bid.
-cargo run --release --locked -- --config config/solver.toml \
-  bid "$SWAP_ID" "$BID_ATOMIC_XMR"
-
-# Wait for the auction result plus configured EVM finality.
-cargo run --release --locked -- --config config/solver.toml \
-  confirm-award "$SWAP_ID"
-
-# Create one signed transaction without broadcasting, then relay it explicitly.
-cargo run --release --locked -- --config config/solver.toml \
-  prepare-payment "$SWAP_ID"
-cargo run --release --locked -- --config config/solver.toml \
-  relay-payment "$SWAP_ID"
-
-# Require one-block inclusion and build the private guest vector.
-cargo run --release --locked -- --config config/solver.toml \
-  confirm-payment "$SWAP_ID"
-cargo run --release --locked -- --config config/solver.toml \
-  build-witness "$SWAP_ID" "state/$SWAP_ID.witness"
+cargo build --release --locked
+./target/release/chainjump-solver run "$SWAP_ID" "$BID_ATOMIC_XMR"
 ```
 
-`confirm-award` persists the exact auction-closed block number and hash, waits for the configured
+That uses the default `config/solver.toml`; pass `--config PATH` only when the production file lives
+elsewhere.
+
+The swap ID and bid are the two intent-specific inputs the solver cannot choose for the operator.
+The command performs preflight, signs and confirms the bid, waits for the canonical award, prepares
+and relays XMR only after a win, confirms and if needed repropagates that payment, builds the witness,
+requests and locally verifies the Groth16 proof, then signs and confirms settlement. Losing the
+auction exits without creating a Monero transaction.
+
+Before committing a bid, a failed preflight exits without changing state. Once a bid has been
+durably committed, the process remains active and retries provider, daemon, wallet, and prover
+failures behind the same safety checks. Every irreversible boundary is durable, so after a host or
+process restart, run the same command with the same arguments; it resumes from the recorded phase.
+You do not run `prepare-payment`, `relay-payment`, `resume`, or `settle` yourself during normal
+operation. Artifact paths are derived from the state directory and swap ID. `status`, `preflight`,
+and the individual phase commands are retained for inspection and controlled diagnostics.
+
+Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor
-is checked again immediately before `relay-payment` sends XMR. A deep EVM reorganization therefore
-fails closed before payment.
+is checked again immediately before the solver sends XMR. A deep EVM reorganization therefore fails
+closed before payment.
 
 The solver accepts `minPaymentHeight` through the next block after the current quorum-backed Monero
 tip. Thus `tip + 1` is immediately relayable, while `tip + 2` is rejected rather than waited on.
-Payment preparation and relay repeat that check. Under normal conditions, run `prepare-payment` and
-`relay-payment` back-to-back.
+Payment preparation and relay repeat that check. If the official wallet call is interrupted in
+`payment_preparing`, the runner automatically revalidates the award and asks
+`monero-wallet-rpc` to construct a replacement with `do_not_relay = true`. The lost call did not
+commit or broadcast a transaction or mark its selected outputs spent. Only a successfully returned
+and durably stored transaction can proceed to relay.
 
-If `prepare-payment` is interrupted, run the same command again:
+If a relayed payment is still not included after two quorum-observed Monero blocks, the solver
+propagates the stored raw bytes to one deterministic node from `rebroadcast_daemon_urls`. The
+selected URL is durably fixed before the call; retries may resend to that node after an ambiguous
+result but never widen the set of nodes receiving the payment.
 
-```bash
-cargo run --release --locked -- --config config/solver.toml \
-  prepare-payment "$SWAP_ID"
-```
-
-From `payment_preparing`, the solver revalidates the award and asks the official wallet to construct
-a new unrelayed transaction. With `do_not_relay = true`, ordinary `monero-wallet-rpc` does not call
-its commit path, broadcast the lost transaction, add it to wallet history, or mark selected outputs
-spent. The replacement may have a different txid, inputs, and decoys; only the newly returned and
-durably stored transaction can proceed to relay.
-
-If a relayed payment is still not included after two quorum-observed Monero blocks,
-`confirm-payment` propagates the stored raw bytes to one deterministic node from
-`rebroadcast_daemon_urls`. The selected URL is durably fixed before the call; retries may resend to
-that node after an ambiguous result but never widen the set of nodes receiving the payment.
-
-At this point no proof request has been made. Review the deadline, witness digest, requester
-balance, and request cap before invoking the separate paid client:
-
-```bash
-cargo run --release --all-features --locked --bin chainjump-prover -- \
-  --config config/solver.toml account
-
-cargo run --release --all-features --locked --bin chainjump-prover -- \
-  --config config/solver.toml submit "$SWAP_ID" \
-  --sdk-proof "state/$SWAP_ID.proof" \
-  --evm-proof "state/$SWAP_ID.evm-proof.hex"
-```
-
-If the process stops after recording a request ID, use `resume`; it never submits another request.
-If it stops in `proof_submitting` before recording the ID, first locate the existing request in the
-requester's network history, then use `adopt-request`. Do not run `submit` again.
-
-Finally:
-
-```bash
-cargo run --release --locked -- --config config/solver.toml settle "$SWAP_ID"
-```
+Proof recovery is automatic too. The solver registers the reviewed program before recording the
+requester's nonce and submission time. A recorded request ID is resumed directly. If the submit
+response was interrupted, the runner searches the dedicated requester's history for the exact vkey,
+Groth16 mode, limits, price cap, and time window. It adopts a match automatically; with an unchanged
+nonce it waits through a visibility grace period before safely trying again, and with an advanced
+nonce but no visible match it keeps reconciling instead of blindly creating another request. The
+configured prover identity must therefore be dedicated to this solver and must not be used by a
+separate process. The state machine also permits only one unresolved paid proof request in that
+requester domain at a time.
 
 The settlement call is permissionless, but the contract always pays the recorded winner. The
 solver checks that the payment txid was consumed after configured EVM confirmations.

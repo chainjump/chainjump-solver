@@ -10,7 +10,8 @@
 4. Confirm every Monero daemon is independently operated, mainnet, synchronized, and within the
    configured tip skew.
 5. Confirm wallet unlocked balance, bidder ETH balance, prover balance, fee caps, and deadlines.
-6. Run `preflight` immediately before `bid`; retain its JSON as operational evidence.
+6. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
+   read-only `preflight` command separately only when retaining its JSON as operational evidence.
 
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
 the configured contract address/runtime hash and the current guest's measured proof limits cannot
@@ -27,12 +28,13 @@ observed -> bid_broadcast -> bid_confirmed -> awarded
   -> settlement_broadcast -> settled
 ```
 
-`payment_preparing` is a durable retry marker for an unrelayed wallet call. `proof_submitting` is an
-uncertainty barrier because a paid remote request may exist even when its response is lost.
+`payment_preparing` is a durable retry marker for an unrelayed wallet call. `proof_submitting`
+records the dedicated requester nonce and local submission time so the runner can automatically
+reconcile a paid remote request even when its response is lost.
 
 ## Award finality and reorganizations
 
-`confirm-award` records the number and hash of the canonical block first observed at or after the
+The award step records the number and hash of the canonical block first observed at or after the
 auction-end timestamp, waits until that exact block has the configured confirmation depth, and then
 checks the live winner and bid-time snapshot. Re-running it revalidates that anchor. The relay path
 does the same check immediately before sending the prepared Monero transaction.
@@ -44,11 +46,12 @@ finality policy.
 
 ## Interrupted payment creation
 
-Do not delete or edit state. Re-run the normal preparation command:
+Do not delete or edit state. The running solver retries this phase itself. After a process or host
+restart, resume the entire workflow with the same normal command:
 
 ```bash
 chainjump-solver --config config/solver.toml \
-  prepare-payment "$SWAP_ID"
+  run "$SWAP_ID" "$BID_ATOMIC_XMR"
 ```
 
 The solver recognizes `payment_preparing`, repeats every live award, deadline, height, fee, txid,
@@ -58,15 +61,15 @@ broadcast, was not entered into unconfirmed wallet history, and did not mark its
 spent. If its response was lost, no retained transaction exists to relay.
 
 The replacement need not have the same inputs, decoys, fee, or txid. The solver durably records the
-successful response before `relay-payment` can use it. Once relay may have started, recovery never
+successful response before relay can use it. Once relay may have started, recovery never
 constructs a replacement: it checks the stored txid and resends only the stored transaction bytes.
 
 ## Stalled payment propagation
 
-`relay-payment` records the quorum-backed common Monero tip before its first wallet relay attempt.
-While `confirm-payment` waits, it rechecks the trusted daemon quorum. At the first poll where the
-transaction is still not included and the common tip is at least two blocks beyond that recorded
-tip, the solver:
+The relay step records the quorum-backed common Monero tip before its first wallet relay attempt.
+While the runner waits for confirmation, it rechecks the trusted daemon quorum. At the first poll
+where the transaction is still not included and the common tip is at least two blocks beyond that
+recorded tip, the solver:
 
 1. checks the trusted primary once more for inclusion;
 2. deterministically selects one URL from `monero.rebroadcast_daemon_urls` using the txid;
@@ -90,17 +93,19 @@ reconcile daemon state or a possible Monero reorganization; do not relay wallet 
 
 ## Interrupted proof submission
 
-Look up requests made by the configured requester address. Match program vkey, creation time,
-proof mode, cycle/PGU limits, and request cost. Once the unique existing ID is established:
+No operator command is required. Before submission, the runner ensures that the reviewed program is
+registered, then durably records the dedicated requester's nonce and the local start time. If the
+request ID was recorded, it resumes that ID. If the submit response was lost, it filters requester
+history by the program vkey, Groth16 mode, creation window, cycle/PGU limits, auction period, and
+price cap. A match is recorded and resumed automatically.
 
-```bash
-chainjump-prover --config config/solver.toml \
-  adopt-request "$SWAP_ID" "$REQUEST_ID"
-chainjump-prover --config config/solver.toml \
-  resume "$SWAP_ID" --sdk-proof "$SDK_PATH" --evm-proof "$EVM_PATH"
-```
-
-`resume` downloads and verifies; it does not submit.
+If no match is visible and the nonce is unchanged, the solver waits through a 30-second visibility
+grace period before trying again. If the nonce advanced, it keeps searching rather than submitting
+another paid request. This makes a dedicated prover requester identity mandatory: do not use its key
+with another solver state file, command, or external process. `chainjump-prover adopt-request`
+remains a last-resort diagnostic override, not part of normal recovery. The state machine serializes
+paid requests and will not start one swap's request while another swap remains in
+`proof_submitting` or `proof_requested`.
 
 The configured request timeout may not exceed the proof latency reserved by solver policy, and the
 auction timeout must fit within that request timeout. A timeout is a maximum exposure window, not a
@@ -110,9 +115,9 @@ before funding the requester.
 ## EVM ambiguity
 
 The raw transaction and its Keccak hash are already in state. Query that exact hash and the sender's
-nonce through multiple providers. Re-running the same command rebroadcasts identical bytes. Do not
-replace the nonce until a reviewer accounts for pending/mempool divergence and records the new raw
-transaction safely.
+nonce through multiple providers. The running solver retries automatically; restarting `run` also
+rebroadcasts identical bytes. Do not replace the nonce until the operator accounts for
+pending/mempool divergence and records the new raw transaction safely.
 
 ## Deadline loss
 

@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+#[cfg(feature = "network-prover")]
+use chainjump_solver::runner::run;
 use chainjump_solver::{
     Config,
     workflow::{
@@ -22,6 +24,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run one swap from bid through payment, proof, and settlement.
+    #[cfg(feature = "network-prover")]
+    Run {
+        swap_id: String,
+        bid_xmr_atomic: u64,
+    },
     /// Validate configuration without contacting any network.
     CheckConfig,
     /// Print non-secret durable state for one swap.
@@ -55,6 +63,22 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
     match cli.command {
+        #[cfg(feature = "network-prover")]
+        Command::Run {
+            swap_id,
+            bid_xmr_atomic,
+        } => {
+            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+            let result = run(&config, swap_id, bid_xmr_atomic).await?;
+            if result.awarded {
+                println!("solver completed: settled");
+                if let Some(transaction) = result.status.settlement_transaction_hash {
+                    println!("settlement transaction: {transaction}");
+                }
+            } else {
+                println!("solver completed: auction not awarded");
+            }
+        }
         Command::CheckConfig => println!("configuration: valid"),
         Command::Status { swap_id } => {
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;

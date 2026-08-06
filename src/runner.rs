@@ -93,7 +93,7 @@ enum NextAction {
 pub async fn run(config: &Config) -> Result<()> {
     let _instance = SolverInstanceGuard::acquire(&config.storage.state_file)?;
     arm_recovery_after_restart(config)?;
-    report_permanent_bid_halt(config)?;
+    report_bond_loss_halt(config)?;
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
@@ -608,6 +608,7 @@ fn record_bond_loss(
         evidence_block_number,
         evidence_block_hash: format!("{evidence_block_hash:#x}"),
         evidence_transaction_hash: evidence_transaction_hash.map(|hash| format!("{hash:#x}")),
+        acknowledged_at_unix_seconds: None,
     };
     let mut store = open_state(config)?;
     let record = store.state.record_mut(&key)?;
@@ -621,17 +622,17 @@ fn record_bond_loss(
     store.state.record_bond_loss(loss)?;
     store.save()?;
     eprintln!(
-        "CRITICAL: confirmed bond loss on {key} ({reason:?} at EVM block {evidence_block_number}); all new bidding is permanently halted"
+        "CRITICAL: confirmed bond loss on {key} ({reason:?} at EVM block {evidence_block_number}); all new bidding is halted pending operator investigation and acknowledgement"
     );
     Ok(())
 }
 
-fn report_permanent_bid_halt(config: &Config) -> Result<()> {
+fn report_bond_loss_halt(config: &Config) -> Result<()> {
     let store = open_state(config)?;
-    if let Some(loss) = store.state.bond_losses().next() {
+    if let Some(loss) = store.state.unacknowledged_bond_losses().next() {
         eprintln!(
-            "CRITICAL: new bidding remains permanently halted after {} confirmed bond loss(es); first: {} ({:?} at EVM block {})",
-            store.state.bond_loss_count(),
+            "CRITICAL: new bidding remains halted pending acknowledgement of {} confirmed bond loss(es); first: {} ({:?} at EVM block {})",
+            store.state.unacknowledged_bond_loss_count(),
             loss.swap_id,
             loss.reason,
             loss.evidence_block_number

@@ -1,6 +1,10 @@
 //! Crash-safe orchestration for the solver's irreversible actions.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use alloy::primitives::U256;
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +23,7 @@ use crate::{
     },
     pricing::{FiatQuote, PriceOracle},
     rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
-    state::{BondLoss, PaymentPhase, StateStore},
+    state::{BondLoss, PaymentPhase, SolverInstanceGuard, StateStore},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -31,13 +35,14 @@ pub(crate) struct AuctionNotAwarded;
 pub(crate) struct AuctionPending;
 
 /// Non-secret status suitable for terminal/monitoring output.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwapStatus {
     pub swap_id: String,
     pub phase: PaymentPhase,
     pub recovery_required: bool,
-    pub new_bidding_permanently_halted: bool,
+    pub new_bidding_halted_for_bond_loss: bool,
+    pub unacknowledged_bond_loss_count: usize,
     pub bond_losses: Vec<BondLoss>,
     pub bid_xmr_amount: Option<u64>,
     pub bid_transaction_hash: Option<String>,
@@ -51,6 +56,16 @@ pub struct SwapStatus {
     pub proof_request_id: Option<String>,
     pub evm_proof_path: Option<String>,
     pub settlement_transaction_hash: Option<String>,
+}
+
+/// Result of explicitly acknowledging one investigated bond loss.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeBiddingReport {
+    pub acknowledged_loss: BondLoss,
+    pub unacknowledged_bond_loss_count: usize,
+    pub bond_loss_halt_active: bool,
+    pub new_bidding_allowed: bool,
 }
 
 struct PaymentRebroadcast<'a> {
@@ -892,11 +907,13 @@ pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
     let key = format_bytes32(swap_id);
     let record = store.state.record(&key)?.cloned().unwrap_or_default();
     let bond_losses = store.state.bond_losses().cloned().collect::<Vec<_>>();
+    let unacknowledged_bond_loss_count = store.state.unacknowledged_bond_loss_count();
     Ok(SwapStatus {
         swap_id: key,
         phase: record.phase,
         recovery_required: record.recovery_required,
-        new_bidding_permanently_halted: !bond_losses.is_empty(),
+        new_bidding_halted_for_bond_loss: unacknowledged_bond_loss_count > 0,
+        unacknowledged_bond_loss_count,
         bond_losses,
         bid_xmr_amount: record.bid_xmr_amount,
         bid_transaction_hash: record.bid_transaction_hash,
@@ -910,6 +927,37 @@ pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
         proof_request_id: record.proof_request_id,
         evm_proof_path: record.evm_proof_path.map(|path| path.display().to_string()),
         settlement_transaction_hash: record.settlement_transaction_hash,
+    })
+}
+
+/// Acknowledge one exact, investigated loss while the autonomous runner is
+/// stopped. Loss evidence remains in durable state permanently.
+pub fn resume_bidding(config: &Config, swap_id: [u8; 32]) -> Result<ResumeBiddingReport> {
+    let _instance = SolverInstanceGuard::acquire(&config.storage.state_file)?;
+    let acknowledged_at_unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs();
+    ensure!(
+        acknowledged_at_unix_seconds > 0,
+        "system clock cannot produce a valid acknowledgement timestamp"
+    );
+
+    let key = format_bytes32(swap_id);
+    let mut store = open_state(config)?;
+    let acknowledged_loss = store
+        .state
+        .acknowledge_bond_loss(&key, acknowledged_at_unix_seconds)?
+        .clone();
+    store.save()?;
+
+    let unacknowledged_bond_loss_count = store.state.unacknowledged_bond_loss_count();
+    let new_bidding_allowed = store.state.ensure_new_bid_allowed().is_ok();
+    Ok(ResumeBiddingReport {
+        acknowledged_loss,
+        unacknowledged_bond_loss_count,
+        bond_loss_halt_active: unacknowledged_bond_loss_count > 0,
+        new_bidding_allowed,
     })
 }
 
@@ -1296,11 +1344,11 @@ fn ensure_deadline_reserve(
 mod tests {
     use super::{
         ensure_aggregate_capacity, parse_bytes32, payment_preparation_is_retryable,
-        payment_rebroadcast_due, read_hex_file, rebroadcast_daemon_index,
+        payment_rebroadcast_due, read_hex_file, rebroadcast_daemon_index, resume_bidding,
     };
     use crate::{
         Config,
-        state::{PaymentPhase, StateStore},
+        state::{PaymentPhase, SolverInstanceGuard, StateStore},
     };
     use alloy::primitives::U256;
 
@@ -1352,6 +1400,29 @@ mod tests {
         );
         assert!(parse_bytes32(&"11".repeat(32), "value").is_err());
         assert!(parse_bytes32("0x11", "value").is_err());
+    }
+
+    #[test]
+    fn loss_acknowledgement_requires_stopped_runner_and_exact_loss() {
+        let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
+
+        let runner = SolverInstanceGuard::acquire(&config.storage.state_file).unwrap();
+        let error = resume_bidding(&config, [0x11; 32]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("another autonomous solver instance is already running")
+        );
+        drop(runner);
+
+        let error = resume_bidding(&config, [0x11; 32]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no confirmed bond loss is recorded")
+        );
     }
 
     #[test]

@@ -21,12 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{config::StateDomain, ethereum::SignedTransaction};
 
-const STATE_VERSION: u32 = 7;
-const PREVIOUS_STATE_VERSIONS: [u32; 3] = [4, 5, 6];
+const STATE_VERSION: u32 = 8;
+const PREVIOUS_STATE_VERSIONS: [u32; 4] = [4, 5, 6, 7];
 
 /// Canonical evidence that this solver's winning bond became unrecoverable.
-/// This is a separate, permanent bid-admission latch: recovery holds may clear
-/// automatically, while a bond-loss halt may not.
+/// This is separate from the temporary recovery hold. Evidence is never
+/// deleted; an operator may explicitly acknowledge it after investigation and
+/// repair to reopen bid admission.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BondLoss {
@@ -35,6 +36,8 @@ pub struct BondLoss {
     pub evidence_block_number: u64,
     pub evidence_block_hash: String,
     pub evidence_transaction_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_at_unix_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -78,7 +81,19 @@ impl BondLoss {
                 == self.evidence_transaction_hash.is_some(),
             "bond-loss transaction evidence does not match its reason"
         );
+        ensure!(
+            self.acknowledged_at_unix_seconds != Some(0),
+            "bond-loss acknowledgement timestamp must be nonzero"
+        );
         Ok(())
+    }
+
+    fn has_same_evidence(&self, other: &Self) -> bool {
+        self.swap_id == other.swap_id
+            && self.reason == other.reason
+            && self.evidence_block_number == other.evidence_block_number
+            && self.evidence_block_hash == other.evidence_block_hash
+            && self.evidence_transaction_hash == other.evidence_transaction_hash
     }
 }
 
@@ -391,8 +406,8 @@ pub struct SolverState {
     trust_domain_sha256: String,
     #[serde(default)]
     pub last_scanned_intent_block: Option<u64>,
-    /// Once set, every new bid is rejected across process restarts. There is
-    /// deliberately no automatic or CLI clearing path.
+    /// Every unacknowledged loss rejects new bids across process restarts.
+    /// Acknowledgement is monotonic and preserves the original evidence.
     #[serde(default)]
     bond_losses: BTreeMap<String, BondLoss>,
     pub swaps: BTreeMap<String, SwapRecord>,
@@ -596,16 +611,27 @@ impl SolverState {
         self.bond_losses.len()
     }
 
+    pub fn unacknowledged_bond_losses(&self) -> impl Iterator<Item = &BondLoss> {
+        self.bond_losses
+            .values()
+            .filter(|loss| loss.acknowledged_at_unix_seconds.is_none())
+    }
+
+    pub fn unacknowledged_bond_loss_count(&self) -> usize {
+        self.unacknowledged_bond_losses().count()
+    }
+
     /// Reject only fresh exposure. Existing signed bids and awarded swaps must
     /// bypass this check so they can continue recovering to settlement.
     pub fn ensure_new_bid_allowed(&self) -> Result<()> {
-        if let Some(loss) = self.bond_losses.values().next() {
+        if let Some(loss) = self.unacknowledged_bond_losses().next() {
             bail!(
-                "new bids are permanently halted after {} confirmed bond loss(es), including {} ({:?} at block {}); preserve durable state for investigation",
-                self.bond_losses.len(),
+                "new bids are halted pending acknowledgement of {} confirmed bond loss(es), including {} ({:?} at block {}); investigate and fix the cause before using resume-bidding --acknowledge-loss {}",
+                self.unacknowledged_bond_loss_count(),
                 loss.swap_id,
                 loss.reason,
-                loss.evidence_block_number
+                loss.evidence_block_number,
+                loss.swap_id
             );
         }
         ensure!(
@@ -615,10 +641,14 @@ impl SolverState {
         Ok(())
     }
 
-    /// Permanently latch confirmed loss evidence. Re-observing the same
+    /// Permanently record confirmed loss evidence. Re-observing the same
     /// evidence is idempotent; conflicting evidence is treated as corruption.
     pub fn record_bond_loss(&mut self, loss: BondLoss) -> Result<()> {
         loss.validate()?;
+        ensure!(
+            loss.acknowledged_at_unix_seconds.is_none(),
+            "new bond-loss evidence cannot be pre-acknowledged"
+        );
         ensure!(
             self.swaps
                 .get(&loss.swap_id)
@@ -627,13 +657,40 @@ impl SolverState {
         );
         if let Some(existing) = self.bond_losses.get(&loss.swap_id) {
             ensure!(
-                existing == &loss,
+                existing.has_same_evidence(&loss),
                 "durable state already contains different bond-loss evidence for this swap"
             );
         } else {
             self.bond_losses.insert(loss.swap_id.clone(), loss);
         }
         Ok(())
+    }
+
+    /// Monotonically acknowledge one exact loss after operator investigation.
+    /// Repeating the command preserves the original acknowledgement timestamp.
+    pub fn acknowledge_bond_loss(
+        &mut self,
+        swap_id: &str,
+        acknowledged_at_unix_seconds: u64,
+    ) -> Result<&BondLoss> {
+        ensure!(
+            acknowledged_at_unix_seconds > 0,
+            "bond-loss acknowledgement timestamp must be nonzero"
+        );
+        ensure!(
+            is_hash(swap_id),
+            "swap ID must be a 0x-prefixed 32-byte hex value"
+        );
+        let key = swap_id.to_ascii_lowercase();
+        let loss = self
+            .bond_losses
+            .get_mut(&key)
+            .with_context(|| format!("no confirmed bond loss is recorded for swap {key}"))?;
+        if loss.acknowledged_at_unix_seconds.is_none() {
+            loss.acknowledged_at_unix_seconds = Some(acknowledged_at_unix_seconds);
+        }
+        loss.validate()?;
+        Ok(loss)
     }
 
     pub fn observe_intent(
@@ -1052,7 +1109,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
 
         let store = StateStore::open(&path, &domain()).unwrap();
-        assert_eq!(store.state.version, 7);
+        assert_eq!(store.state.version, 8);
         assert!(store.state.record(SWAP).unwrap().is_some());
     }
 
@@ -1068,6 +1125,43 @@ mod tests {
         encoded.as_object_mut().unwrap().remove("bond_losses");
         fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
         assert!(StateStore::open(&path, &domain()).is_err());
+    }
+
+    #[test]
+    fn version_seven_loss_migrates_as_unacknowledged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        {
+            let mut store = StateStore::open(&path, &domain()).unwrap();
+            let record = store.state.record_mut(SWAP).unwrap();
+            populate_bid(record, 0);
+            record.phase = PaymentPhase::Expired;
+            store
+                .state
+                .record_bond_loss(BondLoss {
+                    swap_id: SWAP.into(),
+                    reason: BondLossReason::SettlementDeadlineReached,
+                    evidence_block_number: 20,
+                    evidence_block_hash: TX.into(),
+                    evidence_transaction_hash: None,
+                    acknowledged_at_unix_seconds: None,
+                })
+                .unwrap();
+            store.save().unwrap();
+        }
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        encoded["version"] = serde_json::Value::from(7);
+        encoded["bond_losses"][SWAP]
+            .as_object_mut()
+            .unwrap()
+            .remove("acknowledged_at_unix_seconds");
+        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
+
+        let store = StateStore::open(&path, &domain()).unwrap();
+        assert_eq!(store.state.version, 8);
+        assert_eq!(store.state.unacknowledged_bond_loss_count(), 1);
+        assert!(store.state.ensure_new_bid_allowed().is_err());
     }
 
     #[test]
@@ -1237,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_bond_loss_permanently_blocks_fresh_bids_across_restart() {
+    fn confirmed_bond_loss_blocks_fresh_bids_until_exact_acknowledgement() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         {
@@ -1257,16 +1351,81 @@ mod tests {
                     evidence_block_number: 20,
                     evidence_block_hash: TX.into(),
                     evidence_transaction_hash: None,
+                    acknowledged_at_unix_seconds: None,
                 })
                 .unwrap();
             assert!(store.state.ensure_new_bid_allowed().is_err());
             store.save().unwrap();
         }
 
-        let store = StateStore::open(&path, &domain()).unwrap();
+        let mut store = StateStore::open(&path, &domain()).unwrap();
         assert_eq!(store.state.bond_losses.len(), 1);
+        assert_eq!(store.state.unacknowledged_bond_loss_count(), 1);
         assert!(!store.state.recovery_required());
         assert!(store.state.ensure_new_bid_allowed().is_err());
+        assert!(store.state.acknowledge_bond_loss(OTHER_SWAP, 100).is_err());
+        let loss = store.state.acknowledge_bond_loss(SWAP, 100).unwrap();
+        assert_eq!(loss.acknowledged_at_unix_seconds, Some(100));
+        let loss = store.state.acknowledge_bond_loss(SWAP, 200).unwrap();
+        assert_eq!(loss.acknowledged_at_unix_seconds, Some(100));
+        store
+            .state
+            .record_bond_loss(BondLoss {
+                swap_id: SWAP.into(),
+                reason: BondLossReason::SettlementDeadlineReached,
+                evidence_block_number: 20,
+                evidence_block_hash: TX.into(),
+                evidence_transaction_hash: None,
+                acknowledged_at_unix_seconds: None,
+            })
+            .unwrap();
+        assert_eq!(store.state.unacknowledged_bond_loss_count(), 0);
+        assert!(store.state.ensure_new_bid_allowed().is_ok());
+        store.save().unwrap();
+        drop(store);
+
+        let store = StateStore::open(&path, &domain()).unwrap();
+        assert_eq!(
+            store
+                .state
+                .bond_losses()
+                .next()
+                .unwrap()
+                .acknowledged_at_unix_seconds,
+            Some(100)
+        );
+        assert!(store.state.ensure_new_bid_allowed().is_ok());
+    }
+
+    #[test]
+    fn every_recorded_loss_requires_its_own_acknowledgement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        for (swap_id, nonce) in [(SWAP, 0), (OTHER_SWAP, 1)] {
+            let record = store.state.record_mut(swap_id).unwrap();
+            populate_bid_for(record, swap_id, 42 + nonce, nonce);
+            record.phase = PaymentPhase::Expired;
+            store
+                .state
+                .record_bond_loss(BondLoss {
+                    swap_id: swap_id.into(),
+                    reason: BondLossReason::SettlementDeadlineReached,
+                    evidence_block_number: 20 + nonce,
+                    evidence_block_hash: TX.into(),
+                    evidence_transaction_hash: None,
+                    acknowledged_at_unix_seconds: None,
+                })
+                .unwrap();
+        }
+        store.save().unwrap();
+
+        store.state.acknowledge_bond_loss(SWAP, 100).unwrap();
+        assert_eq!(store.state.unacknowledged_bond_loss_count(), 1);
+        assert!(store.state.ensure_new_bid_allowed().is_err());
+        store.state.acknowledge_bond_loss(OTHER_SWAP, 101).unwrap();
+        assert_eq!(store.state.unacknowledged_bond_loss_count(), 0);
+        assert!(store.state.ensure_new_bid_allowed().is_ok());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use chainjump_solver::{
     Config,
     workflow::{
         build_witness, check_preflight, confirm_award, confirm_payment, parse_bytes32, place_bid,
-        prepare_payment, relay_payment, settle, status,
+        prepare_payment, relay_payment, resume_bidding, settle, status,
     },
 };
 
@@ -31,6 +31,11 @@ enum Command {
     CheckConfig,
     /// Print non-secret durable state for one swap.
     Status { swap_id: String },
+    /// Acknowledge one investigated bond loss; all losses must be acknowledged before new bids.
+    ResumeBidding {
+        #[arg(long, value_name = "SWAP_ID")]
+        acknowledge_loss: String,
+    },
     /// Run all mandatory checks without bidding.
     Preflight {
         swap_id: String,
@@ -68,6 +73,13 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&status(&config, swap_id)?)?
+            );
+        }
+        Command::ResumeBidding { acknowledge_loss } => {
+            let swap_id = parse_bytes32(&acknowledge_loss, "bond-loss swap ID")?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resume_bidding(&config, swap_id)?)?
             );
         }
         Command::Preflight {
@@ -132,4 +144,26 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser as _;
+
+    #[test]
+    fn parses_exact_loss_acknowledgement_command() {
+        let swap_id = format!("0x{}", "ab".repeat(32));
+        let cli = Cli::try_parse_from([
+            "chainjump-solver",
+            "resume-bidding",
+            "--acknowledge-loss",
+            &swap_id,
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::ResumeBidding { acknowledge_loss } if acknowledge_loss == swap_id
+        ));
+    }
 }

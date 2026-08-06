@@ -43,11 +43,13 @@ reconcile a paid remote request even when its response is lost.
 - Recovery-only: any committed worker error sets `recoveryRequired: true` in durable status. All
   new bids stop, but every committed worker continues retrying. A restart conservatively re-arms
   the hold for existing commitments; it clears automatically as each recovery makes progress.
-- Permanent bond-loss halt: a canonically confirmed deadline with this signer still winning, or a
+- Bond-loss halt: a canonically confirmed deadline with this signer still winning, or a
   confirmed `SwapExpired` event whose final accepted bid belongs to this signer, records durable
   `bondLosses` evidence. All new bids remain disabled across restarts and successful work; existing
-  commitments continue. There is intentionally no automatic or CLI clearing path. Preserve the
-  state file and investigate the recorded swap, block, transaction (when present), and dependencies.
+  commitments continue. Nothing clears the halt automatically. Preserve the state file and
+  investigate the recorded swap, block, transaction (when present), and dependencies. Only after a
+  fix, stop the runner and explicitly acknowledge each exact loss with `resume-bidding`. Status
+  reports the active latch as `newBiddingHaltedForBondLoss`.
 - Fatal: state decoding, permissions, trust-domain, signed-transaction, or nonce invariants cannot
   be established, or a worker panics. The process exits so the supervisor alerts the operator. Do
   not edit state to make it start; restore/inspect the durable file and correct the trust boundary.
@@ -82,7 +84,7 @@ Pricing health is therefore deliberately absent from every phase after `observed
 | `payment_relayed` through `witness_built` | No | Confirm the payment and build the witness; XMR has already left or is irrevocably committed. |
 | `proof_submitting`, `proof_requested`, and `proof_ready` | No | Recover/finish the paid proof and proceed to settlement; stopping can lose both XMR and bond. |
 | `settlement_broadcast` | No | Rebroadcast and confirm the exact signed settlement until terminal state. |
-| `settled` or `expired` | Yes | No further action is required for that swap. An `expired` winning swap retains the global permanent bond-loss halt. |
+| `settled` or `expired` | Yes | No further action is required for that swap. An unacknowledged `expired` winning swap retains the global bond-loss halt. |
 
 Integrity failures after a commitment still fail closed against unsafe new actions—for example, the
 solver will not relay under a divergent award or submit an invalid proof. Those are not safe pause
@@ -185,3 +187,37 @@ for the terminal block's confirmation depth, and compares the final bidder with 
 signer. Either form of evidence is written atomically with the swap's terminal state. The resulting
 bid halt is separate from `recoveryRequired`, is reported by `status`, survives restart, and cannot
 be cleared by later successful recovery.
+
+## Resuming bidding after an investigated loss
+
+Do not delete the loss, edit the JSON state, or initialize a new state file. Those actions discard
+the evidence and can also discard nonce, payment, and proof recovery history. First investigate the
+recorded block and transaction, correct the root cause, and let every other committed swap continue
+to a terminal state. Then stop the autonomous runner and inspect the exact loss:
+
+```bash
+chainjump-solver --config config/solver.toml status 0xSWAP_ID
+```
+
+With the runner stopped, acknowledge that one loss:
+
+```bash
+chainjump-solver --config config/solver.toml \
+  resume-bidding --acknowledge-loss 0xSWAP_ID
+```
+
+The command acquires the same lifetime instance guard as `run`, so it fails if the runner is still
+active. It requires an exact recorded loss, atomically adds `acknowledged_at_unix_seconds`, and never
+removes or changes the canonical evidence. Repeating it is idempotent and retains the first
+timestamp. If multiple losses are recorded, run it once for each swap; its JSON report keeps
+`bondLossHaltActive: true` until none remain. `newBiddingAllowed` can still be false if a separate
+committed-swap recovery hold exists.
+
+Restart normal operation only after the report shows no unacknowledged losses:
+
+```bash
+chainjump-solver --config config/solver.toml run
+```
+
+An acknowledged historical loss remains visible in every later `status` result. Any newly
+confirmed loss creates a new unacknowledged record and immediately halts fresh bidding again.

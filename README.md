@@ -187,14 +187,27 @@ prover-readiness, preflight, and candidate-specific failures block new bids only
 worker encounters an error, a durable recovery hold blocks all new bids while every committed swap
 keeps retrying; the hold is re-armed after every restart and clears automatically as recovery makes
 progress. A confirmed settlement-deadline loss or `SwapExpired` event won by this signer instead
-sets a separate permanent bond-loss latch. It blocks every fresh bid across restarts without
-stopping other committed swaps, is shown in `status`, and has no automatic or CLI clearing path.
+sets a separate durable bond-loss halt. It blocks every fresh bid across restarts without stopping
+other committed swaps and is shown in `status`; no successful operation or restart clears it
+automatically. After investigating and fixing the cause, stop the runner and acknowledge the exact
+loss before restarting:
+
+```bash
+./target/release/chainjump-solver --config config/solver.toml \
+  resume-bidding --acknowledge-loss 0xSWAP_ID
+./target/release/chainjump-solver --config config/solver.toml run
+```
+
+The command refuses to run beside the autonomous runner, preserves all loss evidence, and records
+an acknowledgement timestamp. Every recorded loss must be acknowledged individually; bidding
+remains halted while any loss is unacknowledged, and any later loss halts it again.
 Unreadable/inconsistent state or a worker panic terminates the process for supervisor alerting
 instead of being hidden by an internal restart.
 
-You do not run `prepare-payment`, `relay-payment`, `resume`, or `settle` yourself during normal
-operation. Artifact paths are derived from the state directory and swap ID. `status`, `preflight`,
-and the individual phase commands are retained for inspection and controlled diagnostics.
+You do not run `prepare-payment`, `relay-payment`, or `settle` yourself during normal operation.
+`resume-bidding` is only for explicit post-incident acknowledgement. Artifact paths are derived
+from the state directory and swap ID. `status`, `preflight`, and the individual phase commands are
+retained for inspection and controlled diagnostics.
 
 Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor

@@ -85,7 +85,11 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 - Rehearse both bond-loss evidence paths: a confirmed live winning swap at its exact deadline and a
   confirmed `SwapExpired` event after terminal-state deletion. Verify `status` retains the exact
   evidence, every fresh bid is rejected after restart, no successful operation clears the latch,
-  and unrelated already-committed swaps continue toward settlement.
+  and unrelated already-committed swaps continue toward settlement. After root-cause remediation,
+  stop the runner and rehearse `resume-bidding --acknowledge-loss` for the exact swap. Verify it
+  refuses while the runner holds the instance lock, preserves the evidence and first acknowledgement
+  timestamp, requires every loss to be acknowledged separately, and permits a later loss to halt
+  bidding again.
 
 ## 5. Go/no-go record
 

@@ -76,7 +76,8 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   keeps retrying rather than abandoning proof/settlement. Exercise restart re-arming and automatic
   hold clearing.
 - Review `maximum_xmr_atomic`, `maximum_bond_wei`, the independent derived economic check,
-  fee/proof/EVM reserves,
+  aggregate worst-case requester funding, fee/proof/EVM reserves, the three-block Monero
+  propagation/inclusion reserve, the enforced 12-block Ethereum and 95% qualification floors,
   qualification probability, confirmation depths, and all timeouts as explicit loss limits.
 - Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous
   responses, EVM nonce ambiguity, reorg rejection, deadline loss, backup restoration, and process

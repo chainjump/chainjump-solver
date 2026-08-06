@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -14,7 +14,7 @@ use crate::{
     Config,
     ethereum::{ChainjumpContract, SwapTerminalEvent, SwapTerminalOutcome},
     pricing::{FiatQuote, PriceOracle},
-    prover::{advance_proof, ensure_prebid_ready},
+    prover::advance_proof,
     state::{BondLoss, BondLossReason, PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord},
     workflow::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
@@ -32,33 +32,21 @@ struct ArtifactPaths {
     evm_proof: PathBuf,
 }
 
-/// Shared fail-closed gate for all new exposure. Successful prover readiness
-/// is cached only for one short pricing interval; failed checks are never
-/// cached. Existing commitments do not pass through this gate.
+/// Shared pricing gate for new exposure. Complete prover readiness runs later,
+/// immediately before the durable signing section; aggregate requester
+/// accounting runs under its lock, so no cached result can authorize a bid.
 struct BidAdmission {
     price_oracle: Mutex<Option<PriceOracle>>,
-    prover_ready_until: Mutex<Option<Instant>>,
 }
 
 impl BidAdmission {
     fn new() -> Self {
         Self {
             price_oracle: Mutex::new(None),
-            prover_ready_until: Mutex::new(None),
         }
     }
 
     async fn quote(&self, config: &Config) -> Result<FiatQuote> {
-        ensure_bid_admission_open(config)?;
-        {
-            let mut ready_until = self.prover_ready_until.lock().await;
-            let now = Instant::now();
-            if !ready_until.is_some_and(|deadline| deadline > now) {
-                ensure_prebid_ready(config).await?;
-                *ready_until =
-                    Instant::now().checked_add(Duration::from_secs(config.pricing.poll_seconds));
-            }
-        }
         ensure_bid_admission_open(config)?;
         let oracle = {
             let mut oracle = self.price_oracle.lock().await;
@@ -289,7 +277,6 @@ async fn run_swap(
             NextAction::ConfirmAward => confirm_award(config, swap_id).await.map(|_| ()),
             NextAction::PreparePayment => {
                 let _wallet = wallet_gate.lock().await;
-                ensure_no_other_prepared_payment(config, swap_id)?;
                 match prepare_payment(config, swap_id).await {
                     Ok(_) => relay_payment(config, swap_id).await.map(|_| ()),
                     Err(error) => Err(error),
@@ -652,18 +639,6 @@ fn active_swap_ids(config: &Config) -> Result<Vec<[u8; 32]>> {
         })
         .map(|(key, _)| parse_state_swap_id(key))
         .collect()
-}
-
-fn ensure_no_other_prepared_payment(config: &Config, swap_id: [u8; 32]) -> Result<()> {
-    let key = format_swap_id(swap_id);
-    let store = open_state(config)?;
-    ensure!(
-        !store.state.swaps.iter().any(|(candidate_key, record)| {
-            candidate_key != &key && record.phase == PaymentPhase::PaymentPrepared
-        }),
-        "another swap has a prepared Monero transaction which must be relayed first"
-    );
-    Ok(())
 }
 
 fn mark_expired(config: &Config, swap_id: [u8; 32]) -> Result<()> {

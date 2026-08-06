@@ -29,7 +29,7 @@ use crate::{
     CHAINJUMP_ELF_SHA256, CHAINJUMP_PROGRAM_VKEY, Config, SP1_GROTH16_SELECTOR,
     config::read_secret_file,
     ethereum::ChainjumpContract,
-    state::{PaymentPhase, StateStore},
+    state::{PaymentPhase, ProverOperationGuard, StateStore},
     workflow::parse_bytes32,
 };
 
@@ -371,6 +371,7 @@ async fn request_new_proof_with_store(
     quote: &NetworkQuote,
     expected_phase: PaymentPhase,
 ) -> Result<B256> {
+    let _prover_operation = ProverOperationGuard::acquire(&config.storage.state_file)?;
     let key = format!("0x{}", hex::encode(swap_id));
     let nonce = context.client.get_nonce().await?;
     let started_at = unix_time()?;
@@ -601,6 +602,7 @@ pub async fn resume(
 
 /// Manually override automatic request discovery with a known request ID.
 pub fn adopt_request(config: &Config, swap_id: [u8; 32], request_id: B256) -> Result<()> {
+    let _prover_operation = ProverOperationGuard::acquire(&config.storage.state_file)?;
     let key = format!("0x{}", hex::encode(swap_id));
     let mut store = open_state(config)?;
     record_request_id(&mut store, &key, request_id)?;

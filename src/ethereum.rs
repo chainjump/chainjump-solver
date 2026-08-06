@@ -278,7 +278,8 @@ impl EthereumRpc {
 /// Client bound to one configured chain and contract. The signer is loaded from
 /// an owner-only file and never sent to an RPC endpoint.
 pub struct ChainjumpContract {
-    /// The first RPC owns nonce and broadcast duties. Every entry, including
+    /// Every configured RPC constrains pending-nonce selection and is offered
+    /// identical, already-signed transaction bytes. Every entry, including
     /// the first, must agree on integrity-critical reads.
     rpcs: Vec<EthereumRpc>,
     maximum_provider_block_skew: u64,
@@ -379,10 +380,6 @@ impl ChainjumpContract {
 
     pub const fn confirmations(&self) -> u64 {
         self.confirmations
-    }
-
-    fn primary_rpc(&self) -> &EthereumRpc {
-        &self.rpcs[0]
     }
 
     async fn request_all<T>(&self, method: &str, params: Value) -> Result<Vec<T>>
@@ -874,24 +871,22 @@ impl ChainjumpContract {
         )
         .await
         .context("pre-broadcast eth_call simulation failed")?;
-        let nonce_text: String = self
-            .primary_rpc()
-            .request(
+        let nonce_texts = self
+            .request_all::<String>(
                 "eth_getTransactionCount",
                 json!([format!("{:#x}", signer.address()), "pending"]),
             )
             .await?;
-        let provider_nonce = parse_quantity_u64(&nonce_text)?;
-        let nonce = match durable_next_nonce {
-            Some(nonce) => {
-                ensure!(
-                    provider_nonce <= nonce,
-                    "primary Ethereum provider reports unexplained pending nonce {provider_nonce} above durable local nonce {nonce}"
-                );
-                nonce
-            }
-            None => provider_nonce,
-        };
+        let provider_nonces = nonce_texts
+            .iter()
+            .enumerate()
+            .map(|(index, nonce)| {
+                parse_quantity_u64(nonce).with_context(|| {
+                    format!("parsing pending nonce from Ethereum provider {index}")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let nonce = select_signing_nonce(&provider_nonces, durable_next_nonce)?;
         let transaction = TxEip1559 {
             chain_id: self.chain_id,
             nonce,
@@ -921,40 +916,41 @@ impl ChainjumpContract {
         })
     }
 
-    /// Broadcast an already persisted raw transaction. "Already known" is
-    /// treated as success only when the node can retrieve the exact hash.
+    /// Offer an already persisted raw transaction to every configured
+    /// provider. Provider-specific errors are tolerated only when at least one
+    /// provider accepts or can retrieve the exact local hash. This is a
+    /// liveness operation over immutable bytes, not an integrity vote.
     pub async fn broadcast(&self, transaction: &SignedTransaction) -> Result<B256> {
-        let result = self
-            .primary_rpc()
-            .request::<String>(
-                "eth_sendRawTransaction",
-                json!([format!("0x{}", hex::encode(&transaction.raw))]),
-            )
-            .await;
-        match result {
-            Ok(hash) => {
-                let hash = B256::from_str(&hash).context("parsing broadcast transaction hash")?;
-                ensure!(
-                    hash == transaction.hash,
-                    "RPC returned a different transaction hash"
-                );
-                Ok(hash)
-            }
-            Err(error) => {
-                let known: Option<Value> = self
-                    .primary_rpc()
-                    .request(
-                        "eth_getTransactionByHash",
-                        json!([format!("{:#x}", transaction.hash)]),
-                    )
-                    .await?;
-                if known.is_some() {
-                    Ok(transaction.hash)
-                } else {
-                    Err(error).context("broadcasting raw transaction")
-                }
+        let mut attempts = tokio::task::JoinSet::new();
+        for (index, rpc) in self.rpcs.iter().cloned().enumerate() {
+            let raw = transaction.raw.clone();
+            let expected = transaction.hash;
+            attempts
+                .spawn(async move { (index, broadcast_via_provider(&rpc, &raw, expected).await) });
+        }
+        let mut accepted = 0_usize;
+        let mut failures = Vec::new();
+        while let Some(attempt) = attempts.join_next().await {
+            let (index, result) = attempt.context("joining Ethereum broadcast attempt")?;
+            match result {
+                Ok(()) => accepted += 1,
+                Err(error) => failures.push(format!("provider {index}: {error:#}")),
             }
         }
+        ensure!(
+            accepted != 0,
+            "no configured Ethereum provider accepted the persisted transaction: {}",
+            failures.join("; ")
+        );
+        if !failures.is_empty() {
+            eprintln!(
+                "warning: persisted Ethereum transaction {:#x} reached {accepted}/{} providers; {}",
+                transaction.hash,
+                self.rpcs.len(),
+                failures.join("; ")
+            );
+        }
+        Ok(transaction.hash)
     }
 
     pub async fn wait_confirmed(&self, transaction_hash: B256) -> Result<ConfirmedReceipt> {
@@ -1057,6 +1053,72 @@ impl ChainjumpContract {
     }
 }
 
+fn select_signing_nonce(provider_nonces: &[u64], durable_next_nonce: Option<u64>) -> Result<u64> {
+    let first = *provider_nonces
+        .first()
+        .context("Ethereum provider set returned no pending nonce")?;
+    match durable_next_nonce {
+        Some(nonce) => {
+            if let Some(reported) = provider_nonces
+                .iter()
+                .copied()
+                .find(|reported| *reported > nonce)
+            {
+                bail!(
+                    "Ethereum provider reports unexplained pending nonce {reported} above durable local nonce {nonce}"
+                );
+            }
+            Ok(nonce)
+        }
+        None => {
+            ensure!(
+                provider_nonces.iter().all(|nonce| *nonce == first),
+                "Ethereum providers disagree on the signer's initial pending nonce"
+            );
+            Ok(first)
+        }
+    }
+}
+
+async fn broadcast_via_provider(rpc: &EthereumRpc, raw: &[u8], expected_hash: B256) -> Result<()> {
+    let result = rpc
+        .request::<String>(
+            "eth_sendRawTransaction",
+            json!([format!("0x{}", hex::encode(raw))]),
+        )
+        .await;
+    match result {
+        Ok(hash) => {
+            let hash = B256::from_str(&hash).context("parsing broadcast transaction hash")?;
+            ensure!(
+                hash == expected_hash,
+                "RPC returned a different transaction hash"
+            );
+            Ok(())
+        }
+        Err(send_error) => {
+            let known: Option<RpcKnownTransaction> = rpc
+                .request(
+                    "eth_getTransactionByHash",
+                    json!([format!("{expected_hash:#x}")]),
+                )
+                .await
+                .with_context(|| {
+                    format!("broadcast failed ({send_error:#}) and exact-hash lookup also failed")
+                })?;
+            let known = known.with_context(|| {
+                format!("broadcast failed ({send_error:#}) and the exact transaction is unknown")
+            })?;
+            ensure!(
+                B256::from_str(&known.hash).context("parsing retrieved transaction hash")?
+                    == expected_hash,
+                "provider retrieved a transaction with the wrong hash"
+            );
+            Ok(())
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RpcEnvelope<T> {
     jsonrpc: Option<String>,
@@ -1087,6 +1149,11 @@ struct RpcReceipt {
     block_number: String,
     block_hash: String,
     status: String,
+}
+
+#[derive(Deserialize)]
+struct RpcKnownTransaction {
+    hash: String,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -1403,6 +1470,15 @@ mod tests {
         let recovered =
             SignedTransaction::from_raw_hex(&format!("0x{}", hex::encode(raw))).unwrap();
         assert_eq!(recovered.nonce, 7);
+    }
+
+    #[test]
+    fn every_provider_constrains_nonce_selection() {
+        assert_eq!(select_signing_nonce(&[7, 7], None).unwrap(), 7);
+        assert!(select_signing_nonce(&[7, 8], None).is_err());
+        assert_eq!(select_signing_nonce(&[7, 8], Some(8)).unwrap(), 8);
+        assert!(select_signing_nonce(&[7, 9], Some(8)).is_err());
+        assert!(select_signing_nonce(&[], None).is_err());
     }
 
     #[test]
@@ -1725,6 +1801,79 @@ mod tests {
         assert!(contract.wait_confirmed(transaction_hash).await.is_err());
         primary.join().unwrap();
         secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_broadcast_fans_out_and_survives_primary_rejection() {
+        let raw = vec![0x02, 0xaa, 0xbb];
+        let transaction_hash = keccak256(&raw);
+        let raw_text = format!("0x{}", hex::encode(&raw));
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([raw_text.clone()]),
+                // A null cannot decode as the requested string and exercises
+                // the provider-specific error/lookup path.
+                result: Value::Null,
+            },
+            RpcExpectation {
+                method: "eth_getTransactionByHash",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: Value::Null,
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_sendRawTransaction",
+            params: json!([raw_text]),
+            result: json!(format!("{transaction_hash:#x}")),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        let transaction = SignedTransaction {
+            hash: transaction_hash,
+            nonce: 0,
+            chain_id: Some(1),
+            to: Some(Address::repeat_byte(0x88)),
+            signer: Address::repeat_byte(0x77),
+            value: U256::ZERO,
+            input: Vec::new(),
+            raw,
+        };
+        assert_eq!(
+            contract.broadcast(&transaction).await.unwrap(),
+            transaction_hash
+        );
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn already_known_broadcast_recovery_binds_the_returned_hash() {
+        let raw = vec![0x02, 0xcc, 0xdd];
+        let transaction_hash = keccak256(&raw);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([format!("0x{}", hex::encode(&raw))]),
+                result: Value::Null,
+            },
+            RpcExpectation {
+                method: "eth_getTransactionByHash",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({"hash": format!("{:#x}", B256::repeat_byte(0x55))}),
+            },
+        ]);
+        let transaction = SignedTransaction {
+            hash: transaction_hash,
+            nonce: 0,
+            chain_id: Some(1),
+            to: Some(Address::repeat_byte(0x88)),
+            signer: Address::repeat_byte(0x77),
+            value: U256::ZERO,
+            input: Vec::new(),
+            raw,
+        };
+        assert!(test_contract(url, 2).broadcast(&transaction).await.is_err());
+        server.join().unwrap();
     }
 
     struct RpcExpectation {

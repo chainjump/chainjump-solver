@@ -232,12 +232,12 @@ impl Config {
             "expected contract maximum settlement window must permit the solver's two-hour floor"
         );
         ensure!(
-            self.ethereum.confirmations != 0,
-            "Ethereum confirmation count must be nonzero"
+            self.ethereum.confirmations >= 12,
+            "production Ethereum confirmation depth must be at least 12 blocks"
         );
         ensure!(
-            self.ethereum.expected_block_seconds != 0,
-            "Ethereum expected block time must be nonzero"
+            self.ethereum.expected_block_seconds >= 12,
+            "Ethereum timing must not assume blocks faster than the 12-second mainnet slot"
         );
         ensure!(
             self.ethereum.bid_gas_limit >= 150_000,
@@ -303,6 +303,10 @@ impl Config {
         );
         ensure_distinct_hosts(self.monero.daemon_urls.iter(), "Monero quorum daemons")?;
         ensure!(
+            self.monero.maximum_tip_skew_blocks <= 3,
+            "Monero quorum tip skew must be at most three blocks"
+        );
+        ensure!(
             !self.monero.rebroadcast_daemon_urls.is_empty(),
             "at least one remote Monero rebroadcast daemon is required"
         );
@@ -319,6 +323,13 @@ impl Config {
             distinct_rebroadcast_daemons.len() == self.monero.rebroadcast_daemon_urls.len(),
             "Monero rebroadcast daemon URLs must be distinct"
         );
+        ensure_distinct_hosts(
+            self.monero
+                .daemon_urls
+                .iter()
+                .chain(self.monero.rebroadcast_daemon_urls.iter()),
+            "trusted and propagation-only Monero daemons",
+        )?;
         ensure!(
             self.monero
                 .rebroadcast_daemon_urls
@@ -358,12 +369,12 @@ impl Config {
             "authenticated Monero wallet RPC password file is required"
         );
         ensure!(
-            self.monero.expected_block_seconds != 0,
-            "Monero expected block time must be nonzero"
+            self.monero.expected_block_seconds >= 120,
+            "Monero timing must not assume blocks faster than the 120-second mainnet target"
         );
         ensure!(
-            self.monero.payment_poll_seconds != 0,
-            "Monero payment poll period must be nonzero"
+            (1..=60).contains(&self.monero.payment_poll_seconds),
+            "Monero payment poll period must be within 1..=60 seconds"
         );
 
         ensure!(
@@ -397,8 +408,8 @@ impl Config {
             "maximum solver bond must be nonzero"
         );
         ensure!(
-            (1..=1_000_000).contains(&self.policy.minimum_qualification_probability_ppm),
-            "qualification probability must be within 1..=1,000,000 ppm"
+            (950_000..=1_000_000).contains(&self.policy.minimum_qualification_probability_ppm),
+            "qualification probability must be within 950,000..=1,000,000 ppm"
         );
         ensure!(
             self.policy.proof_latency_seconds != 0,
@@ -408,16 +419,36 @@ impl Config {
             self.policy.evm_submission_seconds != 0,
             "EVM submission estimate must be nonzero"
         );
-        let post_award_reserve = self
+        ensure!(
+            self.policy.evm_submission_seconds >= expected_confirmation_seconds,
+            "EVM submission reserve must cover the configured confirmation depth"
+        );
+        ensure!(
+            self.policy.timing_safety_margin_seconds >= self.monero.expected_block_seconds,
+            "timing safety margin must reserve at least one expected Monero block"
+        );
+        let evm_receipt_reserve = self
+            .policy
+            .evm_submission_seconds
+            .checked_add(self.policy.timing_safety_margin_seconds)
+            .context("EVM receipt timing reserve overflow")?;
+        ensure!(
+            evm_receipt_reserve >= self.ethereum.receipt_timeout_seconds,
+            "EVM submission and safety reserves must cover the receipt timeout"
+        );
+        let payment_propagation_reserve = self
             .monero
             .expected_block_seconds
+            .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
+            .context("Monero payment propagation reserve overflow")?;
+        let post_award_reserve = payment_propagation_reserve
             .checked_add(self.policy.proof_latency_seconds)
             .and_then(|value| value.checked_add(self.policy.evm_submission_seconds))
             .and_then(|value| value.checked_add(self.policy.timing_safety_margin_seconds))
             .context("post-award timing reserve overflow")?;
         ensure!(
             self.policy.minimum_seconds_before_payment >= post_award_reserve,
-            "minimum time before payment must cover Monero inclusion, proof, EVM, and safety reserves"
+            "minimum time before payment must cover delayed Monero repropagation and inclusion, proof, EVM, and safety reserves"
         );
 
         validate_sensitive_rpc_url(&self.proof.network_rpc_url, "SP1 network RPC")?;
@@ -746,6 +777,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_optimistic_consensus_and_timing_assumptions() {
+        let mut config = valid_config();
+        config.ethereum.confirmations = 11;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.expected_block_seconds = 11;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.expected_block_seconds = 119;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.maximum_tip_skew_blocks = 4;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.payment_poll_seconds = 61;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.timing_safety_margin_seconds = config.monero.expected_block_seconds - 1;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.minimum_qualification_probability_ppm = 949_999;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn requires_distinct_secondary_ethereum_provider() {
         let mut config = valid_config();
         config.ethereum.secondary_rpc_urls.clear();
@@ -788,12 +850,35 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
+        config.monero.rebroadcast_daemon_urls[0] = "https://monero-a.example.invalid/propagation"
+            .parse()
+            .unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.rebroadcast_daemon_urls[1] = "https://monero-relay-a.example.invalid/other"
+            .parse()
+            .unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
         config.monero.rebroadcast_daemon_urls.clear();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
         config.policy.minimum_seconds_before_payment = 1;
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        let exact_payment_reserve = config.monero.expected_block_seconds
+            * crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS
+            + config.policy.proof_latency_seconds
+            + config.policy.evm_submission_seconds
+            + config.policy.timing_safety_margin_seconds;
+        config.policy.minimum_seconds_before_payment = exact_payment_reserve - 1;
+        assert!(config.validate().is_err());
+        config.policy.minimum_seconds_before_payment = exact_payment_reserve;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -839,6 +924,20 @@ mod tests {
         let mut config = valid_config();
         config.ethereum.receipt_timeout_seconds =
             config.ethereum.confirmations * config.ethereum.expected_block_seconds - 1;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.evm_submission_seconds =
+            config.ethereum.confirmations * config.ethereum.expected_block_seconds - 1;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.timing_safety_margin_seconds = config
+            .ethereum
+            .receipt_timeout_seconds
+            .checked_sub(config.policy.evm_submission_seconds)
+            .unwrap()
+            - 1;
         assert!(config.validate().is_err());
     }
 

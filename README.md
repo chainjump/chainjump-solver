@@ -128,9 +128,12 @@ cargo run --locked -- --config config/solver.toml check-config
 ```
 
 `ethereum.secondary_rpc_urls` is mandatory. Contract calls, canonical block identities, account
-reads, simulations, and receipts fail closed on disagreement. Only the primary `rpc_url` is used
-for pending nonce selection and raw EVM transaction broadcast. Confirmation depth uses the lowest
-agreed provider height; deadline and fee checks use the greatest observed timestamp and base fee.
+reads, simulations, and receipts fail closed on disagreement. Every provider constrains pending
+nonce selection: the first durable transaction requires exact agreement, and afterward no provider
+may report a nonce above the next contiguous local nonce. The solver offers each persisted raw EVM
+transaction to every configured provider and proceeds when at least one accepts or already knows
+its exact local hash. Confirmation depth uses the lowest agreed provider height; deadline and fee
+checks use the greatest observed timestamp and base fee.
 Primary and secondary providers, and each trusted Monero daemon, must use distinct hostnames—not
 merely distinct URL paths or API keys on one host.
 `monero.rebroadcast_daemon_urls` contains propagation-only nodes: they never contribute trusted
@@ -165,14 +168,16 @@ bid, waits for the canonical award, prepares and relays XMR only after a win, co
 repropagates that payment, builds the witness, requests and locally verifies the Groth16 proof, then
 signs and confirms settlement. Losing or rejecting an auction creates no Monero transaction.
 
-Payment preparation and relay are serialized across workers. A prepared unrelayed transaction must
-be relayed before another swap may ask the wallet to select outputs; bidding, confirmation, and
-proof work remain concurrent. A separate lifetime lock rejects a second autonomous runner using the
-same state file. Before signing each new bid, the solver reserves XMR, fee, bond, bid-gas, and
-settlement-gas capacity across every outstanding swap. It also derives a local nonce floor from all
-persisted raw EVM transactions. The first transaction adopts the dedicated signer's actual pending
-nonce; thereafter an external nonce advance, duplicate, gap, wrong signer, wrong chain/contract, or
-calldata/state mismatch is rejected. Do not use the Ethereum signer outside this state domain.
+Payment preparation and relay are serialized across workers and processes. A preparing or prepared
+unrelayed transaction must be resolved before another swap may ask the wallet to select outputs;
+bidding, confirmation, and proof work remain concurrent. A separate lifetime lock rejects a second
+autonomous runner or overlapping state-mutating diagnostic command using the same state file.
+Before signing each new bid, the solver reserves XMR, fee, bond, bid-gas, settlement-gas, and the
+configured maximum SP1 request cost across every outstanding swap. It also derives a local nonce
+floor from all persisted raw EVM transactions. The first transaction adopts the dedicated signer's
+provider-agreed pending nonce; thereafter an external nonce advance, duplicate, gap, wrong signer,
+wrong chain/contract, or calldata/state mismatch is rejected. Do not use the Ethereum signer or
+SP1 requester outside this state domain.
 
 Before committing a bid, failed pricing or preflight exits without changing state. Once a bid has
 been durably committed, pricing is no longer consulted: the process remains active and retries
@@ -181,8 +186,8 @@ boundary is durable, so after a host or process restart, run the same command; i
 intents and resumes every recorded nonterminal swap from its durable phase.
 
 Bid admission additionally verifies the reviewed ELF/vkey, exact requester key, program
-registration, current prover quote/caps, and requester balance before taking new auction risk. A
-successful prover readiness result is cached for at most one short pricing interval. Pricing,
+registration, current prover quote/caps, and live requester balance immediately before the locked
+aggregate reservation/signing boundary. No cached prover result authorizes a bid. Pricing,
 prover-readiness, preflight, and candidate-specific failures block new bids only. If any committed
 worker encounters an error, a durable recovery hold blocks all new bids while every committed swap
 keeps retrying; the hold is re-armed after every restart and clears automatically as recovery makes
@@ -225,7 +230,8 @@ and durably stored transaction can proceed to relay.
 If a relayed payment is still not included after two quorum-observed Monero blocks, the solver
 propagates the stored raw bytes to one deterministic node from `rebroadcast_daemon_urls`. The
 selected URL is durably fixed before the call; retries may resend to that node after an ambiguous
-result but never widen the set of nodes receiving the payment.
+result but never widen the set of nodes receiving the payment. Admission and relay timing reserve
+the two-block detection delay plus one further inclusion block before proof and EVM reserves.
 
 Proof recovery is automatic too. The solver registers the reviewed program before recording the
 requester's nonce and submission time. A recorded request ID is resumed directly. If the submit

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use chainjump_solver::runner::run;
 use chainjump_solver::{
     Config,
+    state::SolverInstanceGuard,
     workflow::{
         build_witness, check_preflight, confirm_award, confirm_payment, parse_bytes32, place_bid,
         prepare_payment, relay_payment, resume_bidding, settle, status,
@@ -64,6 +65,21 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
+    // Diagnostic lifecycle commands share the autonomous runner's lifetime
+    // lock. Read-only status/config/preflight remain available during normal
+    // operation, while no second process can enter a state-mutating boundary.
+    let _manual_lifecycle = matches!(
+        &cli.command,
+        Command::Bid { .. }
+            | Command::ConfirmAward { .. }
+            | Command::PreparePayment { .. }
+            | Command::RelayPayment { .. }
+            | Command::ConfirmPayment { .. }
+            | Command::BuildWitness { .. }
+            | Command::Settle { .. }
+    )
+    .then(|| SolverInstanceGuard::acquire(&config.storage.state_file))
+    .transpose()?;
     match cli.command {
         #[cfg(feature = "network-prover")]
         Command::Run => run(&config).await?,

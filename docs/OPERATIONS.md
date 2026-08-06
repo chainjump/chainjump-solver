@@ -157,22 +157,26 @@ auction timeout must fit within that request timeout. A timeout is a maximum exp
 prediction that proof fulfillment will succeed. Re-measure current cycle and PGU requirements
 before funding the requester.
 
-The same requester/program/quote/balance path is checked before every new autonomous bid and cached
-for no longer than one pricing interval. This reduces—but cannot eliminate—the risk that prover
-availability changes after an auction commitment. After a bid, prover failure is retried and never
-used as a reason to abandon settlement.
+The same requester/program/quote path is checked live immediately before every new autonomous bid.
+The slow read never holds the global state lock; the subsequent locked aggregate admission requires
+that balance to cover the configured maximum request cost for the new bid and every existing swap
+which can still need a proof. No cached readiness result can authorize exposure. This reduces—but
+cannot eliminate—the risk that prover availability changes after an auction commitment. After a
+bid, prover failure is retried and never used as a reason to abandon settlement.
 
 ## EVM ambiguity
 
-The raw transaction and its Keccak hash are already in state. Query that exact hash and the sender's
-nonce through multiple providers. The running solver retries automatically; restarting `run` also
-rebroadcasts identical bytes. Do not replace the nonce until the operator accounts for
-pending/mempool divergence and records the new raw transaction safely.
+The raw transaction and its Keccak hash are already in state. Every retry offers those identical
+bytes to every configured provider and requires at least one to accept or retrieve the exact hash;
+integrity reads and receipts still require provider agreement. The running solver retries
+automatically, and restarting `run` does the same. Do not replace the nonce until the operator
+accounts for pending/mempool divergence and records the new raw transaction safely.
 
 The Ethereum signer is a dedicated nonce domain. State validates every raw envelope's recovered
-signer, chain, contract, calldata, hash, and contiguous nonce sequence. The first transaction uses
-the account's live pending nonce; after that, a primary-provider nonce above the next durable nonce
-is treated as unexplained external use and no new transaction is signed.
+signer, chain, contract, calldata, hash, and contiguous nonce sequence. The first transaction
+requires every provider to agree on the account's live pending nonce; after that, a pending nonce
+from any provider above the next durable nonce is treated as unexplained external use and no new
+transaction is signed.
 
 ## Deadline loss
 

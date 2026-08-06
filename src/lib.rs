@@ -26,6 +26,12 @@ pub use state::{BondLoss, BondLossReason, PaymentPhase, SolverState, StateStore,
 pub const SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS: u64 = 2 * 60 * 60;
 /// Hard solver cap for intent difficulty relative to quorum-backed Monero difficulty.
 pub const SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER: u128 = 4;
+/// Quorum-observed blocks waited before sending the stored Monero transaction
+/// to its deterministic propagation-only daemon.
+pub const PAYMENT_REBROADCAST_DELAY_BLOCKS: u64 = 2;
+/// Worst-case Monero blocks reserved after relay: the full rebroadcast delay
+/// plus one further block in which the repropagated transaction can be mined.
+pub const PAYMENT_PROPAGATION_RESERVE_BLOCKS: u64 = PAYMENT_REBROADCAST_DELAY_BLOCKS + 1;
 /// Reviewed Chainjump protocol source consumed by this solver.
 pub const CHAINJUMP_PROTOCOL_REVISION: &str = "3f32ebc2cb946c0d6ebef1dc587a6c88ad3769d1";
 /// SHA-256 of the reviewed release guest ELF.

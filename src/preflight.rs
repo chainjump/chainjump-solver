@@ -530,8 +530,13 @@ fn qualification_timing(
     let payment_start_reserve = award_finality
         .checked_add(config.policy.minimum_seconds_before_payment)
         .context("award and payment-start timing reserve overflow")?;
+    let payment_propagation_reserve = config
+        .monero
+        .expected_block_seconds
+        .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
+        .context("Monero payment propagation reserve overflow")?;
     let reserved = award_finality
-        .checked_add(config.monero.expected_block_seconds)
+        .checked_add(payment_propagation_reserve)
         .and_then(|value| value.checked_add(config.policy.proof_latency_seconds))
         .and_then(|value| value.checked_add(config.policy.evm_submission_seconds))
         .and_then(|value| value.checked_add(config.policy.timing_safety_margin_seconds))
@@ -842,6 +847,14 @@ mod tests {
     fn too_short_window_is_rejected() {
         assert!(qualification_timing(&config(), 7_199, 1, 1).is_err());
         assert!(qualification_timing(&config(), 7_200, 1, 1).is_ok());
+    }
+
+    #[test]
+    fn qualification_reserves_delayed_rebroadcast_plus_inclusion() {
+        let mut config = config();
+        config.policy.minimum_qualification_probability_ppm = 1;
+        let timing = qualification_timing(&config, 7_200, 1, 1).unwrap();
+        assert_eq!(timing.candidate_blocks, 41);
     }
 
     #[test]

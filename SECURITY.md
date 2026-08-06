@@ -13,8 +13,9 @@ particular, historical gateway evidence for another vkey does not validate the c
 
 The state file is an operational safety boundary. Keep it on durable local storage, back it up, and
 never run two independently configured instances for the same bidder/deployment. An adjacent
-lifetime lock rejects a second autonomous runner sharing the file, while short state locks
-serialize durable updates and signer nonce allocation.
+lifetime lock rejects a second autonomous runner and state-mutating diagnostic processes sharing
+the file. Separate short cross-process locks serialize Monero payment calls and paid prover-request
+calls, while state locks serialize durable updates and signer nonce allocation.
 
 - EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
   identical raw envelope. State validation recovers the signer and rejects a wrong chain,
@@ -25,10 +26,13 @@ serialize durable updates and signer nonce allocation.
   configured confirmation depth and live award are rechecked immediately before Monero relay, so a
   deep EVM reorganization fails before the irreversible payment.
 - Integrity-critical Ethereum reads, simulations, canonical block hashes, and confirmed receipts
-  must agree between the primary and every configured independent secondary provider. Only nonce
-  selection and raw transaction broadcast are primary-provider operations. Confirmation depth uses
-  the lowest agreed provider height, while deadline and fee decisions use the greatest observed
-  timestamp and base fee within the configured skew bound.
+  must agree between the primary and every configured independent secondary provider. Only pending
+  nonce selection is constrained by every provider: the first transaction requires exact pending
+  nonce agreement and later providers may not exceed the next contiguous durable nonce. The same
+  persisted raw transaction is offered to every provider; at least one must accept or already know
+  its exact local hash. Confirmation depth uses the lowest agreed provider height, while deadline
+  and fee decisions use the greatest observed timestamp and base fee within the configured skew
+  bound.
 - The wallet call is preceded by `payment_preparing`. Because it uses `do_not_relay = true`, the
   official wallet does not commit or broadcast the temporary transaction and does not mark its
   selected outputs spent. If the response is lost, the runner revalidates every live boundary and
@@ -46,7 +50,10 @@ serialize durable updates and signer nonce allocation.
   Pricing is an off-chain pre-bid input, not part of the settlement proof.
 
 Before a new bid, the runner also checks the exact SP1 requester key, reviewed ELF/vkey, program
-registration, live request quote/caps, and requester balance. It pins the signer, wallet/account,
+registration, live request quote/caps, and enough requester balance for the configured maximum cost
+of every outstanding swap which can still need a proof. The slow live prover read runs immediately
+before the state lock; aggregate reservation and signing admission run inside it so committed
+recovery is not blocked on the prover. It pins the signer, wallet/account,
 requester, confirmation depth, proof-request parameters, and reviewed artifacts into a durable
 trust-domain digest. A different key, open wallet, or recovery-critical configuration cannot be
 silently adopted by an existing state file.
@@ -80,8 +87,8 @@ use distinct hosts; two paths or API keys on one provider host do not count as i
 The prover requester key must be dedicated to this solver and state file. Automatic interrupted
 submission recovery treats its nonce and filtered request history as one serialized request domain;
 using the same key elsewhere invalidates that assumption. The solver allows only one unresolved paid
-request in that domain at a time and excludes request IDs already assigned to another local swap
-when reconciling history.
+request in that domain at a time, brackets paid creation/adoption with a cross-process lock, and
+excludes request IDs already assigned to another local swap when reconciling history.
 
 `monero-wallet-rpc` can spend the wallet. Bind it to loopback, use authentication, firewall it, and
 run it as a dedicated OS account. The primary daemon must be locally trusted, fully synchronized,
@@ -97,6 +104,13 @@ The raw payment transaction is sent to one configured propagation-only Monero no
 unconfirmed for two quorum-observed blocks. That node learns the same transaction already sent to
 the wallet's daemon. Its URL is persisted before transmission and it never participates in tip,
 block, difficulty, or transaction-data quorum decisions.
+
+The minimum payment-time reserve budgets three Monero blocks: two to reach the fallback threshold
+and one more for inclusion after repropagation. EVM submission time must cover configured
+confirmation depth, and EVM submission plus the safety margin must cover the receipt timeout.
+Configuration cannot weaken the model below 12 Ethereum confirmations, 12-second Ethereum slots,
+120-second Monero blocks, a 95% qualification probability, one Monero block of safety margin, or
+raise trusted-daemon skew above three blocks/payment polling above 60 seconds.
 
 ## Deployment binding
 

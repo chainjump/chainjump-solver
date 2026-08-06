@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use chainjump_solver::{
     Config,
     prover::{account, adopt_request, resume, submit},
+    state::SolverInstanceGuard,
     workflow::parse_bytes32,
 };
 
@@ -47,6 +48,9 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
+    let _manual_lifecycle = (!matches!(&cli.command, Command::Account))
+        .then(|| SolverInstanceGuard::acquire(&config.storage.state_file))
+        .transpose()?;
     match cli.command {
         Command::Account => {
             let quote = account(&config).await?;

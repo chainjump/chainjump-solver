@@ -58,7 +58,7 @@ minimum_qualification_probability_ppm = 950000
 proof_latency_seconds = 900
 evm_submission_seconds = 300
 timing_safety_margin_seconds = 600
-minimum_seconds_before_payment = 2100
+minimum_seconds_before_payment = 2400
 allow_contract_bidder = false
 
 [proof]

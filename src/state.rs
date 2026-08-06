@@ -240,6 +240,128 @@ impl SwapRecord {
         if let Some(hash) = &self.intent_created_block_hash {
             ensure!(is_hash(hash), "intent creation block hash is malformed");
         }
+
+        // Validate every optional durable group before allowing a terminal
+        // phase to return early. Terminal records still participate in nonce,
+        // loss-evidence, and duplicate-ID accounting and may not hide a torn
+        // or manually corrupted commitment.
+        ensure!(
+            self.bid_transaction_hash.is_none() == self.bid_raw_transaction.is_none(),
+            "signed bid transaction state is incomplete"
+        );
+        if let Some(hash) = &self.bid_transaction_hash {
+            ensure!(is_hash(hash), "bid transaction hash is malformed");
+        }
+        if let Some(raw) = &self.bid_raw_transaction {
+            ensure!(is_hex_bytes(raw), "signed bid transaction is malformed");
+        }
+        ensure!(
+            self.award_anchor_block_number.is_none() == self.award_anchor_block_hash.is_none()
+                && self.award_anchor_block_hash.is_none()
+                    == self.award_confirmation_block.is_none(),
+            "award anchor state is incomplete"
+        );
+        if let Some(hash) = &self.award_anchor_block_hash {
+            ensure!(is_hash(hash), "award anchor block hash is malformed");
+        }
+        let payment_absent = self.payment_txid.is_none();
+        ensure!(
+            payment_absent == self.payment_tx_metadata.is_none()
+                && payment_absent == self.payment_tx_blob.is_none(),
+            "prepared payment transaction state is incomplete"
+        );
+        if let Some(txid) = &self.payment_txid {
+            ensure!(is_hash(txid), "payment txid is malformed");
+        }
+        if let Some(metadata) = &self.payment_tx_metadata {
+            ensure!(
+                is_unprefixed_hex_bytes(metadata),
+                "payment relay metadata is malformed"
+            );
+        }
+        if let Some(blob) = &self.payment_tx_blob {
+            ensure!(
+                is_unprefixed_hex_bytes(blob),
+                "payment raw transaction is malformed"
+            );
+        }
+        ensure!(
+            self.payment_relay_tip.is_none() || self.payment_txid.is_some(),
+            "payment relay tip has no prepared transaction"
+        );
+        ensure!(
+            self.payment_rebroadcast_daemon.is_none() || self.payment_txid.is_some(),
+            "payment rebroadcast selection has no prepared transaction"
+        );
+        ensure!(
+            self.payment_rebroadcast_tip.is_none() || self.payment_rebroadcast_daemon.is_some(),
+            "payment rebroadcast completion omitted its daemon selection"
+        );
+        if let Some(daemon) = &self.payment_rebroadcast_daemon {
+            ensure!(
+                !daemon.is_empty() && daemon.len() <= 2_048 && daemon.is_ascii(),
+                "payment rebroadcast daemon is malformed"
+            );
+        }
+        if let Some(rebroadcast_tip) = self.payment_rebroadcast_tip {
+            ensure!(
+                self.payment_relay_tip
+                    .is_some_and(|relay_tip| rebroadcast_tip >= relay_tip),
+                "payment rebroadcast tip predates the first relay"
+            );
+        }
+        ensure!(
+            self.payment_height.is_none() || self.payment_txid.is_some(),
+            "payment height has no prepared transaction"
+        );
+        ensure!(
+            self.witness_path.is_none() == self.witness_sha256.is_none(),
+            "witness artifact state is incomplete"
+        );
+        if let Some(digest) = &self.witness_sha256 {
+            ensure!(
+                is_hash_without_prefix(digest),
+                "witness digest is malformed"
+            );
+        }
+        ensure!(
+            self.proof_submission_requester_nonce.is_none()
+                == self.proof_submission_started_at.is_none(),
+            "proof submission recovery marker is incomplete"
+        );
+        ensure!(
+            self.proof_request_id.is_none() || self.proof_submission_requester_nonce.is_some(),
+            "proof request ID has no submission recovery marker"
+        );
+        if let Some(request_id) = &self.proof_request_id {
+            ensure!(is_hash(request_id), "proof request ID is malformed");
+        }
+        ensure!(
+            self.sdk_proof_path.is_none() == self.evm_proof_path.is_none(),
+            "proof artifact state is incomplete"
+        );
+        ensure!(
+            self.sdk_proof_path.is_none() || self.proof_request_id.is_some(),
+            "proof artifacts have no request ID"
+        );
+        ensure!(
+            self.settlement_transaction_hash.is_none() == self.settlement_raw_transaction.is_none(),
+            "signed settlement transaction state is incomplete"
+        );
+        ensure!(
+            self.settlement_transaction_hash.is_none()
+                || (self.evm_proof_path.is_some() && self.payment_txid.is_some()),
+            "settlement transaction has no proof/payment binding"
+        );
+        if let Some(hash) = &self.settlement_transaction_hash {
+            ensure!(is_hash(hash), "settlement transaction hash is malformed");
+        }
+        if let Some(raw) = &self.settlement_raw_transaction {
+            ensure!(
+                is_hex_bytes(raw),
+                "signed settlement transaction is malformed"
+            );
+        }
         if self.phase == PaymentPhase::Expired {
             ensure!(
                 !self.recovery_required,
@@ -329,25 +451,11 @@ impl SwapRecord {
                 "payment relay tip is missing"
             );
         }
-        ensure!(
-            self.payment_rebroadcast_tip.is_none() || self.payment_rebroadcast_daemon.is_some(),
-            "payment rebroadcast completion omitted its daemon selection"
-        );
-        if let Some(daemon) = &self.payment_rebroadcast_daemon {
-            ensure!(
-                !daemon.is_empty() && daemon.len() <= 2_048 && daemon.is_ascii(),
-                "payment rebroadcast daemon is malformed"
-            );
-        }
-        if let Some(rebroadcast_tip) = self.payment_rebroadcast_tip {
-            ensure!(
-                self.payment_relay_tip
-                    .is_some_and(|relay_tip| rebroadcast_tip >= relay_tip),
-                "payment rebroadcast tip predates the first relay"
-            );
-        }
         if self.phase >= PaymentPhase::PaymentConfirmed {
-            ensure!(self.payment_height.is_some(), "payment height is missing");
+            ensure!(
+                self.payment_height.is_some_and(|height| height != 0),
+                "payment height is missing or zero"
+            );
         }
         if self.phase >= PaymentPhase::WitnessBuilt {
             ensure!(self.witness_path.is_some(), "witness path is missing");
@@ -485,6 +593,7 @@ impl SolverState {
         let mut proof_requests = HashSet::new();
         let mut evm_nonces = HashSet::new();
         let mut unresolved_proof_swap = None;
+        let mut unresolved_payment_swap = None;
         for (swap_id, record) in &self.swaps {
             ensure!(is_hash(swap_id), "malformed swap ID in state: {swap_id}");
             ensure!(
@@ -553,6 +662,16 @@ impl SolverState {
                     "multiple swaps have unresolved requests in one prover domain"
                 );
                 unresolved_proof_swap = Some(swap_id);
+            }
+            if matches!(
+                record.phase,
+                PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared
+            ) {
+                ensure!(
+                    unresolved_payment_swap.is_none(),
+                    "multiple swaps have unresolved transaction preparations in one Monero wallet domain"
+                );
+                unresolved_payment_swap = Some(swap_id);
             }
             if let Some(txid) = &record.payment_txid {
                 ensure!(
@@ -739,6 +858,22 @@ pub struct SolverInstanceGuard {
     _lock: File,
 }
 
+/// Short-lived cross-process guard for official-wallet calls which can create
+/// or relay a payment. Durable phase validation prevents cross-swap overlap;
+/// this lock also prevents duplicate same-swap calls before either response is
+/// available to record.
+pub(crate) struct WalletOperationGuard {
+    _lock: File,
+}
+
+/// Short-lived cross-process guard around creation or adoption of one paid
+/// prover request. It protects the dedicated requester nonce from diagnostic
+/// commands running beside automatic recovery.
+#[cfg(feature = "network-prover")]
+pub(crate) struct ProverOperationGuard {
+    _lock: File,
+}
+
 impl SolverInstanceGuard {
     pub fn acquire(state_path: &Path) -> Result<Self> {
         let parent = parent_directory(state_path);
@@ -755,6 +890,45 @@ impl SolverInstanceGuard {
         })?;
         Ok(Self { _lock: lock })
     }
+}
+
+impl WalletOperationGuard {
+    pub(crate) fn acquire(state_path: &Path) -> Result<Self> {
+        Ok(Self {
+            _lock: acquire_adjacent_guard(
+                state_path,
+                ".wallet-operation.lock",
+                "another Monero payment operation is already running",
+            )?,
+        })
+    }
+}
+
+#[cfg(feature = "network-prover")]
+impl ProverOperationGuard {
+    pub(crate) fn acquire(state_path: &Path) -> Result<Self> {
+        Ok(Self {
+            _lock: acquire_adjacent_guard(
+                state_path,
+                ".prover-operation.lock",
+                "another prover request operation is already running",
+            )?,
+        })
+    }
+}
+
+fn acquire_adjacent_guard(state_path: &Path, suffix: &str, busy: &str) -> Result<File> {
+    let parent = parent_directory(state_path);
+    create_private_directory(parent)?;
+    let mut name = state_path
+        .file_name()
+        .map_or_else(|| "solver-state".into(), std::ffi::OsString::from);
+    name.push(suffix);
+    let path = state_path.with_file_name(name);
+    reject_symlink(&path)?;
+    let lock = open_private(&path)?;
+    FileExt::try_lock(&lock).map_err(|_| anyhow::anyhow!(busy.to_owned()))?;
+    Ok(lock)
 }
 
 impl StateStore {
@@ -974,9 +1148,11 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "network-prover")]
+    use super::ProverOperationGuard;
     use super::{
         BondLoss, BondLossReason, PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord,
-        parent_directory,
+        WalletOperationGuard, parent_directory,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -1261,6 +1437,51 @@ mod tests {
         assert!(record.payment_txid.is_none());
         assert!(record.payment_tx_metadata.is_none());
         assert!(record.payment_tx_blob.is_none());
+    }
+
+    #[test]
+    fn only_one_wallet_transaction_may_remain_unresolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        for (swap_id, nonce) in [(SWAP, 0), (OTHER_SWAP, 1)] {
+            let record = store.state.record_mut(swap_id).unwrap();
+            populate_bid_for(record, swap_id, 42, nonce);
+            record.award_anchor_block_number = Some(10);
+            record.award_anchor_block_hash = Some(TX.into());
+            record.award_confirmation_block = Some(11);
+            record.phase = PaymentPhase::PaymentPreparing;
+        }
+        assert!(store.save().is_err());
+    }
+
+    #[test]
+    fn operation_guards_reject_overlapping_wallet_and_prover_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let wallet = WalletOperationGuard::acquire(&path).unwrap();
+        assert!(WalletOperationGuard::acquire(&path).is_err());
+        drop(wallet);
+        WalletOperationGuard::acquire(&path).unwrap();
+
+        #[cfg(feature = "network-prover")]
+        {
+            let prover = ProverOperationGuard::acquire(&path).unwrap();
+            assert!(ProverOperationGuard::acquire(&path).is_err());
+            drop(prover);
+            ProverOperationGuard::acquire(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn expired_records_cannot_hide_torn_transactions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        let record = store.state.record_mut(SWAP).unwrap();
+        record.phase = PaymentPhase::Expired;
+        record.bid_transaction_hash = Some(TX.into());
+        assert!(store.save().is_err());
     }
 
     #[test]

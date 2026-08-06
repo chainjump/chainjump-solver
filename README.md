@@ -186,8 +186,11 @@ successful prover readiness result is cached for at most one short pricing inter
 prover-readiness, preflight, and candidate-specific failures block new bids only. If any committed
 worker encounters an error, a durable recovery hold blocks all new bids while every committed swap
 keeps retrying; the hold is re-armed after every restart and clears automatically as recovery makes
-progress. Unreadable/inconsistent state or a worker panic terminates the process for supervisor
-alerting instead of being hidden by an internal restart.
+progress. A confirmed settlement-deadline loss or `SwapExpired` event won by this signer instead
+sets a separate permanent bond-loss latch. It blocks every fresh bid across restarts without
+stopping other committed swaps, is shown in `status`, and has no automatic or CLI clearing path.
+Unreadable/inconsistent state or a worker panic terminates the process for supervisor alerting
+instead of being hidden by an internal restart.
 
 You do not run `prepare-payment`, `relay-payment`, `resume`, or `settle` yourself during normal
 operation. Artifact paths are derived from the state directory and swap ID. `status`, `preflight`,

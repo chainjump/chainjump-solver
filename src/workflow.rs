@@ -19,7 +19,7 @@ use crate::{
     },
     pricing::{FiatQuote, PriceOracle},
     rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
-    state::{PaymentPhase, StateStore},
+    state::{BondLoss, PaymentPhase, StateStore},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +37,8 @@ pub struct SwapStatus {
     pub swap_id: String,
     pub phase: PaymentPhase,
     pub recovery_required: bool,
+    pub new_bidding_permanently_halted: bool,
+    pub bond_losses: Vec<BondLoss>,
     pub bid_xmr_amount: Option<u64>,
     pub bid_transaction_hash: Option<String>,
     pub payment_txid: Option<String>,
@@ -97,10 +99,14 @@ async fn place_bid_inner(
     let key = format_bytes32(swap_id);
     let existing_phase = {
         let store = open_state(config)?;
-        store
+        let phase = store
             .state
             .record(&key)?
-            .map_or(PaymentPhase::Observed, |record| record.phase)
+            .map_or(PaymentPhase::Observed, |record| record.phase);
+        if phase == PaymentPhase::Observed {
+            store.state.ensure_new_bid_allowed()?;
+        }
+        phase
     };
     let fresh = if existing_phase == PaymentPhase::Observed {
         #[cfg(feature = "network-prover")]
@@ -181,10 +187,7 @@ async fn place_bid_inner(
             );
             transaction
         } else {
-            ensure!(
-                !store.state.recovery_required(),
-                "new bids are disabled while a committed swap requires recovery"
-            );
+            store.state.ensure_new_bid_allowed()?;
             let (report, live, bond, fiat_quote) =
                 fresh.context("new bid lost its preflight context")?;
             let current = contract.live_swap(swap_id).await?;
@@ -888,10 +891,13 @@ pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
     let store = open_state(config)?;
     let key = format_bytes32(swap_id);
     let record = store.state.record(&key)?.cloned().unwrap_or_default();
+    let bond_losses = store.state.bond_losses().cloned().collect::<Vec<_>>();
     Ok(SwapStatus {
         swap_id: key,
         phase: record.phase,
         recovery_required: record.recovery_required,
+        new_bidding_permanently_halted: !bond_losses.is_empty(),
+        bond_losses,
         bid_xmr_amount: record.bid_xmr_amount,
         bid_transaction_hash: record.bid_transaction_hash,
         payment_txid: record.payment_txid,
@@ -1200,7 +1206,7 @@ fn save_live_snapshot(record: &mut crate::state::SwapRecord, live: &crate::LiveS
     Ok(())
 }
 
-fn ensure_live_matches_snapshot(
+pub(crate) fn ensure_live_matches_snapshot(
     live: &crate::LiveSwap,
     record: &crate::state::SwapRecord,
 ) -> Result<()> {

@@ -185,6 +185,32 @@ pub struct IntentCreated {
     pub block_hash: B256,
 }
 
+/// Canonical terminal event for one swap.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwapTerminalEvent {
+    pub outcome: SwapTerminalOutcome,
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub transaction_hash: B256,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SwapTerminalOutcome {
+    Settled { txid: [u8; 32] },
+    Expired,
+}
+
+/// One accepted bid event. The last such event before terminal resolution is
+/// the contract's authoritative winning solver and amount.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BestBidChanged {
+    pub solver: Address,
+    pub xmr_amount: u64,
+    pub block_number: u64,
+    pub transaction_index: u64,
+    pub log_index: u64,
+}
+
 #[derive(Clone)]
 struct EthereumRpc {
     client: Client,
@@ -577,6 +603,97 @@ impl ChainjumpContract {
         logs.into_iter()
             .map(|log| parse_intent_created(log, self.address, signature, from, to))
             .collect()
+    }
+
+    /// Read the unique terminal event for one swap through every configured
+    /// provider. The caller separately waits for canonical confirmation of the
+    /// returned block before treating it as loss evidence.
+    pub async fn terminal_event(
+        &self,
+        swap_id: [u8; 32],
+        from: u64,
+        to: u64,
+    ) -> Result<Option<SwapTerminalEvent>> {
+        ensure!(from <= to, "terminal event log range is reversed");
+        let settled_signature = keccak256(b"SwapSettled(bytes32,bytes32)");
+        let expired_signature = keccak256(b"SwapExpired(bytes32)");
+        let logs: Vec<RpcLog> = self
+            .request_consensus(
+                "eth_getLogs",
+                json!([{
+                    "address": format!("{:#x}", self.address),
+                    "fromBlock": format!("0x{from:x}"),
+                    "toBlock": format!("0x{to:x}"),
+                    "topics": [[
+                        format!("{settled_signature:#x}"),
+                        format!("{expired_signature:#x}")
+                    ], format!("{:#x}", B256::from(swap_id))]
+                }]),
+            )
+            .await?;
+        ensure!(
+            logs.len() <= 1,
+            "contract returned multiple terminal events for one swap"
+        );
+        logs.into_iter()
+            .next()
+            .map(|log| {
+                parse_terminal_event(
+                    log,
+                    self.address,
+                    swap_id,
+                    settled_signature,
+                    expired_signature,
+                    from,
+                    to,
+                )
+            })
+            .transpose()
+    }
+
+    /// Return the final accepted bid in a bounded history range. Exact log
+    /// ordering and contents must agree across providers.
+    pub async fn last_bid_event(
+        &self,
+        swap_id: [u8; 32],
+        from: u64,
+        to: u64,
+    ) -> Result<Option<BestBidChanged>> {
+        ensure!(from <= to, "bid event log range is reversed");
+        let signature = keccak256(b"BestBidChanged(bytes32,address,uint64)");
+        let logs: Vec<RpcLog> = self
+            .request_consensus(
+                "eth_getLogs",
+                json!([{
+                    "address": format!("{:#x}", self.address),
+                    "fromBlock": format!("0x{from:x}"),
+                    "toBlock": format!("0x{to:x}"),
+                    "topics": [
+                        format!("{signature:#x}"),
+                        format!("{:#x}", B256::from(swap_id))
+                    ]
+                }]),
+            )
+            .await?;
+        let bids = logs
+            .into_iter()
+            .map(|log| parse_best_bid_changed(log, self.address, swap_id, signature, from, to))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            bids.windows(2).all(|pair| {
+                (
+                    pair[0].block_number,
+                    pair[0].transaction_index,
+                    pair[0].log_index,
+                ) < (
+                    pair[1].block_number,
+                    pair[1].transaction_index,
+                    pair[1].log_index,
+                )
+            }),
+            "BestBidChanged logs are not in strict canonical order"
+        );
+        Ok(bids.into_iter().last())
     }
 
     pub async fn deployment(&self) -> Result<Deployment> {
@@ -1031,6 +1148,135 @@ fn parse_intent_created(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn parse_terminal_event(
+    log: RpcLog,
+    contract: Address,
+    swap_id: [u8; 32],
+    settled_signature: B256,
+    expired_signature: B256,
+    from: u64,
+    to: u64,
+) -> Result<SwapTerminalEvent> {
+    ensure!(
+        !log.removed,
+        "Ethereum provider returned a removed terminal log"
+    );
+    ensure!(
+        Address::from_str(&log.address).context("parsing terminal log address")? == contract,
+        "terminal log belongs to another contract"
+    );
+    ensure!(
+        log.topics.len() == 2 || log.topics.len() == 3,
+        "terminal log has the wrong topic count"
+    );
+    let signature = B256::from_str(&log.topics[0]).context("parsing terminal event signature")?;
+    let logged_swap = B256::from_str(&log.topics[1]).context("parsing terminal event swap ID")?;
+    ensure!(
+        logged_swap == B256::from(swap_id),
+        "terminal log has the wrong swap ID"
+    );
+    ensure!(
+        decode_data(&log.data)?.is_empty(),
+        "terminal event unexpectedly contains unindexed data"
+    );
+    let outcome = if signature == settled_signature {
+        ensure!(
+            log.topics.len() == 3,
+            "SwapSettled log has the wrong topic count"
+        );
+        SwapTerminalOutcome::Settled {
+            txid: B256::from_str(&log.topics[2])
+                .context("parsing settled payment txid")?
+                .0,
+        }
+    } else {
+        ensure!(
+            signature == expired_signature,
+            "terminal log has an unknown event signature"
+        );
+        ensure!(
+            log.topics.len() == 2,
+            "SwapExpired log has the wrong topic count"
+        );
+        SwapTerminalOutcome::Expired
+    };
+    let block_number = parse_quantity_u64(&log.block_number)?;
+    ensure!(
+        (from..=to).contains(&block_number),
+        "terminal log is outside the requested block range"
+    );
+    parse_quantity_u64(&log.transaction_index)?;
+    parse_quantity_u64(&log.log_index)?;
+    Ok(SwapTerminalEvent {
+        outcome,
+        block_number,
+        block_hash: B256::from_str(&log.block_hash).context("parsing terminal event block hash")?,
+        transaction_hash: B256::from_str(&log.transaction_hash)
+            .context("parsing terminal event transaction hash")?,
+    })
+}
+
+fn parse_best_bid_changed(
+    log: RpcLog,
+    contract: Address,
+    swap_id: [u8; 32],
+    signature: B256,
+    from: u64,
+    to: u64,
+) -> Result<BestBidChanged> {
+    ensure!(!log.removed, "Ethereum provider returned a removed bid log");
+    ensure!(
+        Address::from_str(&log.address).context("parsing bid log address")? == contract,
+        "bid log belongs to another contract"
+    );
+    ensure!(
+        log.topics.len() == 3,
+        "BestBidChanged log has the wrong topic count"
+    );
+    ensure!(
+        B256::from_str(&log.topics[0]).context("parsing bid event signature")? == signature,
+        "bid log has the wrong event signature"
+    );
+    ensure!(
+        B256::from_str(&log.topics[1]).context("parsing bid event swap ID")? == B256::from(swap_id),
+        "bid log has the wrong swap ID"
+    );
+    let solver_word = B256::from_str(&log.topics[2]).context("parsing bid event solver")?;
+    ensure!(
+        solver_word[..12].iter().all(|byte| *byte == 0),
+        "bid event solver address is not ABI padded"
+    );
+    let data = decode_data(&log.data)?;
+    ensure!(
+        data.len() == 32,
+        "BestBidChanged log data is not one ABI word"
+    );
+    ensure!(
+        data[..24].iter().all(|byte| *byte == 0),
+        "bid event amount exceeds uint64"
+    );
+    let xmr_amount = u64::from_be_bytes(
+        data[24..]
+            .try_into()
+            .expect("length was checked as one ABI word"),
+    );
+    let block_number = parse_quantity_u64(&log.block_number)?;
+    ensure!(
+        (from..=to).contains(&block_number),
+        "bid log is outside the requested block range"
+    );
+    B256::from_str(&log.block_hash).context("parsing bid event block hash")?;
+    B256::from_str(&log.transaction_hash).context("parsing bid event transaction hash")?;
+    Ok(BestBidChanged {
+        solver: Address::from_slice(&solver_word[12..]),
+        xmr_amount,
+        block_number,
+        transaction_index: parse_quantity_u64(&log.transaction_index)?,
+        log_index: parse_quantity_u64(&log.log_index)?,
+    })
+}
+
 fn parse_clock(block: RpcBlock, description: &str) -> Result<ChainClock> {
     Ok(ChainClock {
         number: parse_quantity_u64(&block.number)?,
@@ -1219,6 +1465,77 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("topic count"));
+    }
+
+    #[test]
+    fn terminal_and_bid_logs_bind_loss_evidence_to_the_exact_swap() {
+        let contract = Address::repeat_byte(0x11);
+        let swap_id = [0x22; 32];
+        let solver = Address::repeat_byte(0x33);
+        let expired_signature = keccak256(b"SwapExpired(bytes32)");
+        let settled_signature = keccak256(b"SwapSettled(bytes32,bytes32)");
+        let transaction_hash = B256::repeat_byte(0x55);
+        let block_hash = B256::repeat_byte(0x44);
+        let terminal = parse_terminal_event(
+            RpcLog {
+                address: format!("{contract:#x}"),
+                topics: vec![
+                    format!("{expired_signature:#x}"),
+                    format!("{:#x}", B256::from(swap_id)),
+                ],
+                data: "0x".into(),
+                block_number: "0x64".into(),
+                block_hash: format!("{block_hash:#x}"),
+                transaction_hash: format!("{transaction_hash:#x}"),
+                transaction_index: "0x1".into(),
+                log_index: "0x2".into(),
+                removed: false,
+            },
+            contract,
+            swap_id,
+            settled_signature,
+            expired_signature,
+            90,
+            110,
+        )
+        .unwrap();
+        assert_eq!(terminal.outcome, SwapTerminalOutcome::Expired);
+        assert_eq!(terminal.block_number, 100);
+        assert_eq!(terminal.block_hash, block_hash);
+        assert_eq!(terminal.transaction_hash, transaction_hash);
+
+        let mut solver_word = [0_u8; 32];
+        solver_word[12..].copy_from_slice(solver.as_slice());
+        let bid_signature = keccak256(b"BestBidChanged(bytes32,address,uint64)");
+        let bid = parse_best_bid_changed(
+            RpcLog {
+                address: format!("{contract:#x}"),
+                topics: vec![
+                    format!("{bid_signature:#x}"),
+                    format!("{:#x}", B256::from(swap_id)),
+                    format!("{:#x}", B256::from(solver_word)),
+                ],
+                data: format!("0x{:064x}", 42_u64),
+                block_number: "0x63".into(),
+                block_hash: format!("{:#x}", B256::repeat_byte(0x66)),
+                transaction_hash: format!("{:#x}", B256::repeat_byte(0x77)),
+                transaction_index: "0x3".into(),
+                log_index: "0x4".into(),
+                removed: false,
+            },
+            contract,
+            swap_id,
+            bid_signature,
+            90,
+            110,
+        )
+        .unwrap();
+        assert_eq!(bid.solver, solver);
+        assert_eq!(bid.xmr_amount, 42);
+        assert_eq!(
+            (bid.block_number, bid.transaction_index, bid.log_index),
+            (99, 3, 4)
+        );
     }
 
     #[tokio::test]

@@ -82,6 +82,10 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   responses, EVM nonce ambiguity, reorg rejection, deadline loss, backup restoration, and process
   restart without real funds. Every normal restart must resume through the same `run` command,
   without operator-selected phase commands.
+- Rehearse both bond-loss evidence paths: a confirmed live winning swap at its exact deadline and a
+  confirmed `SwapExpired` event after terminal-state deletion. Verify `status` retains the exact
+  evidence, every fresh bid is rejected after restart, no successful operation clears the latch,
+  and unrelated already-committed swaps continue toward settlement.
 
 ## 5. Go/no-go record
 

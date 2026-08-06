@@ -20,7 +20,7 @@ pub use config::Config;
 pub use ethereum::{ChainjumpContract, LiveSwap};
 pub use monero::{PreparedWitness, WitnessBuilder};
 pub use preflight::{PreflightReport, preflight};
-pub use state::{PaymentPhase, SolverState, StateStore, SwapRecord};
+pub use state::{BondLoss, BondLossReason, PaymentPhase, SolverState, StateStore, SwapRecord};
 
 /// Hard solver floor for the user-selected post-auction settlement window.
 pub const SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS: u64 = 2 * 60 * 60;

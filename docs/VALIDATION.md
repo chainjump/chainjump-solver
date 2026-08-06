@@ -11,7 +11,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --locked`: 86 library tests and 1 integration test passed, including strict
+- `cargo test --locked`: 89 library tests and 1 integration test passed, including strict
   configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
   mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
   requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
@@ -37,17 +37,19 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   unchanged nonce and visibility grace period. Hardening regressions additionally require distinct
   integrity-provider hosts, authenticated loopback wallet policy, official wallet identity/height
   reads, trust-domain identity changes, signed EVM chain/signer/calldata/hash binding, contiguous
-  nonces, and phase-valid durable recovery holds. The TWAP fixture uses 60 equal-value candles,
-  confirming repeated low-volume prices are accepted while duplicate timestamps and missing
-  minutes are rejected.
-- `cargo test --release --locked`: the same 86 library tests and integration fixture passed under
+  nonces, phase-valid durable recovery holds, strict terminal/final-bid event evidence, and a
+  restart-persistent bond-loss latch that rejects every fresh bid. Migration tests preserve and
+  reject a mismatched version-six trust domain. The TWAP fixture uses 60 equal-value candles,
+  confirming repeated low-volume prices are accepted while duplicate timestamps and missing minutes
+  are rejected.
+- `cargo test --release --locked`: the same 89 library tests and integration fixture passed under
   the optimized release profile.
 - `cargo check --all-features --locked` and
   `cargo check --release --all-targets --no-default-features --locked`: passed for both the normal
   end-to-end solver and the core-only diagnostic build without invoking a network.
 - The default SP1 client ELF/vkey and interrupted-request recovery tests passed without a network
   call.
-- `cargo clippy --release --all-targets --all-features --locked -- -D warnings`: passed.
+- `cargo clippy --all-targets --all-features --locked -- -D warnings`: passed.
 - `forge fmt --check` and `forge lint`: passed for solver-owned Solidity.
 - `forge test --force`: 7 passed against the actual sibling production contract, covering exact
   bid/settlement calldata and payout, public-value ABI bytes, deadline boundaries, txid replay,

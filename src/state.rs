@@ -21,8 +21,66 @@ use serde::{Deserialize, Serialize};
 
 use crate::{config::StateDomain, ethereum::SignedTransaction};
 
-const STATE_VERSION: u32 = 6;
-const PREVIOUS_STATE_VERSIONS: [u32; 2] = [4, 5];
+const STATE_VERSION: u32 = 7;
+const PREVIOUS_STATE_VERSIONS: [u32; 3] = [4, 5, 6];
+
+/// Canonical evidence that this solver's winning bond became unrecoverable.
+/// This is a separate, permanent bid-admission latch: recovery holds may clear
+/// automatically, while a bond-loss halt may not.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BondLoss {
+    pub swap_id: String,
+    pub reason: BondLossReason,
+    pub evidence_block_number: u64,
+    pub evidence_block_hash: String,
+    pub evidence_transaction_hash: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BondLossReason {
+    /// A finalized EVM block reached the settlement deadline while this
+    /// solver remained the live winner. Settlement is impossible thereafter.
+    SettlementDeadlineReached,
+    /// A finalized SwapExpired event returned this solver's winning bond to
+    /// the intent creator.
+    SwapExpired,
+}
+
+impl BondLoss {
+    fn validate(&self) -> Result<()> {
+        ensure!(is_hash(&self.swap_id), "bond-loss swap ID is malformed");
+        ensure!(
+            self.swap_id == self.swap_id.to_ascii_lowercase(),
+            "bond-loss swap ID is not canonical lowercase hex"
+        );
+        ensure!(
+            is_hash(&self.evidence_block_hash),
+            "bond-loss evidence block hash is malformed"
+        );
+        ensure!(
+            self.evidence_block_hash == self.evidence_block_hash.to_ascii_lowercase(),
+            "bond-loss evidence block hash is not canonical lowercase hex"
+        );
+        if let Some(transaction_hash) = &self.evidence_transaction_hash {
+            ensure!(
+                is_hash(transaction_hash),
+                "bond-loss evidence transaction hash is malformed"
+            );
+            ensure!(
+                transaction_hash == &transaction_hash.to_ascii_lowercase(),
+                "bond-loss evidence transaction hash is not canonical lowercase hex"
+            );
+        }
+        ensure!(
+            matches!(self.reason, BondLossReason::SwapExpired)
+                == self.evidence_transaction_hash.is_some(),
+            "bond-loss transaction evidence does not match its reason"
+        );
+        Ok(())
+    }
+}
 
 /// Monotonic local workflow phase for one swap.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -333,6 +391,10 @@ pub struct SolverState {
     trust_domain_sha256: String,
     #[serde(default)]
     pub last_scanned_intent_block: Option<u64>,
+    /// Once set, every new bid is rejected across process restarts. There is
+    /// deliberately no automatic or CLI clearing path.
+    #[serde(default)]
+    bond_losses: BTreeMap<String, BondLoss>,
     pub swaps: BTreeMap<String, SwapRecord>,
 }
 
@@ -345,6 +407,7 @@ impl SolverState {
             ethereum_signer_address: domain.ethereum_signer_address.clone(),
             trust_domain_sha256: domain.trust_domain_sha256.clone(),
             last_scanned_intent_block: None,
+            bond_losses: BTreeMap::new(),
             swaps: BTreeMap::new(),
         }
     }
@@ -378,6 +441,27 @@ impl SolverState {
             is_hash_without_prefix(&self.trust_domain_sha256),
             "state trust-domain digest is malformed"
         );
+        for (swap_id, loss) in &self.bond_losses {
+            loss.validate()?;
+            ensure!(
+                swap_id == &loss.swap_id,
+                "bond-loss map key differs from its evidence swap ID"
+            );
+            let record = self
+                .swaps
+                .get(&loss.swap_id)
+                .context("bond-loss halt refers to a swap absent from state")?;
+            ensure!(
+                record.phase == PaymentPhase::Expired,
+                "bond-loss halt requires a terminal expired swap record"
+            );
+            ensure!(
+                record.bid_xmr_amount.is_some()
+                    && record.bid_transaction_hash.is_some()
+                    && record.bid_raw_transaction.is_some(),
+                "bond-loss halt refers to a swap without a durable bid commitment"
+            );
+        }
         let contract = Address::from_str(&self.contract_address)
             .context("parsing state settlement contract")?;
         let signer = Address::from_str(&self.ethereum_signer_address)
@@ -504,6 +588,54 @@ impl SolverState {
         self.swaps.values().any(|record| record.recovery_required)
     }
 
+    pub fn bond_losses(&self) -> impl Iterator<Item = &BondLoss> {
+        self.bond_losses.values()
+    }
+
+    pub fn bond_loss_count(&self) -> usize {
+        self.bond_losses.len()
+    }
+
+    /// Reject only fresh exposure. Existing signed bids and awarded swaps must
+    /// bypass this check so they can continue recovering to settlement.
+    pub fn ensure_new_bid_allowed(&self) -> Result<()> {
+        if let Some(loss) = self.bond_losses.values().next() {
+            bail!(
+                "new bids are permanently halted after {} confirmed bond loss(es), including {} ({:?} at block {}); preserve durable state for investigation",
+                self.bond_losses.len(),
+                loss.swap_id,
+                loss.reason,
+                loss.evidence_block_number
+            );
+        }
+        ensure!(
+            !self.recovery_required(),
+            "new bids are disabled while a committed swap requires recovery"
+        );
+        Ok(())
+    }
+
+    /// Permanently latch confirmed loss evidence. Re-observing the same
+    /// evidence is idempotent; conflicting evidence is treated as corruption.
+    pub fn record_bond_loss(&mut self, loss: BondLoss) -> Result<()> {
+        loss.validate()?;
+        ensure!(
+            self.swaps
+                .get(&loss.swap_id)
+                .is_some_and(|record| record.phase == PaymentPhase::Expired),
+            "bond loss can be recorded only after its swap is marked expired"
+        );
+        if let Some(existing) = self.bond_losses.get(&loss.swap_id) {
+            ensure!(
+                existing == &loss,
+                "durable state already contains different bond-loss evidence for this swap"
+            );
+        } else {
+            self.bond_losses.insert(loss.swap_id.clone(), loss);
+        }
+        Ok(())
+    }
+
     pub fn observe_intent(
         &mut self,
         swap_id: &str,
@@ -599,10 +731,14 @@ impl StateStore {
                 .and_then(|value| u32::try_from(value).ok());
             if version.is_some_and(|version| PREVIOUS_STATE_VERSIONS.contains(&version)) {
                 encoded["version"] = serde_json::Value::from(STATE_VERSION);
-                encoded["ethereum_signer_address"] =
-                    serde_json::Value::from(domain.ethereum_signer_address.clone());
-                encoded["trust_domain_sha256"] =
-                    serde_json::Value::from(domain.trust_domain_sha256.clone());
+                if encoded.get("ethereum_signer_address").is_none() {
+                    encoded["ethereum_signer_address"] =
+                        serde_json::Value::from(domain.ethereum_signer_address.clone());
+                }
+                if encoded.get("trust_domain_sha256").is_none() {
+                    encoded["trust_domain_sha256"] =
+                        serde_json::Value::from(domain.trust_domain_sha256.clone());
+                }
             }
             serde_json::from_value::<SolverState>(encoded)
                 .with_context(|| format!("decoding solver state {}", path.display()))?
@@ -781,7 +917,10 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord, parent_directory};
+    use super::{
+        BondLoss, BondLossReason, PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord,
+        parent_directory,
+    };
     use crate::config::StateDomain;
     use alloy::{
         consensus::{SignableTransaction as _, TxEip1559},
@@ -904,6 +1043,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("last_scanned_intent_block");
+        encoded.as_object_mut().unwrap().remove("bond_losses");
         let record = encoded["swaps"][SWAP].as_object_mut().unwrap();
         record.remove("intent_created_block_number");
         record.remove("intent_created_block_hash");
@@ -912,8 +1052,22 @@ mod tests {
         fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
 
         let store = StateStore::open(&path, &domain()).unwrap();
-        assert_eq!(store.state.version, 6);
+        assert_eq!(store.state.version, 7);
         assert!(store.state.record(SWAP).unwrap().is_some());
+    }
+
+    #[test]
+    fn version_six_migration_preserves_and_rejects_a_wrong_trust_domain() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        StateStore::open(&path, &domain()).unwrap().save().unwrap();
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        encoded["version"] = serde_json::Value::from(6);
+        encoded["trust_domain_sha256"] = serde_json::Value::from("ee".repeat(32));
+        encoded.as_object_mut().unwrap().remove("bond_losses");
+        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
+        assert!(StateStore::open(&path, &domain()).is_err());
     }
 
     #[test]
@@ -1080,6 +1234,39 @@ mod tests {
             .unwrap();
         store.save().unwrap();
         assert!(!store.state.recovery_required());
+    }
+
+    #[test]
+    fn confirmed_bond_loss_permanently_blocks_fresh_bids_across_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        {
+            let mut store = StateStore::open(&path, &domain()).unwrap();
+            let record = store.state.record_mut(SWAP).unwrap();
+            populate_bid(record, 0);
+            record.award_anchor_block_number = Some(10);
+            record.award_anchor_block_hash = Some(TX.into());
+            record.award_confirmation_block = Some(11);
+            record.phase = PaymentPhase::Awarded;
+            record.advance(PaymentPhase::Expired).unwrap();
+            store
+                .state
+                .record_bond_loss(BondLoss {
+                    swap_id: SWAP.into(),
+                    reason: BondLossReason::SettlementDeadlineReached,
+                    evidence_block_number: 20,
+                    evidence_block_hash: TX.into(),
+                    evidence_transaction_hash: None,
+                })
+                .unwrap();
+            assert!(store.state.ensure_new_bid_allowed().is_err());
+            store.save().unwrap();
+        }
+
+        let store = StateStore::open(&path, &domain()).unwrap();
+        assert_eq!(store.state.bond_losses.len(), 1);
+        assert!(!store.state.recovery_required());
+        assert!(store.state.ensure_new_bid_allowed().is_err());
     }
 
     #[test]

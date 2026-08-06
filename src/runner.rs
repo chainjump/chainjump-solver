@@ -12,13 +12,14 @@ use tokio::{sync::Mutex, task::JoinSet, time::sleep};
 
 use crate::{
     Config,
-    ethereum::ChainjumpContract,
+    ethereum::{ChainjumpContract, SwapTerminalEvent, SwapTerminalOutcome},
     pricing::{FiatQuote, PriceOracle},
     prover::{advance_proof, ensure_prebid_ready},
-    state::{PaymentPhase, SolverInstanceGuard, StateStore},
+    state::{BondLoss, BondLossReason, PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord},
     workflow::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
-        place_bid, place_bid_with_quote, prepare_payment, relay_payment, settle, status,
+        ensure_live_matches_snapshot, place_bid, place_bid_with_quote, prepare_payment,
+        relay_payment, settle, status,
     },
 };
 
@@ -92,6 +93,7 @@ enum NextAction {
 pub async fn run(config: &Config) -> Result<()> {
     let _instance = SolverInstanceGuard::acquire(&config.storage.state_file)?;
     arm_recovery_after_restart(config)?;
+    report_permanent_bid_halt(config)?;
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
@@ -324,6 +326,14 @@ async fn run_swap(
                 && !matches!(phase, PaymentPhase::Settled | PaymentPhase::Expired)
             {
                 set_recovery_required(config, swap_id, true)?;
+                match reconcile_committed_terminal_state(config, swap_id).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(reconciliation_error) => eprintln!(
+                        "swap {} could not reconcile terminal state: {reconciliation_error:#}",
+                        format_swap_id(swap_id)
+                    ),
+                }
             }
             if phase == PaymentPhase::Observed {
                 match expire_observed_if_closed(config, swap_id).await {
@@ -416,6 +426,220 @@ async fn expire_observed_if_closed(config: &Config, swap_id: [u8; 32]) -> Result
     Ok(false)
 }
 
+/// Reconcile an errored committed swap against canonical contract state. A
+/// finalized deadline with this signer still winning is already an
+/// irrecoverable bond loss: `settle` rejects at that boundary even if nobody
+/// has called `expire` yet. If the live record has been deleted, terminal and
+/// final-bid logs distinguish settlement, an outbid refund, and bond loss.
+async fn reconcile_committed_terminal_state(config: &Config, swap_id: [u8; 32]) -> Result<bool> {
+    let key = format_swap_id(swap_id);
+    let record = {
+        let store = open_state(config)?;
+        store
+            .state
+            .record(&key)?
+            .cloned()
+            .context("committed swap disappeared from durable state")?
+    };
+    if record.phase < PaymentPhase::BidBroadcast
+        || matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+    {
+        return Ok(false);
+    }
+
+    let contract = ChainjumpContract::connect(&config.ethereum, false).await?;
+    let signer = config
+        .ethereum
+        .expected_signer_address
+        .parse::<alloy::primitives::Address>()
+        .context("parsing configured Ethereum signer for loss detection")?;
+    let clock = contract.latest_clock().await?;
+    match contract.live_swap(swap_id).await {
+        Ok(live) => {
+            ensure_live_matches_snapshot(&live, &record)?;
+            let deadline = record
+                .intent_deadline_timestamp
+                .context("committed swap omitted its deadline snapshot")?;
+            if clock.timestamp < deadline {
+                return Ok(false);
+            }
+            // `latest_clock` may conservatively combine slightly skewed tips.
+            // Use one exact provider-agreed block as permanent loss evidence.
+            let anchor = contract.block_clock(clock.number).await?;
+            if anchor.timestamp < deadline {
+                return Ok(false);
+            }
+            contract
+                .wait_canonical_confirmations(anchor.number, anchor.hash)
+                .await?;
+            let canonical_anchor = contract.block_clock(anchor.number).await?;
+            ensure!(
+                canonical_anchor.hash == anchor.hash && canonical_anchor.timestamp >= deadline,
+                "settlement-deadline evidence is no longer canonical"
+            );
+            match contract.live_swap(swap_id).await {
+                Ok(confirmed_live) => {
+                    ensure_live_matches_snapshot(&confirmed_live, &record)?;
+                    if confirmed_live.best_solver == signer {
+                        record_bond_loss(
+                            config,
+                            swap_id,
+                            BondLossReason::SettlementDeadlineReached,
+                            anchor.number,
+                            anchor.hash,
+                            None,
+                        )?;
+                    } else {
+                        // The accepted replacement bid refunded this solver's
+                        // preflight-approved bidder; no commitment remains.
+                        mark_expired(config, swap_id)?;
+                    }
+                    Ok(true)
+                }
+                Err(_) => {
+                    reconcile_terminal_event(config, &contract, swap_id, &record, signer).await
+                }
+            }
+        }
+        Err(_) => reconcile_terminal_event(config, &contract, swap_id, &record, signer).await,
+    }
+}
+
+async fn reconcile_terminal_event(
+    config: &Config,
+    contract: &ChainjumpContract,
+    swap_id: [u8; 32],
+    record: &SwapRecord,
+    signer: alloy::primitives::Address,
+) -> Result<bool> {
+    let clock = contract.latest_clock().await?;
+    let from = record
+        .intent_created_block_number
+        .unwrap_or(config.ethereum.deployment_block)
+        .max(config.ethereum.deployment_block);
+    if from > clock.number {
+        return Ok(false);
+    }
+    let Some(event) = contract.terminal_event(swap_id, from, clock.number).await? else {
+        return Ok(false);
+    };
+    contract
+        .wait_canonical_confirmations(event.block_number, event.block_hash)
+        .await?;
+    let confirmed = contract
+        .terminal_event(swap_id, event.block_number, event.block_number)
+        .await?;
+    ensure!(
+        confirmed.as_ref() == Some(&event),
+        "terminal swap event changed after confirmation"
+    );
+    let final_bid = contract
+        .last_bid_event(swap_id, from, event.block_number)
+        .await?;
+    let won_by_this_solver = final_bid.as_ref().is_some_and(|bid| bid.solver == signer);
+
+    match event.outcome {
+        SwapTerminalOutcome::Expired if won_by_this_solver => {
+            record_bond_loss(
+                config,
+                swap_id,
+                BondLossReason::SwapExpired,
+                event.block_number,
+                event.block_hash,
+                Some(event.transaction_hash),
+            )?;
+            Ok(true)
+        }
+        SwapTerminalOutcome::Expired => {
+            mark_expired(config, swap_id)?;
+            Ok(true)
+        }
+        SwapTerminalOutcome::Settled { txid } if won_by_this_solver => {
+            mark_settled_from_event(config, swap_id, txid, &event)
+        }
+        SwapTerminalOutcome::Settled { .. } => {
+            // This solver had been outbid and its bond refunded before another
+            // solver settled. `Expired` is the local no-more-work state.
+            mark_expired(config, swap_id)?;
+            Ok(true)
+        }
+    }
+}
+
+fn mark_settled_from_event(
+    config: &Config,
+    swap_id: [u8; 32],
+    txid: [u8; 32],
+    event: &SwapTerminalEvent,
+) -> Result<bool> {
+    let mut store = open_state(config)?;
+    let key = format_swap_id(swap_id);
+    let record = store.state.record_mut(&key)?;
+    if record.phase == PaymentPhase::Settled {
+        return Ok(true);
+    }
+    // The normal crash-recovery case persisted these exact signed bytes before
+    // broadcast. Anything else remains held for investigation rather than
+    // manufacturing missing settlement state from an event alone.
+    if record.phase != PaymentPhase::SettlementBroadcast
+        || record.payment_txid.as_deref() != Some(&format_swap_id(txid))
+        || record.settlement_transaction_hash.as_deref()
+            != Some(&format!("{:#x}", event.transaction_hash))
+    {
+        return Ok(false);
+    }
+    record.advance(PaymentPhase::Settled)?;
+    store.save()?;
+    Ok(true)
+}
+
+fn record_bond_loss(
+    config: &Config,
+    swap_id: [u8; 32],
+    reason: BondLossReason,
+    evidence_block_number: u64,
+    evidence_block_hash: alloy::primitives::B256,
+    evidence_transaction_hash: Option<alloy::primitives::B256>,
+) -> Result<()> {
+    let key = format_swap_id(swap_id);
+    let loss = BondLoss {
+        swap_id: key.clone(),
+        reason,
+        evidence_block_number,
+        evidence_block_hash: format!("{evidence_block_hash:#x}"),
+        evidence_transaction_hash: evidence_transaction_hash.map(|hash| format!("{hash:#x}")),
+    };
+    let mut store = open_state(config)?;
+    let record = store.state.record_mut(&key)?;
+    ensure!(
+        record.phase != PaymentPhase::Settled,
+        "cannot record bond loss for a settled swap"
+    );
+    if record.phase != PaymentPhase::Expired {
+        record.advance(PaymentPhase::Expired)?;
+    }
+    store.state.record_bond_loss(loss)?;
+    store.save()?;
+    eprintln!(
+        "CRITICAL: confirmed bond loss on {key} ({reason:?} at EVM block {evidence_block_number}); all new bidding is permanently halted"
+    );
+    Ok(())
+}
+
+fn report_permanent_bid_halt(config: &Config) -> Result<()> {
+    let store = open_state(config)?;
+    if let Some(loss) = store.state.bond_losses().next() {
+        eprintln!(
+            "CRITICAL: new bidding remains permanently halted after {} confirmed bond loss(es); first: {} ({:?} at EVM block {})",
+            store.state.bond_loss_count(),
+            loss.swap_id,
+            loss.reason,
+            loss.evidence_block_number
+        );
+    }
+    Ok(())
+}
+
 fn active_swap_ids(config: &Config) -> Result<Vec<[u8; 32]>> {
     let store = open_state(config)?;
     store
@@ -454,11 +678,7 @@ fn mark_expired(config: &Config, swap_id: [u8; 32]) -> Result<()> {
 
 fn ensure_bid_admission_open(config: &Config) -> Result<()> {
     let store = open_state(config)?;
-    ensure!(
-        !store.state.recovery_required(),
-        "new bids are disabled while a committed swap requires recovery"
-    );
-    Ok(())
+    store.state.ensure_new_bid_allowed()
 }
 
 fn arm_recovery_after_restart(config: &Config) -> Result<()> {

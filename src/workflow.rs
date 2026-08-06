@@ -15,7 +15,9 @@ use crate::{
     monero::{WitnessBuilder, transaction_blob_id},
     preflight::{
         PreflightReport, daemon_tip_quorum, ensure_minimum_payment_height_is_relayable, preflight,
+        preflight_with_quote,
     },
+    pricing::{FiatQuote, PriceOracle},
     rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
     state::{PaymentPhase, StateStore},
 };
@@ -64,6 +66,28 @@ pub async fn check_preflight(
 /// Persist a signed bid before broadcast, then wait for configured canonical
 /// confirmations. Re-running resumes the same raw transaction.
 pub async fn place_bid(config: &Config, swap_id: [u8; 32], bid: u64) -> Result<ConfirmedReceipt> {
+    place_bid_inner(config, swap_id, bid, None).await
+}
+
+/// Autonomous entry point which binds calculation and preflight to one fully
+/// validated exchange snapshot. Resuming an already signed bid never consults
+/// pricing, so an oracle outage cannot strand an existing commitment.
+#[cfg(feature = "network-prover")]
+pub(crate) async fn place_bid_with_quote(
+    config: &Config,
+    swap_id: [u8; 32],
+    bid: u64,
+    fiat_quote: &FiatQuote,
+) -> Result<ConfirmedReceipt> {
+    place_bid_inner(config, swap_id, bid, Some(fiat_quote)).await
+}
+
+async fn place_bid_inner(
+    config: &Config,
+    swap_id: [u8; 32],
+    bid: u64,
+    supplied_quote: Option<&FiatQuote>,
+) -> Result<ConfirmedReceipt> {
     let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
     let key = format_bytes32(swap_id);
     let existing_phase = {
@@ -74,8 +98,21 @@ pub async fn place_bid(config: &Config, swap_id: [u8; 32], bid: u64) -> Result<C
             .map_or(PaymentPhase::Observed, |record| record.phase)
     };
     let fresh = if existing_phase == PaymentPhase::Observed {
+        let fiat_quote = match supplied_quote {
+            Some(quote) => quote.clone(),
+            None => PriceOracle::new(&config.pricing)?.quote().await?,
+        };
         let (daemons, wallet) = monero_clients(config)?;
-        let report = preflight(config, &contract, &daemons, &wallet, swap_id, bid).await?;
+        let report = preflight_with_quote(
+            config,
+            &contract,
+            &daemons,
+            &wallet,
+            swap_id,
+            bid,
+            &fiat_quote,
+        )
+        .await?;
         let deployment = contract.deployment().await?;
         let live = contract.live_swap(swap_id).await?;
         ensure!(
@@ -96,7 +133,7 @@ pub async fn place_bid(config: &Config, swap_id: [u8; 32], bid: u64) -> Result<C
             bond.to_string() == report.solver_bond_wei,
             "preflight bond changed before signing"
         );
-        Some((report, live, bond))
+        Some((report, live, bond, fiat_quote))
     } else {
         None
     };
@@ -135,7 +172,8 @@ pub async fn place_bid(config: &Config, swap_id: [u8; 32], bid: u64) -> Result<C
             );
             transaction
         } else {
-            let (report, live, bond) = fresh.context("new bid lost its preflight context")?;
+            let (report, live, bond, fiat_quote) =
+                fresh.context("new bid lost its preflight context")?;
             let current = contract.live_swap(swap_id).await?;
             ensure!(current == live, "intent terms changed after preflight");
             ensure!(
@@ -156,6 +194,7 @@ pub async fn place_bid(config: &Config, swap_id: [u8; 32], bid: u64) -> Result<C
                 wallet_balance.unlocked_balance,
                 bidder_balance,
             )?;
+            fiat_quote.ensure_fresh()?;
             let minimum_nonce = next_local_evm_nonce(&store.state)?;
             let transaction = contract.sign_bid(swap_id, bid, bond, minimum_nonce).await?;
             let record = store.state.record_mut(&key)?;

@@ -91,12 +91,22 @@ the lower bound for provider-agreed `IntentCreated` log scans. On a new state fi
 generous recent block tail first, because only still-open auctions can receive a new bid; prior bids
 are resumed from durable state.
 
-Autonomous bids use one public
-[Kraken spot ticker](https://docs.kraken.com/api-reference/market-data/get-ticker-information)
-snapshot containing ETH/USD and XMR/USD. The conservative executable ratio is ETH/USD best bid over
-XMR/USD best ask. For an intent principal `P` ETH, the exact atomic-XMR amount is
-`floor(P × ETH_bid / XMR_ask × 0.99 × 10^12) - 3,000,000,000`. Floating point is not used. The
-existing economic, balance, timing, and exposure limits remain independent rejection checks.
+Autonomous bids use public KuCoin
+[Level-1 tickers](https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-ticker) and
+[one-minute candles](https://www.kucoin.com/docs-new/rest/spot-trading/market-data/get-klines), plus
+Kraken [tickers](https://docs.kraken.com/api-reference/market-data/get-ticker-information) and
+[one-minute OHLC](https://docs.kraken.com/api-reference/market-data/get-ohlc-data). The executable
+rate is `0.8 × (KuCoin ETH-USDT bid / XMR-USDT ask) + 0.2 × (Kraken ETH-USD bid / XMR-USD ask)`.
+Weighting provider-local ratios avoids treating USDT as exactly equal to USD. For an intent
+principal `P` ETH, the exact atomic-XMR amount remains
+`floor(P × weighted_rate × 0.99 × 10^12) - 3,000,000,000`.
+
+Each executable price must be within 10% of its one-hour TWAP, defined as the equal-time average of
+OHLC4 over exactly 60 completed one-minute candles. Each provider-local ETH/XMR ratio must also be
+within 10% of the ratio implied by those component TWAPs. A provider error, stale ticker,
+missing/duplicate candle, malformed response, or greater deviation blocks new bids. It does not
+pause any durable phase from `bid_broadcast` onward. Floating point is not used, and the existing
+economic, balance, timing, and exposure limits remain independent rejection checks.
 
 `maximum_bond_wei` and `maximum_xmr_atomic` are independent loss-exposure caps. Proof-request
 timeout must fit inside `proof_latency_seconds`; this prevents a paid request from remaining live
@@ -144,11 +154,11 @@ settlement-gas capacity across every outstanding swap. It also derives a local n
 persisted raw EVM transactions, so concurrent workers cannot sign different transactions with one
 nonce when a provider briefly loses pending-pool state.
 
-Before committing a bid, a failed preflight exits without changing state. Once a bid has been
-durably committed, the process remains active and retries provider, daemon, wallet, and prover
-failures behind the same safety checks. Every irreversible boundary is durable, so after a host or
-process restart, run the same command; it discovers new intents and resumes every recorded
-nonterminal swap from its durable phase.
+Before committing a bid, failed pricing or preflight exits without changing state. Once a bid has
+been durably committed, pricing is no longer consulted: the process remains active and retries
+provider, daemon, wallet, and prover failures behind the same safety checks. Every irreversible
+boundary is durable, so after a host or process restart, run the same command; it discovers new
+intents and resumes every recorded nonterminal swap from its durable phase.
 You do not run `prepare-payment`, `relay-payment`, `resume`, or `settle` yourself during normal
 operation. Artifact paths are derived from the state directory and swap ID. `status`, `preflight`,
 and the individual phase commands are retained for inspection and controlled diagnostics.

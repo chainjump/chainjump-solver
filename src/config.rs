@@ -55,9 +55,9 @@ pub struct EthereumConfig {
     pub deployment_block: u64,
 }
 
-/// Public fiat market data used to calculate autonomous bids. The endpoint
-/// and markets are fixed in code to Kraken's public ETH/USD and XMR/USD
-/// tickers; these fields only bound local retry and request timing.
+/// Public market data used to calculate autonomous bids. Endpoints, markets,
+/// 80/20 provider weights, the one-hour TWAP window, and its 10% guard are
+/// fixed in code; these fields only bound local retry and request timing.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {

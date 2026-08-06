@@ -64,8 +64,11 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 - Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request.
 - Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
-  exact integer bid calculation against Kraken ETH/USD bid and XMR/USD ask snapshots, including the
-  1% discount and 0.003 XMR subtraction.
+  exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
+  strict 10% component-price and provider-ratio TWAP boundaries, 1% discount, and 0.003 XMR
+  subtraction.
+- Rehearse a total pricing outage while swaps are in every durable phase. Confirm it blocks only new
+  bids and does not delay award resolution, payment, proof recovery, or settlement.
 - Review `maximum_xmr_atomic`, `maximum_bond_wei`, the independent derived economic check,
   fee/proof/EVM reserves,
   qualification probability, confirmation depths, and all timeouts as explicit loss limits.

@@ -36,8 +36,17 @@ serialize durable updates and signer nonce allocation.
   adopts a match automatically, and refuses to resubmit after an unexplained nonce advance. A
   request ID already in state is resumed directly.
 - Intent discovery requires exact `IntentCreated` log agreement across all configured Ethereum
-  providers. Bid calculation uses Kraken's public ETH/USD best bid and XMR/USD best ask with exact
-  integer arithmetic; it is an off-chain economic input, not part of the settlement proof.
+  providers. Bid calculation weights KuCoin's provider-local ETH-USDT/XMR-USDT executable ratio at
+  80% and Kraken's ETH-USD/XMR-USD ratio at 20%, using exact integer arithmetic. Both providers must
+  return a complete 60-minute OHLC4 TWAP. Every used bid/ask must remain within 10% of its own TWAP,
+  and each provider-local ETH/XMR ratio must remain within 10% of the ratio implied by those TWAPs.
+  Pricing is an off-chain pre-bid input, not part of the settlement proof.
+
+The pricing circuit breaker applies only while a swap is `observed`. It may safely refuse discovery,
+pricing, preflight, or a new bid before any raw bid is signed. It must never gate recovery from
+`bid_broadcast` or any later phase. At that point a bid may already be public and awarded, so award
+resolution, payment, witness construction, proof submission/recovery, and settlement remain live
+even during a total pricing outage.
 
 Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
 deliberately; changing fee fields changes the signed transaction hash and must be recorded as an

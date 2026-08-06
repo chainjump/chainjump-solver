@@ -44,6 +44,25 @@ Reconcile the old and new chains through independent Ethereum providers. Changin
 confirmation count during an active swap is also rejected because it would change the recorded
 finality policy.
 
+## Fail-closed boundaries
+
+Only a boundary with no durable bid commitment can stop indefinitely without risking solver funds.
+Pricing health is therefore deliberately absent from every phase after `observed`.
+
+| Boundary | Safe to stop without capital loss? | Required behavior |
+| --- | --- | --- |
+| Intent discovery and `observed` pricing/preflight | Yes | Refuse to sign a bid; retry while continuing all committed swaps. |
+| `bid_broadcast` and `bid_confirmed` | No | Rebroadcast the exact raw bid and resolve the canonical auction result; it may already have consumed nonce/gas or won. |
+| `awarded`, `payment_preparing`, and `payment_prepared` | No | Continue award revalidation and payment preparation/relay; the bond and expected execution are exposed. |
+| `payment_relayed` through `witness_built` | No | Confirm the payment and build the witness; XMR has already left or is irrevocably committed. |
+| `proof_submitting`, `proof_requested`, and `proof_ready` | No | Recover/finish the paid proof and proceed to settlement; stopping can lose both XMR and bond. |
+| `settlement_broadcast` | No | Rebroadcast and confirm the exact signed settlement until terminal state. |
+| `settled` or `expired` | Yes | No further solver action is required. |
+
+Integrity failures after a commitment still fail closed against unsafe new actions—for example, the
+solver will not relay under a divergent award or submit an invalid proof. Those are not safe pause
+points: alert and repair the dependency while the runner keeps retrying within the deadline.
+
 ## Interrupted payment creation
 
 Do not delete or edit state. The running solver retries this phase itself. After a process or host

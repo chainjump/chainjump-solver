@@ -11,7 +11,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --locked`: 80 library tests and 1 integration test passed, including strict
+- `cargo test --locked`: 82 library tests and 1 integration test passed, including strict
   configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
   mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
   requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
@@ -23,10 +23,11 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   above the quorum-backed common Monero tip plus one, settlement windows below 7,200 seconds,
   difficulty above four times quorum-backed network difficulty, and additional infeasible
   timing/probability combinations. Ethereum mocks also require secondary-provider agreement and the
-  conservative lowest provider height for finality. Autonomous-runner regressions cover exact
-  Kraken ETH/USD-bid to XMR/USD-ask arithmetic, provider-agreed intent-log decoding, durable scan
-  state, aggregate multi-swap XMR/ETH reservations, local EVM nonce recovery, and rejection of a
-  second runner. The persisted auction-closure block hash must
+  conservative lowest provider height for finality. Autonomous-runner regressions cover exact 80%
+  KuCoin / 20% Kraken provider-ratio arithmetic, complete one-hour candle TWAPs, the exact 10%
+  deviation boundary, provider-agreed intent-log decoding, durable scan state, aggregate multi-swap
+  XMR/ETH reservations, local EVM nonce recovery, and rejection of a second runner. The persisted
+  auction-closure block hash must
   remain canonical at the configured depth; mocks reject receipt disagreement and deep
   reorganizations. Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet,
   and prover RPCs while permitting loopback HTTP (including IPv6). The state-driven runner test
@@ -34,7 +35,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   ID. Proof recovery tests require an exact capped-request history match, adopt a discovered ID,
   wait after any unexplained requester nonce advance, and permit resubmission only after an
   unchanged nonce and visibility grace period.
-- `cargo test --release --locked`: the same 80 library tests and integration fixture passed under
+- `cargo test --release --locked`: the same 82 library tests and integration fixture passed under
   the optimized release profile.
 - `cargo check --all-features --locked` and
   `cargo check --release --all-targets --no-default-features --locked`: passed for both the normal

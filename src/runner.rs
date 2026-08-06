@@ -18,7 +18,7 @@ use crate::{
     state::{PaymentPhase, SolverInstanceGuard, StateStore},
     workflow::{
         AuctionNotAwarded, build_witness, confirm_award, confirm_payment, place_bid,
-        prepare_payment, relay_payment, settle, status,
+        place_bid_with_quote, prepare_payment, relay_payment, settle, status,
     },
 };
 
@@ -323,13 +323,17 @@ async fn determine_and_place_bid(
         live.best_xmr_amount
     );
     eprintln!(
-        "swap {} bidding {} atomic XMR (ETH/USD bid {}, XMR/USD ask {})",
+        "swap {} bidding {} atomic XMR (KuCoin ETH-USDT bid {}/XMR-USDT ask {}; Kraken ETH/USD bid {}/XMR/USD ask {})",
         format_swap_id(swap_id),
         bid,
-        quote.eth_usd_bid,
-        quote.xmr_usd_ask
+        quote.kucoin_eth_usdt_bid,
+        quote.kucoin_xmr_usdt_ask,
+        quote.kraken_eth_usd_bid,
+        quote.kraken_xmr_usd_ask,
     );
-    place_bid(config, swap_id, bid).await.map(|_| ())
+    place_bid_with_quote(config, swap_id, bid, &quote)
+        .await
+        .map(|_| ())
 }
 
 async fn expire_observed_if_closed(config: &Config, swap_id: [u8; 32]) -> Result<bool> {

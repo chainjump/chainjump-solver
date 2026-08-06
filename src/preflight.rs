@@ -10,7 +10,7 @@ use crate::{
     config::Config,
     ethereum::{ChainjumpContract, LiveSwap},
     monero::{AddressKind, validate_mainnet_address},
-    pricing::PriceOracle,
+    pricing::{FiatQuote, PriceOracle},
     rpc::{MoneroDaemon, MoneroWallet, WalletAddressValidation},
 };
 
@@ -24,8 +24,15 @@ pub struct PreflightReport {
     pub current_best_xmr_atomic: u64,
     pub maximum_fiat_bid_xmr_atomic: u64,
     pub maximum_economic_bid_xmr_atomic: u64,
-    pub eth_usd_bid: String,
-    pub xmr_usd_ask: String,
+    pub kucoin_eth_usdt_bid: String,
+    pub kucoin_xmr_usdt_ask: String,
+    pub kraken_eth_usd_bid: String,
+    pub kraken_xmr_usd_ask: String,
+    pub kucoin_eth_usdt_twap: String,
+    pub kucoin_xmr_usdt_twap: String,
+    pub kraken_eth_usd_twap: String,
+    pub kraken_xmr_usd_twap: String,
+    pub price_observed_at_unix_seconds: u64,
     pub wei_per_atomic_xmr: u128,
     pub eth_principal_wei: String,
     pub solver_bond_wei: String,
@@ -57,6 +64,33 @@ pub async fn preflight(
     proposed_bid: u64,
 ) -> Result<PreflightReport> {
     config.validate()?;
+    let fiat_quote = PriceOracle::new(&config.pricing)?.quote().await?;
+    preflight_with_quote(
+        config,
+        contract,
+        daemons,
+        wallet,
+        swap_id,
+        proposed_bid,
+        &fiat_quote,
+    )
+    .await
+}
+
+/// Run preflight against the exact healthy snapshot which determined an
+/// autonomous bid. This prevents a second exchange request from changing the
+/// amount while retaining a final freshness check immediately before signing.
+pub(crate) async fn preflight_with_quote(
+    config: &Config,
+    contract: &ChainjumpContract,
+    daemons: &[MoneroDaemon],
+    wallet: &MoneroWallet,
+    swap_id: [u8; 32],
+    proposed_bid: u64,
+    fiat_quote: &FiatQuote,
+) -> Result<PreflightReport> {
+    config.validate()?;
+    fiat_quote.ensure_fresh()?;
     ensure!(
         daemons.len() == config.monero.daemon_urls.len(),
         "daemon client count does not match configuration"
@@ -65,7 +99,6 @@ pub async fn preflight(
     let swap = contract.live_swap(swap_id).await?;
     let clock = contract.latest_clock().await?;
     contract.ensure_fee_cap(&clock)?;
-    let fiat_quote = PriceOracle::new(&config.pricing)?.quote().await?;
     let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(swap.eth_principal)?;
     let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr()?;
     let intent = validate_intent_policy(
@@ -135,8 +168,15 @@ pub async fn preflight(
         current_best_xmr_atomic: swap.best_xmr_amount,
         maximum_fiat_bid_xmr_atomic: maximum_fiat_bid,
         maximum_economic_bid_xmr_atomic: intent.maximum_economic_bid,
-        eth_usd_bid: fiat_quote.eth_usd_bid,
-        xmr_usd_ask: fiat_quote.xmr_usd_ask,
+        kucoin_eth_usdt_bid: fiat_quote.kucoin_eth_usdt_bid.clone(),
+        kucoin_xmr_usdt_ask: fiat_quote.kucoin_xmr_usdt_ask.clone(),
+        kraken_eth_usd_bid: fiat_quote.kraken_eth_usd_bid.clone(),
+        kraken_xmr_usd_ask: fiat_quote.kraken_xmr_usd_ask.clone(),
+        kucoin_eth_usdt_twap: fiat_quote.kucoin_eth_usdt_twap.clone(),
+        kucoin_xmr_usdt_twap: fiat_quote.kucoin_xmr_usdt_twap.clone(),
+        kraken_eth_usd_twap: fiat_quote.kraken_eth_usd_twap.clone(),
+        kraken_xmr_usd_twap: fiat_quote.kraken_xmr_usd_twap.clone(),
+        price_observed_at_unix_seconds: fiat_quote.observed_at_unix_seconds,
         wei_per_atomic_xmr,
         eth_principal_wei: swap.eth_principal.to_string(),
         solver_bond_wei: bond.to_string(),

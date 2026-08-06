@@ -387,6 +387,35 @@ impl MoneroWallet {
             .await
     }
 
+    /// Return and strictly validate address index zero for the configured
+    /// account. This is used to pin the live wallet process to durable state.
+    pub async fn primary_address(&self, account_index: u32) -> Result<String> {
+        let result: WalletAddresses = self
+            .http
+            .json_rpc(
+                "get_address",
+                json!({"account_index": account_index, "address_index": [0]}),
+            )
+            .await?;
+        ensure!(
+            result.address.len() == 95 && result.address.is_ascii(),
+            "wallet returned a malformed account address"
+        );
+        ensure!(
+            result.addresses.len() == 1
+                && result.addresses[0].address_index == 0
+                && result.addresses[0].address == result.address,
+            "wallet returned an inconsistent primary account address"
+        );
+        Ok(result.address)
+    }
+
+    pub async fn height(&self) -> Result<u64> {
+        let result: WalletHeight = self.http.json_rpc("get_height", json!({})).await?;
+        ensure!(result.height != 0, "wallet returned zero blockchain height");
+        Ok(result.height)
+    }
+
     pub async fn balance(&self, account_index: u32) -> Result<WalletBalance> {
         self.http
             .json_rpc(
@@ -580,6 +609,23 @@ pub struct WalletBalance {
     pub unlocked_balance: u64,
     #[serde(default)]
     pub blocks_to_unlock: u64,
+}
+
+#[derive(Deserialize)]
+struct WalletAddresses {
+    address: String,
+    addresses: Vec<WalletAddressEntry>,
+}
+
+#[derive(Deserialize)]
+struct WalletAddressEntry {
+    address: String,
+    address_index: u32,
+}
+
+#[derive(Deserialize)]
+struct WalletHeight {
+    height: u64,
 }
 
 pub struct TransferRequest<'a> {
@@ -882,6 +928,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.tx_blob, "ccdd");
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_identity_and_height_use_official_read_methods() {
+        let expected = "4".repeat(95);
+        let response_address = expected.clone();
+        let (url, server) = serve_once(move |request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "get_address");
+            assert_eq!(body["params"]["account_index"], 0);
+            assert_eq!(body["params"]["address_index"], json!([0]));
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "address": response_address,
+                    "addresses": [{
+                        "address": expected,
+                        "address_index": 0,
+                        "label": "Primary account",
+                        "used": false
+                    }]
+                }
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        assert_eq!(wallet.primary_address(0).await.unwrap(), "4".repeat(95));
+        server.join().unwrap();
+
+        let (url, server) = serve_once(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "get_height");
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"height": 123}
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        assert_eq!(wallet.height().await.unwrap(), 123);
         server.join().unwrap();
     }
 

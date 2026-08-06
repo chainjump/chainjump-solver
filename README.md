@@ -25,8 +25,9 @@ The solver is fail-closed around money-moving actions:
   bytes are persisted separately, and the raw bytes must derive the wallet-returned txid;
 - downloaded proofs are checked against the exact 320-byte journal and verified locally before
   settlement; and
-- the configured Ethereum chain, runtime code hash, gateway, guest vkey, verifier selector, and
-  economic immutables are all checked before bidding.
+- the live Ethereum signer, Monero wallet/account, SP1 requester, confirmation policy, proof-request
+  parameters, runtime, gateway, guest vkey, and verifier route are pinned into the state trust
+  domain and checked before use.
 
 Normal operation is one continuous, state-driven `chainjump-solver run` command. It discovers every
 intent emitted by the configured deployment, calculates bids itself, and runs each viable swap
@@ -59,12 +60,13 @@ release against an uncommitted or different protocol checkout.
 - at least one additional independently operated Monero mainnet daemon for quorum checks;
 - one primary and at least one independently operated Ethereum mainnet RPC provider;
 - one or more HTTPS Monero propagation-only nodes, separate from the trusted quorum daemons;
-- `monero-wallet-rpc` bound to loopback or protected by TLS, with an unlocked solver wallet; and
-- authenticated or otherwise access-controlled RPC services; every non-loopback Ethereum, Monero,
-  wallet, and prover endpoint must use HTTPS.
+- authenticated `monero-wallet-rpc` bound to loopback, with the expected account open, unlocked,
+  and refreshed through the trusted daemon height; and
+- authenticated or otherwise access-controlled RPC services; every non-loopback Ethereum, Monero
+  daemon, and prover endpoint must use HTTPS.
 
-Monero wallet RPC supports the `transfer`, `relay_tx`, `get_tx_proof`, `validate_address`, and
-`get_transfer_by_txid` calls used here. The daemon must support `get_block`,
+Monero wallet RPC supports the `get_address`, `get_height`, `transfer`, `relay_tx`, `get_tx_proof`,
+`validate_address`, and `get_transfer_by_txid` calls used here. The daemon must support `get_block`,
 `get_block_header_by_height`, `get_info`, `get_transactions`, and `send_raw_transaction`. The solver requests
 `prune=true, split=true` for the payment representation and `false, false` for the complete miner
 transaction. See the
@@ -108,6 +110,12 @@ missing/duplicate candle, malformed response, or greater deviation blocks new bi
 pause any durable phase from `bid_broadcast` onward. Floating point is not used, and the existing
 economic, balance, timing, and exposure limits remain independent rejection checks.
 
+Repeated OHLC prices and zero-volume minutes are accepted; they are normal for a thin XMR market.
+"Duplicate candle" means two rows with the same minute timestamp, not two candles with the same
+price. A missing minute still blocks bidding because neither exchange documents a safe value with
+which to fill it (KuCoin explicitly may omit no-tick intervals). The next bid requires a newly
+complete, healthy window; won swaps continue independently of market-data health.
+
 `maximum_bond_wei` and `maximum_xmr_atomic` are independent loss-exposure caps. Proof-request
 timeout must fit inside `proof_latency_seconds`; this prevents a paid request from remaining live
 after the time budget reserved for proving. The example cycle and PGU limits are not a substitute
@@ -123,8 +131,19 @@ cargo run --locked -- --config config/solver.toml check-config
 reads, simulations, and receipts fail closed on disagreement. Only the primary `rpc_url` is used
 for pending nonce selection and raw EVM transaction broadcast. Confirmation depth uses the lowest
 agreed provider height; deadline and fee checks use the greatest observed timestamp and base fee.
+Primary and secondary providers, and each trusted Monero daemon, must use distinct hostnames—not
+merely distinct URL paths or API keys on one host.
 `monero.rebroadcast_daemon_urls` contains propagation-only nodes: they never contribute trusted
 chain data or quorum votes.
+
+Set `expected_signer_address`, `expected_primary_address`, and `expected_requester_address` from
+independently derived public identities. The solver refuses a replaced key or different open wallet
+even when the RPC and secret-file paths are unchanged. Once state exists, its trust-domain digest
+also prevents silently changing these identities, EVM confirmation depth, reviewed artifacts, or
+paid-request parameters during recovery. Connectivity endpoints and tighter bid-admission/exposure
+policy remain repairable without rewriting state.
+The production wallet policy uses account index zero; `subaddress_indices` may restrict which of
+that account's spendable subaddresses fund payments.
 
 ## Safe workflow
 
@@ -151,14 +170,25 @@ be relayed before another swap may ask the wallet to select outputs; bidding, co
 proof work remain concurrent. A separate lifetime lock rejects a second autonomous runner using the
 same state file. Before signing each new bid, the solver reserves XMR, fee, bond, bid-gas, and
 settlement-gas capacity across every outstanding swap. It also derives a local nonce floor from all
-persisted raw EVM transactions, so concurrent workers cannot sign different transactions with one
-nonce when a provider briefly loses pending-pool state.
+persisted raw EVM transactions. The first transaction adopts the dedicated signer's actual pending
+nonce; thereafter an external nonce advance, duplicate, gap, wrong signer, wrong chain/contract, or
+calldata/state mismatch is rejected. Do not use the Ethereum signer outside this state domain.
 
 Before committing a bid, failed pricing or preflight exits without changing state. Once a bid has
 been durably committed, pricing is no longer consulted: the process remains active and retries
 provider, daemon, wallet, and prover failures behind the same safety checks. Every irreversible
 boundary is durable, so after a host or process restart, run the same command; it discovers new
 intents and resumes every recorded nonterminal swap from its durable phase.
+
+Bid admission additionally verifies the reviewed ELF/vkey, exact requester key, program
+registration, current prover quote/caps, and requester balance before taking new auction risk. A
+successful prover readiness result is cached for at most one short pricing interval. Pricing,
+prover-readiness, preflight, and candidate-specific failures block new bids only. If any committed
+worker encounters an error, a durable recovery hold blocks all new bids while every committed swap
+keeps retrying; the hold is re-armed after every restart and clears automatically as recovery makes
+progress. Unreadable/inconsistent state or a worker panic terminates the process for supervisor
+alerting instead of being hidden by an internal restart.
+
 You do not run `prepare-payment`, `relay-payment`, `resume`, or `settle` yourself during normal
 operation. Artifact paths are derived from the state directory and swap ID. `status`, `preflight`,
 and the individual phase commands are retained for inspection and controlled diagnostics.
@@ -200,6 +230,8 @@ Before every bid, the implementation checks:
 
 - exact fixed-guest mainnet address decoding, checksum, curve points, and wallet-RPC agreement;
 - synchronized, non-bootstrap daemon quorum and bounded tip disagreement;
+- an authenticated loopback official wallet whose configured account address matches durable state
+  and whose height lies within the trusted daemon range;
 - a non-stale `minPaymentHeight` no greater than the current common Monero tip plus one;
 - a settlement window of at least 7,200 seconds and intent difficulty no greater than four times
   quorum-backed network difficulty;
@@ -208,7 +240,8 @@ Before every bid, the implementation checks:
 - exact checked bond-floor arithmetic and bidder ETH balance;
 - EOA/fixed-gas refund compatibility unless explicitly reviewed otherwise;
 - usable settlement time for award finality, payment inclusion, proof latency, EVM inclusion, and
-  safety margin; and
+  safety margin;
+- live SP1 requester/program/quote/balance readiness for autonomous bid admission; and
 - the exact conservative probability floor for finding a qualifying block within both the time
   budget and the guest's 64-link limit.
 

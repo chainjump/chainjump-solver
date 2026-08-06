@@ -54,11 +54,13 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 
 - Use dedicated, backed-up Ethereum, Monero, and prover identities with least-privilege host
   accounts, owner-only secret/state files, encrypted backups, firewalling, and monitored balances.
-  The prover requester key must not be used outside this solver/state domain because automatic
-  submission recovery relies on its nonce and request history.
+  Record their independently derived addresses in `expected_signer_address`,
+  `expected_primary_address`, and `expected_requester_address`. Neither signing key may be used
+  outside this solver/state domain because automatic nonce/request recovery assumes exclusivity.
 - Operate a fully synchronized primary Monero mainnet daemon plus independently operated quorum
-  endpoints. Keep plain HTTP strictly on loopback; require validated TLS for every remote Ethereum,
-  Monero daemon/wallet, and prover RPC, and authenticate private services.
+  endpoints. Integrity providers must have distinct hostnames. Keep the authenticated official
+  wallet RPC on loopback only; require validated TLS for every remote Ethereum, Monero daemon, and
+  prover RPC, and authenticate private services.
 - Configure separately operated HTTPS Monero rebroadcast nodes that are not trusted quorum members;
   review the privacy disclosure for sending a stalled raw transaction to one selected node.
 - Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
@@ -69,6 +71,10 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   subtraction.
 - Rehearse a total pricing outage while swaps are in every durable phase. Confirm it blocks only new
   bids and does not delay award resolution, payment, proof recovery, or settlement.
+- Rehearse unavailable SP1 quote/program/balance checks before a bid and after a simulated win.
+  Confirm pre-bid failure blocks exposure, while post-bid failure sets the durable recovery hold and
+  keeps retrying rather than abandoning proof/settlement. Exercise restart re-arming and automatic
+  hold clearing.
 - Review `maximum_xmr_atomic`, `maximum_bond_wei`, the independent derived economic check,
   fee/proof/EVM reserves,
   qualification probability, confirmation depths, and all timeouts as explicit loss limits.
@@ -79,8 +85,9 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 
 ## 5. Go/no-go record
 
-Two independent reviewers should sign a release record containing all source/artifact hashes,
-audit reports and accepted findings, current proof/request/gateway evidence, deployed runtime data,
-configuration digest, key-custody attestations, tested recovery procedures, and explicit maximum
-loss authorization. Any source, ELF, vkey, SDK, compiler, verifier route, contract, immutable,
-runtime hash, or material policy change reopens the applicable gates.
+The operator should sign a release record containing all source/artifact hashes, independent audit
+reports and accepted findings, current proof/request/gateway evidence, deployed runtime data,
+configuration/trust-domain digest, key-custody attestations, tested recovery procedures, and
+explicit maximum-loss authorization. This is an evidence gate, not two-person runtime approval; one
+operator can run the solver. Any source, ELF, vkey, SDK, compiler, verifier route, contract,
+immutable, runtime hash, or material policy change reopens the applicable gates.

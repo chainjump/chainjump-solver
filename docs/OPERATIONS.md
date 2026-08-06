@@ -6,11 +6,15 @@
 2. Reproduce or checksum the reviewed guest artifact.
 3. Confirm the configured primary and secondary Ethereum providers are independently operated. The
    solver itself requires them to agree on chain ID, runtime hash, contract reads, canonical blocks,
-   simulations, and receipts. Every non-loopback RPC URL must use HTTPS.
+   simulations, and receipts. Provider hostnames must be distinct and every non-loopback RPC URL
+   must use HTTPS.
 4. Confirm every Monero daemon is independently operated, mainnet, synchronized, and within the
-   configured tip skew.
-5. Confirm wallet unlocked balance, bidder ETH balance, prover balance, fee caps, and deadlines.
-6. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
+   configured tip skew. Quorum daemon hostnames must be distinct.
+5. Confirm authenticated `monero-wallet-rpc` is loopback-only, has the expected configured account
+   open, and is fully refreshed. Independently derive and check the configured Ethereum signer,
+   Monero primary address, and SP1 requester address.
+6. Confirm wallet unlocked balance, bidder ETH balance, prover balance, fee caps, and deadlines.
+7. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
    read-only `preflight` command separately only when retaining its JSON as operational evidence.
 
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
@@ -31,6 +35,22 @@ observed -> bid_broadcast -> bid_confirmed -> awarded
 `payment_preparing` is a durable retry marker for an unrelayed wallet call. `proof_submitting`
 records the dedicated requester nonce and local submission time so the runner can automatically
 reconcile a paid remote request even when its response is lost.
+
+## Operating modes
+
+- Normal: no recovery hold exists. Healthy observed intents may be priced and bid while committed
+  workers advance.
+- Recovery-only: any committed worker error sets `recoveryRequired: true` in durable status. All
+  new bids stop, but every committed worker continues retrying. A restart conservatively re-arms
+  the hold for existing commitments; it clears automatically as each recovery makes progress.
+- Fatal: state decoding, permissions, trust-domain, signed-transaction, or nonce invariants cannot
+  be established, or a worker panics. The process exits so the supervisor alerts the operator. Do
+  not edit state to make it start; restore/inspect the durable file and correct the trust boundary.
+
+Pricing, exchange, preflight, and pre-bid prover-readiness failures are candidate-admission
+failures, not fatal process failures. They stop exposure without delaying a won swap. Conversely,
+post-bid provider, wallet, prover, and broadcast errors must be repaired while the runner keeps
+retrying; terminating at those phases can lose the bond, payment, or proving credit.
 
 ## Award finality and reorganizations
 
@@ -130,12 +150,22 @@ auction timeout must fit within that request timeout. A timeout is a maximum exp
 prediction that proof fulfillment will succeed. Re-measure current cycle and PGU requirements
 before funding the requester.
 
+The same requester/program/quote/balance path is checked before every new autonomous bid and cached
+for no longer than one pricing interval. This reduces—but cannot eliminate—the risk that prover
+availability changes after an auction commitment. After a bid, prover failure is retried and never
+used as a reason to abandon settlement.
+
 ## EVM ambiguity
 
 The raw transaction and its Keccak hash are already in state. Query that exact hash and the sender's
 nonce through multiple providers. The running solver retries automatically; restarting `run` also
 rebroadcasts identical bytes. Do not replace the nonce until the operator accounts for
 pending/mempool divergence and records the new raw transaction safely.
+
+The Ethereum signer is a dedicated nonce domain. State validates every raw envelope's recovered
+signer, chain, contract, calldata, hash, and contiguous nonce sequence. The first transaction uses
+the account's live pending nonce; after that, a primary-provider nonce above the next durable nonce
+is treated as unexplained external use and no new transaction is signed.
 
 ## Deadline loss
 

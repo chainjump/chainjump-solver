@@ -8,7 +8,10 @@ use std::{
 };
 
 use alloy::{
-    consensus::{SignableTransaction as _, Transaction as _, TxEip1559, TxEnvelope},
+    consensus::{
+        SignableTransaction as _, Transaction as _, TxEip1559, TxEnvelope,
+        transaction::SignerRecoverable as _,
+    },
     eips::eip2718::{Decodable2718 as _, Encodable2718 as _},
     primitives::{Address, B256, Bytes, TxKind, U256, keccak256},
     rpc::types::AccessList,
@@ -102,6 +105,11 @@ pub struct ChainClock {
 pub struct SignedTransaction {
     pub hash: B256,
     pub nonce: u64,
+    pub chain_id: Option<u64>,
+    pub to: Option<Address>,
+    pub signer: Address,
+    pub value: U256,
+    pub input: Vec<u8>,
     pub raw: Vec<u8>,
 }
 
@@ -115,11 +123,48 @@ impl SignedTransaction {
         ensure!(!raw.is_empty(), "signed transaction is empty");
         let envelope =
             TxEnvelope::decode_2718_exact(&raw).context("decoding signed Ethereum transaction")?;
+        let signer = envelope
+            .recover_signer()
+            .context("recovering signed transaction signer")?;
         Ok(Self {
             hash: keccak256(&raw),
             nonce: envelope.nonce(),
+            chain_id: envelope.chain_id(),
+            to: envelope.to(),
+            signer,
+            value: envelope.value(),
+            input: envelope.input().to_vec(),
             raw,
         })
+    }
+
+    pub fn ensure_bid_call(&self, swap_id: [u8; 32], bid_xmr_amount: u64) -> Result<()> {
+        let call = IEthXmrIntentSwap::placeBidCall::abi_decode(&self.input)
+            .context("decoding signed bid calldata")?;
+        ensure!(
+            call.swapId == B256::from(swap_id) && call.bidXmrAmount == bid_xmr_amount,
+            "signed bid calldata differs from durable swap state"
+        );
+        ensure!(!self.value.is_zero(), "signed bid omits the solver bond");
+        Ok(())
+    }
+
+    pub fn ensure_settlement_call(&self, swap_id: [u8; 32], txid: [u8; 32]) -> Result<()> {
+        let call = IEthXmrIntentSwap::settleCall::abi_decode(&self.input)
+            .context("decoding signed settlement calldata")?;
+        ensure!(
+            call.swapId == B256::from(swap_id) && call.txid == B256::from(txid),
+            "signed settlement calldata differs from durable swap state"
+        );
+        ensure!(
+            self.value.is_zero(),
+            "signed settlement unexpectedly transfers ETH"
+        );
+        ensure!(
+            call.proof.starts_with(&SP1_GROTH16_SELECTOR),
+            "signed settlement proof has the wrong SP1 route selector"
+        );
+        Ok(())
     }
 }
 
@@ -269,7 +314,15 @@ impl ChainjumpContract {
         }
         let signer = if load_signer {
             let key = read_secret_file(&config.signer_key_file)?;
-            Some(PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")?)
+            let signer =
+                PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")?;
+            let expected = Address::from_str(&config.expected_signer_address)
+                .context("parsing expected Ethereum signer address")?;
+            ensure!(
+                signer.address() == expected,
+                "Ethereum signer key does not match expected_signer_address"
+            );
+            Some(signer)
         } else {
             None
         };
@@ -644,14 +697,14 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         bid_xmr_amount: u64,
         bond: U256,
-        minimum_nonce: u64,
+        durable_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         let calldata = IEthXmrIntentSwap::placeBidCall {
             swapId: B256::from(swap_id),
             bidXmrAmount: bid_xmr_amount,
         }
         .abi_encode();
-        self.sign_contract_call(calldata, bond, self.bid_gas_limit, minimum_nonce)
+        self.sign_contract_call(calldata, bond, self.bid_gas_limit, durable_next_nonce)
             .await
     }
 
@@ -662,7 +715,7 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         txid: [u8; 32],
         proof: Vec<u8>,
-        minimum_nonce: u64,
+        durable_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         ensure!(
             proof.starts_with(&SP1_GROTH16_SELECTOR),
@@ -674,8 +727,13 @@ impl ChainjumpContract {
             proof: Bytes::from(proof),
         }
         .abi_encode();
-        self.sign_contract_call(calldata, U256::ZERO, self.settle_gas_limit, minimum_nonce)
-            .await
+        self.sign_contract_call(
+            calldata,
+            U256::ZERO,
+            self.settle_gas_limit,
+            durable_next_nonce,
+        )
+        .await
     }
 
     async fn sign_contract_call(
@@ -683,7 +741,7 @@ impl ChainjumpContract {
         calldata: Vec<u8>,
         value: U256,
         gas_limit: u64,
-        minimum_nonce: u64,
+        durable_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         let signer = self
             .signer
@@ -706,7 +764,17 @@ impl ChainjumpContract {
                 json!([format!("{:#x}", signer.address()), "pending"]),
             )
             .await?;
-        let nonce = parse_quantity_u64(&nonce_text)?.max(minimum_nonce);
+        let provider_nonce = parse_quantity_u64(&nonce_text)?;
+        let nonce = match durable_next_nonce {
+            Some(nonce) => {
+                ensure!(
+                    provider_nonce <= nonce,
+                    "primary Ethereum provider reports unexplained pending nonce {provider_nonce} above durable local nonce {nonce}"
+                );
+                nonce
+            }
+            None => provider_nonce,
+        };
         let transaction = TxEip1559 {
             chain_id: self.chain_id,
             nonce,
@@ -716,7 +784,7 @@ impl ChainjumpContract {
             to: TxKind::Call(self.address),
             value,
             access_list: AccessList::default(),
-            input: Bytes::from(calldata),
+            input: Bytes::from(calldata.clone()),
         };
         let signature = signer
             .sign_hash_sync(&transaction.signature_hash())
@@ -727,6 +795,11 @@ impl ChainjumpContract {
         Ok(SignedTransaction {
             hash: keccak256(&raw),
             nonce,
+            chain_id: Some(self.chain_id),
+            to: Some(self.address),
+            signer: signer.address(),
+            value,
+            input: calldata,
             raw,
         })
     }

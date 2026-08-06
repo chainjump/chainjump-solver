@@ -11,14 +11,18 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     path::{Path, PathBuf},
+    str::FromStr as _,
 };
 
+use alloy::primitives::Address;
 use anyhow::{Context, Result, bail, ensure};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
-const STATE_VERSION: u32 = 5;
-const PREVIOUS_STATE_VERSION: u32 = 4;
+use crate::{config::StateDomain, ethereum::SignedTransaction};
+
+const STATE_VERSION: u32 = 6;
+const PREVIOUS_STATE_VERSIONS: [u32; 2] = [4, 5];
 
 /// Monotonic local workflow phase for one swap.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -47,6 +51,10 @@ pub enum PaymentPhase {
 #[serde(deny_unknown_fields)]
 pub struct SwapRecord {
     pub phase: PaymentPhase,
+    /// A committed phase encountered an error. While any record carries this
+    /// flag, new bids are disabled but recovery workers continue automatically.
+    #[serde(default)]
+    pub recovery_required: bool,
     #[serde(default)]
     pub intent_created_block_number: Option<u64>,
     #[serde(default)]
@@ -98,6 +106,7 @@ impl Default for SwapRecord {
     fn default() -> Self {
         Self {
             phase: PaymentPhase::Observed,
+            recovery_required: false,
             intent_created_block_number: None,
             intent_created_block_hash: None,
             intent_created_timestamp: None,
@@ -142,6 +151,9 @@ impl SwapRecord {
         );
         ensure!(next >= self.phase, "workflow phase cannot move backwards");
         self.phase = next;
+        if matches!(next, PaymentPhase::Settled | PaymentPhase::Expired) {
+            self.recovery_required = false;
+        }
         self.validate()
     }
 
@@ -156,8 +168,17 @@ impl SwapRecord {
             ensure!(is_hash(hash), "intent creation block hash is malformed");
         }
         if self.phase == PaymentPhase::Expired {
+            ensure!(
+                !self.recovery_required,
+                "expired swap cannot retain a recovery circuit hold"
+            );
             return Ok(());
         }
+        ensure!(
+            !self.recovery_required
+                || (self.phase >= PaymentPhase::BidBroadcast && self.phase < PaymentPhase::Settled),
+            "recovery circuit hold is allowed only for a committed nonterminal swap"
+        );
         if self.phase >= PaymentPhase::BidBroadcast {
             ensure!(self.bid_xmr_amount.is_some(), "bid amount is missing");
             ensure!(
@@ -308,41 +329,62 @@ pub struct SolverState {
     version: u32,
     chain_id: u64,
     contract_address: String,
+    ethereum_signer_address: String,
+    trust_domain_sha256: String,
     #[serde(default)]
     pub last_scanned_intent_block: Option<u64>,
     pub swaps: BTreeMap<String, SwapRecord>,
 }
 
 impl SolverState {
-    fn new(chain_id: u64, contract_address: &str) -> Self {
+    fn new(domain: &StateDomain) -> Self {
         Self {
             version: STATE_VERSION,
-            chain_id,
-            contract_address: contract_address.to_ascii_lowercase(),
+            chain_id: domain.chain_id,
+            contract_address: domain.contract_address.clone(),
+            ethereum_signer_address: domain.ethereum_signer_address.clone(),
+            trust_domain_sha256: domain.trust_domain_sha256.clone(),
             last_scanned_intent_block: None,
             swaps: BTreeMap::new(),
         }
     }
 
-    fn validate(&self, chain_id: u64, contract_address: &str) -> Result<()> {
+    fn validate(&self, domain: &StateDomain) -> Result<()> {
         ensure!(
             self.version == STATE_VERSION,
             "unsupported state schema version"
         );
         ensure!(
-            self.chain_id == chain_id,
+            self.chain_id == domain.chain_id,
             "state belongs to a different EVM chain"
         );
         ensure!(
-            self.contract_address.eq_ignore_ascii_case(contract_address),
+            self.contract_address == domain.contract_address,
             "state belongs to a different settlement contract"
         );
         ensure!(
             self.contract_address == self.contract_address.to_ascii_lowercase(),
             "state contract address must use canonical lowercase hex"
         );
+        ensure!(
+            self.ethereum_signer_address == domain.ethereum_signer_address,
+            "state belongs to a different Ethereum signer"
+        );
+        ensure!(
+            self.trust_domain_sha256 == domain.trust_domain_sha256,
+            "state trust domain differs from the reviewed signer, wallet, prover, or program configuration"
+        );
+        ensure!(
+            is_hash_without_prefix(&self.trust_domain_sha256),
+            "state trust-domain digest is malformed"
+        );
+        let contract = Address::from_str(&self.contract_address)
+            .context("parsing state settlement contract")?;
+        let signer = Address::from_str(&self.ethereum_signer_address)
+            .context("parsing state Ethereum signer")?;
         let mut payment_txids = HashSet::new();
         let mut proof_requests = HashSet::new();
+        let mut evm_nonces = HashSet::new();
         let mut unresolved_proof_swap = None;
         for (swap_id, record) in &self.swaps {
             ensure!(is_hash(swap_id), "malformed swap ID in state: {swap_id}");
@@ -353,6 +395,56 @@ impl SolverState {
             record
                 .validate()
                 .with_context(|| format!("invalid state for swap {swap_id}"))?;
+            let swap_id_bytes = parse_hash(swap_id)?;
+            for (description, raw, hash) in [
+                (
+                    "bid",
+                    record.bid_raw_transaction.as_deref(),
+                    record.bid_transaction_hash.as_deref(),
+                ),
+                (
+                    "settlement",
+                    record.settlement_raw_transaction.as_deref(),
+                    record.settlement_transaction_hash.as_deref(),
+                ),
+            ] {
+                if let (Some(raw), Some(hash)) = (raw, hash) {
+                    let transaction = SignedTransaction::from_raw_hex(raw).with_context(|| {
+                        format!("decoding {description} transaction for swap {swap_id}")
+                    })?;
+                    ensure!(
+                        format!("{:#x}", transaction.hash) == hash.to_ascii_lowercase(),
+                        "{description} transaction hash does not match raw bytes for swap {swap_id}"
+                    );
+                    ensure!(
+                        transaction.chain_id == Some(self.chain_id)
+                            && transaction.to == Some(contract)
+                            && transaction.signer == signer,
+                        "{description} transaction trust domain is wrong for swap {swap_id}"
+                    );
+                    match description {
+                        "bid" => transaction.ensure_bid_call(
+                            swap_id_bytes,
+                            record.bid_xmr_amount.context("bid state omitted amount")?,
+                        )?,
+                        "settlement" => transaction.ensure_settlement_call(
+                            swap_id_bytes,
+                            parse_hash(
+                                record
+                                    .payment_txid
+                                    .as_deref()
+                                    .context("settlement state omitted payment txid")?,
+                            )?,
+                        )?,
+                        _ => unreachable!("fixed transaction description"),
+                    }
+                    ensure!(
+                        evm_nonces.insert(transaction.nonce),
+                        "EVM nonce {} is assigned to multiple durable transactions",
+                        transaction.nonce
+                    );
+                }
+            }
             if matches!(
                 record.phase,
                 PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
@@ -376,6 +468,19 @@ impl SolverState {
                 );
             }
         }
+        if let (Some(first), Some(last)) = (
+            evm_nonces.iter().min().copied(),
+            evm_nonces.iter().max().copied(),
+        ) {
+            let expected = last
+                .checked_sub(first)
+                .and_then(|span| span.checked_add(1))
+                .context("durable EVM nonce range overflow")?;
+            ensure!(
+                usize::try_from(expected).ok() == Some(evm_nonces.len()),
+                "durable EVM transaction nonces contain an unexplained gap"
+            );
+        }
         Ok(())
     }
 
@@ -393,6 +498,10 @@ impl SolverState {
             "swap ID must be a 0x-prefixed 32-byte hex value"
         );
         Ok(self.swaps.get(&swap_id.to_ascii_lowercase()))
+    }
+
+    pub fn recovery_required(&self) -> bool {
+        self.swaps.values().any(|record| record.recovery_required)
     }
 
     pub fn observe_intent(
@@ -430,8 +539,7 @@ impl SolverState {
 pub struct StateStore {
     path: PathBuf,
     _lock: File,
-    domain_chain_id: u64,
-    domain_contract_address: String,
+    domain: StateDomain,
     pub state: SolverState,
 }
 
@@ -462,7 +570,7 @@ impl SolverInstanceGuard {
 
 impl StateStore {
     /// Open or initialize state and hold an exclusive adjacent lock file.
-    pub fn open(path: &Path, chain_id: u64, contract_address: &str) -> Result<Self> {
+    pub fn open(path: &Path, domain: &StateDomain) -> Result<Self> {
         let parent = parent_directory(path);
         create_private_directory(parent)?;
         reject_symlink(path)?;
@@ -485,30 +593,34 @@ impl StateStore {
             );
             let mut encoded: serde_json::Value = serde_json::from_slice(&encoded)
                 .with_context(|| format!("decoding solver state {}", path.display()))?;
-            if encoded.get("version").and_then(serde_json::Value::as_u64)
-                == Some(u64::from(PREVIOUS_STATE_VERSION))
-            {
+            let version = encoded
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            if version.is_some_and(|version| PREVIOUS_STATE_VERSIONS.contains(&version)) {
                 encoded["version"] = serde_json::Value::from(STATE_VERSION);
+                encoded["ethereum_signer_address"] =
+                    serde_json::Value::from(domain.ethereum_signer_address.clone());
+                encoded["trust_domain_sha256"] =
+                    serde_json::Value::from(domain.trust_domain_sha256.clone());
             }
             serde_json::from_value::<SolverState>(encoded)
                 .with_context(|| format!("decoding solver state {}", path.display()))?
         } else {
-            SolverState::new(chain_id, contract_address)
+            SolverState::new(domain)
         };
-        state.validate(chain_id, contract_address)?;
+        state.validate(domain)?;
         Ok(Self {
             path: path.to_path_buf(),
             _lock: lock,
-            domain_chain_id: chain_id,
-            domain_contract_address: contract_address.to_owned(),
+            domain: domain.clone(),
             state,
         })
     }
 
     /// Validate, fsync, and atomically replace the state file.
     pub fn save(&self) -> Result<()> {
-        self.state
-            .validate(self.domain_chain_id, &self.domain_contract_address)?;
+        self.state.validate(&self.domain)?;
         let parent = parent_directory(&self.path);
         let encoded = serde_json::to_vec_pretty(&self.state).context("encoding solver state")?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)
@@ -569,6 +681,13 @@ fn open_private(path: &Path) -> Result<File> {
 fn create_private_directory(path: &Path) -> Result<()> {
     fs::create_dir_all(path)
         .with_context(|| format!("creating state directory {}", path.display()))?;
+    let link_metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("reading state directory link metadata {}", path.display()))?;
+    ensure!(
+        !link_metadata.file_type().is_symlink(),
+        "state directory must not be a symlink: {}",
+        path.display()
+    );
     let metadata = fs::metadata(path)
         .with_context(|| format!("reading state directory {}", path.display()))?;
     ensure!(
@@ -628,6 +747,13 @@ fn is_hash(value: &str) -> bool {
     value.strip_prefix("0x").is_some_and(is_hash_without_prefix)
 }
 
+fn parse_hash(value: &str) -> Result<[u8; 32]> {
+    ensure!(is_hash(value), "malformed 0x-prefixed bytes32 value");
+    hex::decode(value.trim_start_matches("0x"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bytes32 value has the wrong length"))
+}
+
 fn is_hash_without_prefix(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -655,24 +781,92 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaymentPhase, SolverInstanceGuard, StateStore, parent_directory};
+    use super::{PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord, parent_directory};
+    use crate::config::StateDomain;
+    use alloy::{
+        consensus::{SignableTransaction as _, TxEip1559},
+        eips::eip2718::Encodable2718 as _,
+        primitives::{Address, Bytes, TxKind, U256, keccak256},
+        rpc::types::AccessList,
+        signers::{SignerSync as _, local::PrivateKeySigner},
+    };
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
     const CONTRACT: &str = "0x1111111111111111111111111111111111111111";
     const SWAP: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_SWAP: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const TX: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn signer() -> PrivateKeySigner {
+        format!("0x{}", "01".repeat(32)).parse().unwrap()
+    }
+
+    fn domain() -> StateDomain {
+        StateDomain {
+            chain_id: 1,
+            contract_address: CONTRACT.to_owned(),
+            ethereum_signer_address: format!("{:#x}", signer().address()),
+            trust_domain_sha256: "dd".repeat(32),
+        }
+    }
+
+    fn signed_transaction(swap_id: &str, bid: u64, nonce: u64) -> (String, String) {
+        let signer = signer();
+        let mut input = keccak256("placeBid(bytes32,uint64)").as_slice()[..4].to_vec();
+        input.extend_from_slice(&hex::decode(swap_id.trim_start_matches("0x")).unwrap());
+        input.extend_from_slice(&[0; 24]);
+        input.extend_from_slice(&bid.to_be_bytes());
+        let transaction = TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit: 200_000,
+            max_fee_per_gas: 2,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(CONTRACT.parse::<Address>().unwrap()),
+            value: U256::from(1),
+            access_list: AccessList::default(),
+            input: Bytes::from(input),
+        };
+        let signature = signer
+            .sign_hash_sync(&transaction.signature_hash())
+            .unwrap();
+        let signed = transaction.into_signed(signature);
+        let mut raw = Vec::new();
+        signed.encode_2718(&mut raw);
+        (
+            format!("{:#x}", keccak256(&raw)),
+            format!("0x{}", hex::encode(raw)),
+        )
+    }
+
+    fn populate_bid(record: &mut SwapRecord, nonce: u64) {
+        populate_bid_for(record, SWAP, 42, nonce);
+    }
+
+    fn populate_bid_for(record: &mut SwapRecord, swap_id: &str, bid: u64, nonce: u64) {
+        let (hash, raw) = signed_transaction(swap_id, bid, nonce);
+        record.bid_xmr_amount = Some(bid);
+        record.intent_recipient_address = Some("A".repeat(95));
+        record.intent_eth_principal_wei = Some("1000".into());
+        record.intent_min_payment_height = Some(1);
+        record.intent_randomx_difficulty = Some(1);
+        record.intent_auction_end_timestamp = Some(10);
+        record.intent_deadline_timestamp = Some(20);
+        record.bid_transaction_hash = Some(hash);
+        record.bid_raw_transaction = Some(raw);
+    }
 
     #[test]
     fn discovery_metadata_and_runner_lock_are_durable() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         {
-            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            let mut store = StateStore::open(&path, &domain()).unwrap();
             store.state.observe_intent(SWAP, 100, TX, 1_000).unwrap();
             store.state.last_scanned_intent_block = Some(100);
             store.save().unwrap();
         }
-        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record(SWAP).unwrap().unwrap();
         assert_eq!(record.intent_created_block_number, Some(100));
         assert_eq!(record.intent_created_block_hash.as_deref(), Some(TX));
@@ -691,7 +885,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         {
-            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            let mut store = StateStore::open(&path, &domain()).unwrap();
             store.state.record_mut(SWAP).unwrap();
             store.save().unwrap();
         }
@@ -701,15 +895,24 @@ mod tests {
         encoded
             .as_object_mut()
             .unwrap()
+            .remove("ethereum_signer_address");
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("trust_domain_sha256");
+        encoded
+            .as_object_mut()
+            .unwrap()
             .remove("last_scanned_intent_block");
         let record = encoded["swaps"][SWAP].as_object_mut().unwrap();
         record.remove("intent_created_block_number");
         record.remove("intent_created_block_hash");
         record.remove("intent_created_timestamp");
+        record.remove("recovery_required");
         fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
 
-        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
-        assert_eq!(store.state.version, 5);
+        let store = StateStore::open(&path, &domain()).unwrap();
+        assert_eq!(store.state.version, 6);
         assert!(store.state.record(SWAP).unwrap().is_some());
     }
 
@@ -718,21 +921,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         {
-            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            let mut store = StateStore::open(&path, &domain()).unwrap();
             let record = store.state.record_mut(SWAP).unwrap();
-            record.bid_xmr_amount = Some(42);
-            record.intent_recipient_address = Some("A".repeat(95));
-            record.intent_eth_principal_wei = Some("1000".into());
-            record.intent_min_payment_height = Some(1);
-            record.intent_randomx_difficulty = Some(1);
-            record.intent_auction_end_timestamp = Some(10);
-            record.intent_deadline_timestamp = Some(20);
-            record.bid_transaction_hash = Some(TX.into());
-            record.bid_raw_transaction = Some("0x02".into());
+            populate_bid(record, 0);
             record.advance(PaymentPhase::BidBroadcast).unwrap();
             store.save().unwrap();
         }
-        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let store = StateStore::open(&path, &domain()).unwrap();
         assert_eq!(
             store.state.record(SWAP).unwrap().unwrap().phase,
             PaymentPhase::BidBroadcast
@@ -745,13 +940,12 @@ mod tests {
     fn rejects_domain_mismatch_and_phase_regression() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
-        StateStore::open(&path, 1, CONTRACT)
-            .unwrap()
-            .save()
-            .unwrap();
-        assert!(StateStore::open(&path, 2, CONTRACT).is_err());
+        StateStore::open(&path, &domain()).unwrap().save().unwrap();
+        let mut wrong_domain = domain();
+        wrong_domain.chain_id = 2;
+        assert!(StateStore::open(&path, &wrong_domain).is_err());
 
-        let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let mut store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record_mut(SWAP).unwrap();
         record.phase = PaymentPhase::Awarded;
         assert!(record.advance(PaymentPhase::BidConfirmed).is_err());
@@ -761,17 +955,9 @@ mod tests {
     fn awarded_state_requires_a_canonical_block_anchor() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
-        let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let mut store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record_mut(SWAP).unwrap();
-        record.bid_xmr_amount = Some(42);
-        record.intent_recipient_address = Some("A".repeat(95));
-        record.intent_eth_principal_wei = Some("1000".into());
-        record.intent_min_payment_height = Some(1);
-        record.intent_randomx_difficulty = Some(1);
-        record.intent_auction_end_timestamp = Some(10);
-        record.intent_deadline_timestamp = Some(20);
-        record.bid_transaction_hash = Some(TX.into());
-        record.bid_raw_transaction = Some("0x02".into());
+        populate_bid(record, 0);
         record.phase = PaymentPhase::Awarded;
         record.award_confirmation_block = Some(11);
         assert!(store.save().is_err());
@@ -786,17 +972,9 @@ mod tests {
     fn payment_state_requires_raw_bytes_and_relay_tip() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
-        let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let mut store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record_mut(SWAP).unwrap();
-        record.bid_xmr_amount = Some(42);
-        record.intent_recipient_address = Some("A".repeat(95));
-        record.intent_eth_principal_wei = Some("1000".into());
-        record.intent_min_payment_height = Some(1);
-        record.intent_randomx_difficulty = Some(1);
-        record.intent_auction_end_timestamp = Some(10);
-        record.intent_deadline_timestamp = Some(20);
-        record.bid_transaction_hash = Some(TX.into());
-        record.bid_raw_transaction = Some("0x02".into());
+        populate_bid(record, 0);
         record.award_anchor_block_number = Some(10);
         record.award_anchor_block_hash = Some(TX.into());
         record.award_confirmation_block = Some(11);
@@ -819,17 +997,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         {
-            let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+            let mut store = StateStore::open(&path, &domain()).unwrap();
             let record = store.state.record_mut(SWAP).unwrap();
-            record.bid_xmr_amount = Some(42);
-            record.intent_recipient_address = Some("A".repeat(95));
-            record.intent_eth_principal_wei = Some("1000".into());
-            record.intent_min_payment_height = Some(1);
-            record.intent_randomx_difficulty = Some(1);
-            record.intent_auction_end_timestamp = Some(10);
-            record.intent_deadline_timestamp = Some(20);
-            record.bid_transaction_hash = Some(TX.into());
-            record.bid_raw_transaction = Some("0x02".into());
+            populate_bid(record, 0);
             record.award_anchor_block_number = Some(10);
             record.award_anchor_block_hash = Some(TX.into());
             record.award_confirmation_block = Some(11);
@@ -837,7 +1007,7 @@ mod tests {
             store.save().unwrap();
         }
 
-        let store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record(SWAP).unwrap().unwrap();
         assert_eq!(record.phase, PaymentPhase::PaymentPreparing);
         assert!(record.payment_txid.is_none());
@@ -849,26 +1019,67 @@ mod tests {
     fn rejects_world_readable_existing_state() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
-        StateStore::open(&path, 1, CONTRACT)
-            .unwrap()
-            .save()
-            .unwrap();
+        StateStore::open(&path, &domain()).unwrap().save().unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(StateStore::open(&path, 1, CONTRACT).is_err());
+        assert!(StateStore::open(&path, &domain()).is_err());
     }
 
     #[test]
     fn rejects_duplicate_payment_ids_across_swaps() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
-        let mut store = StateStore::open(&path, 1, CONTRACT).unwrap();
+        let mut store = StateStore::open(&path, &domain()).unwrap();
         store.state.record_mut(SWAP).unwrap().payment_txid = Some(TX.into());
+        store.state.record_mut(OTHER_SWAP).unwrap().payment_txid =
+            Some(TX.to_ascii_uppercase().replacen("0X", "0x", 1));
+        assert!(store.save().is_err());
+    }
+
+    #[test]
+    fn raw_transactions_are_bound_to_calldata_and_contiguous_nonces() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        let record = store.state.record_mut(SWAP).unwrap();
+        populate_bid_for(record, OTHER_SWAP, 42, 5);
+        record.phase = PaymentPhase::BidBroadcast;
+        assert!(store.save().is_err());
+
+        let record = store.state.record_mut(SWAP).unwrap();
+        populate_bid(record, 5);
+        let record = store.state.record_mut(OTHER_SWAP).unwrap();
+        populate_bid_for(record, OTHER_SWAP, 43, 7);
+        record.phase = PaymentPhase::BidBroadcast;
+        assert!(store.save().is_err());
+
+        let record = store.state.record_mut(OTHER_SWAP).unwrap();
+        populate_bid_for(record, OTHER_SWAP, 43, 6);
+        store.save().unwrap();
+    }
+
+    #[test]
+    fn recovery_hold_is_only_valid_for_live_commitments_and_clears_at_terminal_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        store.state.record_mut(SWAP).unwrap().recovery_required = true;
+        assert!(store.save().is_err());
+
+        let record = store.state.record_mut(SWAP).unwrap();
+        populate_bid(record, 0);
+        record.phase = PaymentPhase::BidBroadcast;
+        record.recovery_required = true;
+        store.save().unwrap();
+        assert!(store.state.recovery_required());
+
         store
             .state
-            .record_mut("0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+            .record_mut(SWAP)
             .unwrap()
-            .payment_txid = Some(TX.to_ascii_uppercase().replacen("0X", "0x", 1));
-        assert!(store.save().is_err());
+            .advance(PaymentPhase::Expired)
+            .unwrap();
+        store.save().unwrap();
+        assert!(!store.state.recovery_required());
     }
 
     #[test]

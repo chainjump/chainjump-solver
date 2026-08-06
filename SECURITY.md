@@ -17,7 +17,10 @@ lifetime lock rejects a second autonomous runner sharing the file, while short s
 serialize durable updates and signer nonce allocation.
 
 - EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
-  identical raw envelope and verifies its local hash.
+  identical raw envelope. State validation recovers the signer and rejects a wrong chain,
+  contract, swap/payment calldata binding, hash, duplicate nonce, or nonce gap. The first raw
+  transaction may start at the dedicated account's live pending nonce; later unexplained external
+  nonce advances stop signing.
 - Auction finality is bound to the exact number and hash of an auction-closed canonical block. Its
   configured confirmation depth and live award are rechecked immediately before Monero relay, so a
   deep EVM reorganization fails before the irreversible payment.
@@ -42,11 +45,24 @@ serialize durable updates and signer nonce allocation.
   and each provider-local ETH/XMR ratio must remain within 10% of the ratio implied by those TWAPs.
   Pricing is an off-chain pre-bid input, not part of the settlement proof.
 
+Before a new bid, the runner also checks the exact SP1 requester key, reviewed ELF/vkey, program
+registration, live request quote/caps, and requester balance. It pins the signer, wallet/account,
+requester, confirmation depth, proof-request parameters, and reviewed artifacts into a durable
+trust-domain digest. A different key, open wallet, or recovery-critical configuration cannot be
+silently adopted by an existing state file.
+
 The pricing circuit breaker applies only while a swap is `observed`. It may safely refuse discovery,
 pricing, preflight, or a new bid before any raw bid is signed. It must never gate recovery from
 `bid_broadcast` or any later phase. At that point a bid may already be public and awarded, so award
 resolution, payment, witness construction, proof submission/recovery, and settlement remain live
 even during a total pricing outage.
+
+Any error after `bid_broadcast` sets a durable recovery hold. The hold disables new bids globally,
+does not stop committed workers, is re-armed after a restart, and clears automatically when recovery
+makes progress. State corruption/trust-domain mismatch and worker panic are process-fatal because
+continuing around either would make internal invariants unknowable. Ordinary dependency failure is
+not process-fatal after commitment: the runner retries it because stopping proof or settlement can
+lose XMR and bond.
 
 Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
 deliberately; changing fee fields changes the signed transaction hash and must be recorded as an
@@ -55,9 +71,11 @@ audited recovery.
 ## Secrets and RPC isolation
 
 Ethereum and prover private keys and the wallet RPC password are loaded only from owner-only regular
-files. They are not accepted as command-line arguments, URLs, or TOML values. Plain HTTP is accepted
-only on loopback for Ethereum, Monero daemon/wallet, and prover endpoints; every remote endpoint must
-use HTTPS. HTTP Basic and Digest challenges are supported without placing credentials in URLs.
+files. They are not accepted as command-line arguments, URLs, or TOML values. The wallet RPC must be
+authenticated and loopback-only. Plain HTTP is accepted only on loopback for other sensitive RPCs;
+every remote Ethereum, Monero daemon, rebroadcast, and prover endpoint must use HTTPS. HTTP Basic
+and Digest challenges are supported without placing credentials in URLs. Integrity providers must
+use distinct hosts; two paths or API keys on one provider host do not count as independence.
 
 The prover requester key must be dedicated to this solver and state file. Automatic interrupted
 submission recovery treats its nonce and filtered request history as one serialized request domain;
@@ -91,6 +109,10 @@ bid:
 - SP1 v6.1.0 Groth16 route selector;
 - exact configured bond, auction duration, and settlement-window bounds; and
 - the reviewed minimum refund-gas behavior.
+
+It also asks the official wallet for `get_address` and `get_height`: the configured account's index
+zero address must exactly match `expected_primary_address`, and the wallet height must lie within
+the synchronized trusted-daemon range before bid, preparation, or relay.
 
 The configured runtime hash must come from the post-deployment verification record because Solidity
 immutables alter runtime bytes. If the protocol source, guest ELF, vkey, compiler, verifier route,

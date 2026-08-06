@@ -14,8 +14,8 @@ use crate::{
     ethereum::{ChainjumpContract, ConfirmedReceipt, SignedTransaction},
     monero::{WitnessBuilder, transaction_blob_id},
     preflight::{
-        PreflightReport, daemon_tip_quorum, ensure_minimum_payment_height_is_relayable, preflight,
-        preflight_with_quote,
+        PreflightReport, daemon_tip_quorum, ensure_minimum_payment_height_is_relayable,
+        ensure_wallet_ready, preflight, preflight_with_quote,
     },
     pricing::{FiatQuote, PriceOracle},
     rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
@@ -26,12 +26,17 @@ use crate::{
 #[error("solver did not win the auction")]
 pub(crate) struct AuctionNotAwarded;
 
+#[derive(Debug, thiserror::Error)]
+#[error("auction has not ended at the common Ethereum provider height")]
+pub(crate) struct AuctionPending;
+
 /// Non-secret status suitable for terminal/monitoring output.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwapStatus {
     pub swap_id: String,
     pub phase: PaymentPhase,
+    pub recovery_required: bool,
     pub bid_xmr_amount: Option<u64>,
     pub bid_transaction_hash: Option<String>,
     pub payment_txid: Option<String>,
@@ -98,6 +103,10 @@ async fn place_bid_inner(
             .map_or(PaymentPhase::Observed, |record| record.phase)
     };
     let fresh = if existing_phase == PaymentPhase::Observed {
+        #[cfg(feature = "network-prover")]
+        if supplied_quote.is_none() {
+            crate::prover::ensure_prebid_ready(config).await?;
+        }
         let fiat_quote = match supplied_quote {
             Some(quote) => quote.clone(),
             None => PriceOracle::new(&config.pricing)?.quote().await?,
@@ -172,6 +181,10 @@ async fn place_bid_inner(
             );
             transaction
         } else {
+            ensure!(
+                !store.state.recovery_required(),
+                "new bids are disabled while a committed swap requires recovery"
+            );
             let (report, live, bond, fiat_quote) =
                 fresh.context("new bid lost its preflight context")?;
             let current = contract.live_swap(swap_id).await?;
@@ -259,10 +272,9 @@ pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
     }
     let first = contract.latest_clock().await?;
     let anchor = contract.block_clock(first.number).await?;
-    ensure!(
-        anchor.timestamp >= auction_end,
-        "auction has not ended at the common Ethereum provider height"
-    );
+    if anchor.timestamp < auction_end {
+        return Err(AuctionPending.into());
+    }
     let anchor_number = anchor.number;
     let anchor_hash = anchor.hash;
     let confirmation_block = contract
@@ -339,7 +351,8 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
         live.best_solver == contract.signer_address()?,
         "solver is no longer the winner"
     );
-    let (current_monero_tip, _, _) = daemon_tip_quorum(config, &daemons).await?;
+    let (current_monero_tip, highest_monero_tip, _) = daemon_tip_quorum(config, &daemons).await?;
+    ensure_wallet_ready(config, &wallet, current_monero_tip, highest_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
     let amount = live.best_xmr_amount;
     let address =
@@ -449,7 +462,8 @@ pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String>
         live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
         "live award amount differs from the prepared payment"
     );
-    let (current_monero_tip, _, _) = daemon_tip_quorum(config, &daemons).await?;
+    let (current_monero_tip, highest_monero_tip, _) = daemon_tip_quorum(config, &daemons).await?;
+    ensure_wallet_ready(config, &wallet, current_monero_tip, highest_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
     // Re-read the EVM binding state after the Monero quorum call and at the
     // irreversible boundary so a reorganization cannot cause payment under an
@@ -533,6 +547,8 @@ pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String>
 pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
     let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
     let (daemons, wallet) = monero_clients(config)?;
+    let (lowest_tip, highest_tip, _) = daemon_tip_quorum(config, &daemons).await?;
+    ensure_wallet_ready(config, &wallet, lowest_tip, highest_tip).await?;
     let key = format_bytes32(swap_id);
     let record = {
         let store = open_state(config)?;
@@ -869,16 +885,13 @@ pub async fn settle(config: &Config, swap_id: [u8; 32]) -> Result<ConfirmedRecei
 }
 
 pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
-    let store = StateStore::open(
-        &config.storage.state_file,
-        config.ethereum.chain_id,
-        &config.ethereum.contract_address,
-    )?;
+    let store = open_state(config)?;
     let key = format_bytes32(swap_id);
     let record = store.state.record(&key)?.cloned().unwrap_or_default();
     Ok(SwapStatus {
         swap_id: key,
         phase: record.phase,
+        recovery_required: record.recovery_required,
         bid_xmr_amount: record.bid_xmr_amount,
         bid_transaction_hash: record.bid_transaction_hash,
         payment_txid: record.payment_txid,
@@ -915,11 +928,7 @@ pub fn monero_clients(config: &Config) -> Result<(Vec<MoneroDaemon>, MoneroWalle
 }
 
 fn open_state(config: &Config) -> Result<StateStore> {
-    StateStore::open(
-        &config.storage.state_file,
-        config.ethereum.chain_id,
-        &config.ethereum.contract_address,
-    )
+    StateStore::open(&config.storage.state_file, &config.state_domain())
 }
 
 fn ensure_aggregate_capacity(
@@ -992,7 +1001,7 @@ fn ensure_aggregate_capacity(
     Ok(())
 }
 
-fn next_local_evm_nonce(state: &crate::state::SolverState) -> Result<u64> {
+fn next_local_evm_nonce(state: &crate::state::SolverState) -> Result<Option<u64>> {
     let mut highest = None;
     for record in state.swaps.values() {
         for raw in [
@@ -1007,8 +1016,11 @@ fn next_local_evm_nonce(state: &crate::state::SolverState) -> Result<u64> {
         }
     }
     match highest {
-        Some(nonce) => nonce.checked_add(1).context("local EVM nonce overflow"),
-        None => Ok(0),
+        Some(nonce) => nonce
+            .checked_add(1)
+            .map(Some)
+            .context("local EVM nonce overflow"),
+        None => Ok(None),
     }
 }
 
@@ -1286,14 +1298,12 @@ mod tests {
     };
     use alloy::primitives::U256;
 
-    const CONTRACT: &str = "0x1111111111111111111111111111111111111111";
-
     #[test]
     fn aggregate_capacity_reserves_other_unrelayed_swaps() {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let mut store =
-            StateStore::open(&directory.path().join("state.json"), 1, CONTRACT).unwrap();
+            StateStore::open(&directory.path().join("state.json"), &config.state_domain()).unwrap();
         let other = store
             .state
             .record_mut(&format!("0x{}", "22".repeat(32)))

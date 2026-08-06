@@ -15,6 +15,7 @@ network-prover = ["dep:rustls", "dep:sp1-sdk"]
 [dependencies]
 alloy = { version = "=2.3.0", default-features = false, features = [
     "contract",
+    "k256",
     "providers",
     "reqwest-rustls-tls",
     "rpc-types",

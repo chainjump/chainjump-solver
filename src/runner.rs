@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,12 +13,12 @@ use tokio::{sync::Mutex, task::JoinSet, time::sleep};
 use crate::{
     Config,
     ethereum::ChainjumpContract,
-    pricing::PriceOracle,
-    prover::advance_proof,
+    pricing::{FiatQuote, PriceOracle},
+    prover::{advance_proof, ensure_prebid_ready},
     state::{PaymentPhase, SolverInstanceGuard, StateStore},
     workflow::{
-        AuctionNotAwarded, build_witness, confirm_award, confirm_payment, place_bid,
-        place_bid_with_quote, prepare_payment, relay_payment, settle, status,
+        AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
+        place_bid, place_bid_with_quote, prepare_payment, relay_payment, settle, status,
     },
 };
 
@@ -29,6 +29,47 @@ struct ArtifactPaths {
     witness: PathBuf,
     sdk_proof: PathBuf,
     evm_proof: PathBuf,
+}
+
+/// Shared fail-closed gate for all new exposure. Successful prover readiness
+/// is cached only for one short pricing interval; failed checks are never
+/// cached. Existing commitments do not pass through this gate.
+struct BidAdmission {
+    price_oracle: Mutex<Option<PriceOracle>>,
+    prover_ready_until: Mutex<Option<Instant>>,
+}
+
+impl BidAdmission {
+    fn new() -> Self {
+        Self {
+            price_oracle: Mutex::new(None),
+            prover_ready_until: Mutex::new(None),
+        }
+    }
+
+    async fn quote(&self, config: &Config) -> Result<FiatQuote> {
+        ensure_bid_admission_open(config)?;
+        {
+            let mut ready_until = self.prover_ready_until.lock().await;
+            let now = Instant::now();
+            if !ready_until.is_some_and(|deadline| deadline > now) {
+                ensure_prebid_ready(config).await?;
+                *ready_until =
+                    Instant::now().checked_add(Duration::from_secs(config.pricing.poll_seconds));
+            }
+        }
+        ensure_bid_admission_open(config)?;
+        let oracle = {
+            let mut oracle = self.price_oracle.lock().await;
+            if oracle.is_none() {
+                *oracle = Some(PriceOracle::new(&config.pricing)?);
+            }
+            oracle.as_ref().expect("price oracle initialized").clone()
+        };
+        let quote = oracle.quote().await?;
+        ensure_bid_admission_open(config)?;
+        Ok(quote)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,11 +91,12 @@ enum NextAction {
 /// Ctrl-C stops the process; every external commitment remains resumable.
 pub async fn run(config: &Config) -> Result<()> {
     let _instance = SolverInstanceGuard::acquire(&config.storage.state_file)?;
+    arm_recovery_after_restart(config)?;
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
     let wallet_gate = Arc::new(Mutex::new(()));
-    let price_oracle = Arc::new(PriceOracle::new(&config.pricing)?);
+    let bid_admission = Arc::new(BidAdmission::new());
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let poll = Duration::from_secs(config.pricing.poll_seconds);
 
@@ -66,7 +108,7 @@ pub async fn run(config: &Config) -> Result<()> {
             if running.insert(swap_id) {
                 let worker_config = config.clone();
                 let worker_wallet_gate = Arc::clone(&wallet_gate);
-                let worker_price_oracle = Arc::clone(&price_oracle);
+                let worker_bid_admission = Arc::clone(&bid_admission);
                 let task = workers.spawn(async move {
                     (
                         swap_id,
@@ -74,7 +116,7 @@ pub async fn run(config: &Config) -> Result<()> {
                             &worker_config,
                             swap_id,
                             &worker_wallet_gate,
-                            &worker_price_oracle,
+                            &worker_bid_admission,
                         )
                         .await,
                     )
@@ -99,13 +141,22 @@ pub async fn run(config: &Config) -> Result<()> {
                         Ok((task_id, (swap_id, Err(error)))) => {
                             task_swaps.remove(&task_id);
                             running.remove(&swap_id);
-                            eprintln!("swap {} worker stopped: {error:#}; restarting", format_swap_id(swap_id));
+                            let _ = set_recovery_required(config, swap_id, true);
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
+                            return Err(error).with_context(|| format!(
+                                "swap {} worker stopped unexpectedly",
+                                format_swap_id(swap_id)
+                            ));
                         }
                         Err(error) => {
                             if let Some(swap_id) = task_swaps.remove(&error.id()) {
                                 running.remove(&swap_id);
+                                let _ = set_recovery_required(config, swap_id, true);
                             }
-                            eprintln!("swap worker join failed: {error}; restarting active swap");
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
+                            return Err(error).context("swap worker panicked or was cancelled");
                         }
                     }
                 }
@@ -206,7 +257,7 @@ async fn run_swap(
     config: &Config,
     swap_id: [u8; 32],
     wallet_gate: &Mutex<()>,
-    price_oracle: &PriceOracle,
+    bid_admission: &BidAdmission,
 ) -> Result<()> {
     let artifacts = ArtifactPaths::new(config, swap_id);
     let retry_delay = Duration::from_secs(config.pricing.poll_seconds);
@@ -214,17 +265,7 @@ async fn run_swap(
     let mut last_error = None;
 
     loop {
-        let current = match status(config, swap_id) {
-            Ok(current) => current,
-            Err(error) => {
-                eprintln!(
-                    "swap {} cannot read durable state: {error:#}; retrying",
-                    format_swap_id(swap_id)
-                );
-                sleep(retry_delay).await;
-                continue;
-            }
-        };
+        let current = status(config, swap_id)?;
         if last_phase != Some(current.phase) {
             eprintln!(
                 "swap {} phase: {:?}",
@@ -237,7 +278,7 @@ async fn run_swap(
 
         let operation = match next_action(current.phase) {
             NextAction::DetermineBid => {
-                determine_and_place_bid(config, price_oracle, swap_id).await
+                determine_and_place_bid(config, bid_admission, swap_id).await
             }
             NextAction::ResumeBid => match current.bid_xmr_amount {
                 Some(bid) => place_bid(config, swap_id, bid).await.map(|_| ()),
@@ -274,9 +315,16 @@ async fn run_swap(
                 mark_expired(config, swap_id)?;
                 continue;
             }
-            let phase = status(config, swap_id)
-                .map(|status| status.phase)
-                .unwrap_or(current.phase);
+            if error.downcast_ref::<AuctionPending>().is_some() {
+                sleep(retry_delay).await;
+                continue;
+            }
+            let phase = status(config, swap_id)?.phase;
+            if phase >= PaymentPhase::BidBroadcast
+                && !matches!(phase, PaymentPhase::Settled | PaymentPhase::Expired)
+            {
+                set_recovery_required(config, swap_id, true)?;
+            }
             if phase == PaymentPhase::Observed {
                 match expire_observed_if_closed(config, swap_id).await {
                     Ok(true) => continue,
@@ -297,13 +345,15 @@ async fn run_swap(
                 last_error = Some(rendered);
             }
             sleep(retry_delay).await;
+        } else {
+            set_recovery_required(config, swap_id, false)?;
         }
     }
 }
 
 async fn determine_and_place_bid(
     config: &Config,
-    price_oracle: &PriceOracle,
+    bid_admission: &BidAdmission,
     swap_id: [u8; 32],
 ) -> Result<()> {
     let contract = ChainjumpContract::connect(&config.ethereum, false).await?;
@@ -315,7 +365,7 @@ async fn determine_and_place_bid(
         mark_expired(config, swap_id)?;
         return Ok(());
     }
-    let quote = price_oracle.quote().await?;
+    let quote = bid_admission.quote(config).await?;
     let bid = quote.bid_xmr_atomic(live.eth_principal)?;
     ensure!(
         bid > live.best_xmr_amount,
@@ -402,12 +452,49 @@ fn mark_expired(config: &Config, swap_id: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
+fn ensure_bid_admission_open(config: &Config) -> Result<()> {
+    let store = open_state(config)?;
+    ensure!(
+        !store.state.recovery_required(),
+        "new bids are disabled while a committed swap requires recovery"
+    );
+    Ok(())
+}
+
+fn arm_recovery_after_restart(config: &Config) -> Result<()> {
+    let mut store = open_state(config)?;
+    let mut changed = false;
+    for record in store.state.swaps.values_mut() {
+        if record.phase >= PaymentPhase::BidBroadcast
+            && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+            && !record.recovery_required
+        {
+            record.recovery_required = true;
+            changed = true;
+        }
+    }
+    if changed {
+        store.save()?;
+    }
+    Ok(())
+}
+
+fn set_recovery_required(config: &Config, swap_id: [u8; 32], required: bool) -> Result<()> {
+    let mut store = open_state(config)?;
+    let key = format_swap_id(swap_id);
+    let record = store.state.record_mut(&key)?;
+    let permitted = record.phase >= PaymentPhase::BidBroadcast
+        && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired);
+    let next = required && permitted;
+    if record.recovery_required != next {
+        record.recovery_required = next;
+        store.save()?;
+    }
+    Ok(())
+}
+
 fn open_state(config: &Config) -> Result<StateStore> {
-    StateStore::open(
-        &config.storage.state_file,
-        config.ethereum.chain_id,
-        &config.ethereum.contract_address,
-    )
+    StateStore::open(&config.storage.state_file, &config.state_domain())
 }
 
 impl ArtifactPaths {

@@ -114,7 +114,7 @@ pub async fn advance_proof(
 /// Read-only account and request-cap check.
 pub async fn account(config: &Config) -> Result<NetworkQuote> {
     install_crypto_provider();
-    let signer = read_network_signer(&config.proof.requester_key_file)?;
+    let signer = read_network_signer(config)?;
     let requester = format!("{:#x}", signer.address());
     let client = NetworkClient::new(
         signer,
@@ -122,6 +122,34 @@ pub async fn account(config: &Config) -> Result<NetworkQuote> {
         NetworkMode::Mainnet,
     );
     query_quote(config, &client, requester).await
+}
+
+/// Verify the complete paid-prover trust path before accepting new swap risk.
+/// This is deliberately read/idempotent-only from the solver's perspective:
+/// program registration is safe to repeat and no proof request is created.
+pub(crate) async fn ensure_prebid_ready(config: &Config) -> Result<NetworkQuote> {
+    install_crypto_provider();
+    let elf = load_approved_elf(&config.proof.elf_path)?;
+    let signer = read_network_signer(config)?;
+    let requester = signer.address();
+    let client = NetworkClient::new(
+        signer.clone(),
+        config.proof.network_rpc_url.as_str(),
+        NetworkMode::Mainnet,
+    );
+    let prover = NetworkProver::new(
+        signer,
+        config.proof.network_rpc_url.as_str(),
+        NetworkMode::Mainnet,
+    )
+    .await;
+    let proving_key = prover
+        .setup(Elf::from(elf))
+        .await
+        .context("setting up reviewed Chainjump ELF during bid admission")?;
+    ensure_approved_vkey(&proving_key.verifying_key().bytes32())?;
+    ensure_program_registered_parts(&prover, &proving_key, &client).await?;
+    query_quote(config, &client, format!("{requester:#x}")).await
 }
 
 /// Submit a paid request from `witness_built`. The requester nonce and start time are
@@ -269,13 +297,17 @@ fn submission_recovery_action(
 }
 
 async fn ensure_program_registered(context: &NetworkProofContext) -> Result<()> {
+    ensure_program_registered_parts(&context.prover, &context.proving_key, &context.client).await
+}
+
+async fn ensure_program_registered_parts(
+    prover: &NetworkProver,
+    proving_key: &sp1_sdk::SP1ProvingKey,
+    client: &NetworkClient,
+) -> Result<()> {
     let expected = B256::from_str(CHAINJUMP_PROGRAM_VKEY)?;
-    let registered = context
-        .prover
-        .register_program(
-            context.proving_key.verifying_key(),
-            context.proving_key.elf(),
-        )
+    let registered = prover
+        .register_program(proving_key.verifying_key(), proving_key.elf())
         .await
         .context("registering the reviewed Chainjump program")?;
     ensure!(
@@ -283,8 +315,7 @@ async fn ensure_program_registered(context: &NetworkProofContext) -> Result<()> 
         "SP1 registered an unexpected program vkey"
     );
     ensure!(
-        context
-            .client
+        client
             .get_program(expected)
             .await
             .context("confirming reviewed Chainjump program registration")?
@@ -297,7 +328,7 @@ async fn ensure_program_registered(context: &NetworkProofContext) -> Result<()> 
 async fn network_proof_context(config: &Config, swap_id: [u8; 32]) -> Result<NetworkProofContext> {
     let job = load_job(config, swap_id, PaymentPhase::WitnessBuilt)?;
     let elf = load_approved_elf(&config.proof.elf_path)?;
-    let signer = read_network_signer(&config.proof.requester_key_file)?;
+    let signer = read_network_signer(config)?;
     let requester = signer.address();
     let client = NetworkClient::new(
         signer.clone(),
@@ -540,7 +571,7 @@ pub async fn resume(
         .context("parsing proof request ID")?
     };
     let elf = load_approved_elf(&config.proof.elf_path)?;
-    let signer = read_network_signer(&config.proof.requester_key_file)?;
+    let signer = read_network_signer(config)?;
     let prover = NetworkProver::new(
         signer,
         config.proof.network_rpc_url.as_str(),
@@ -822,9 +853,16 @@ async fn query_quote(
     })
 }
 
-fn read_network_signer(path: &Path) -> Result<NetworkSigner> {
-    let key = read_secret_file(path)?;
-    NetworkSigner::local(key.trim()).context("parsing SP1 requester private key")
+fn read_network_signer(config: &Config) -> Result<NetworkSigner> {
+    let key = read_secret_file(&config.proof.requester_key_file)?;
+    let signer = NetworkSigner::local(key.trim()).context("parsing SP1 requester private key")?;
+    let expected = Address::from_str(&config.proof.expected_requester_address)
+        .context("parsing expected SP1 requester address")?;
+    ensure!(
+        signer.address() == expected,
+        "SP1 requester key does not match expected_requester_address"
+    );
+    Ok(signer)
 }
 
 fn load_approved_elf(path: &Path) -> Result<Vec<u8>> {
@@ -970,11 +1008,7 @@ fn set_owner_only(path: &Path) -> Result<()> {
 }
 
 fn open_state(config: &Config) -> Result<StateStore> {
-    StateStore::open(
-        &config.storage.state_file,
-        config.ethereum.chain_id,
-        &config.ethereum.contract_address,
-    )
+    StateStore::open(&config.storage.state_file, &config.state_domain())
 }
 
 fn parse_u64(value: &str, description: &str) -> Result<u64> {

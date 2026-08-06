@@ -7,10 +7,29 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use url::{Host, Url};
 use zeroize::Zeroizing;
+
+use crate::{
+    CHAINJUMP_ELF_SHA256, CHAINJUMP_PROGRAM_VKEY, CHAINJUMP_PROTOCOL_REVISION,
+    ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
+    monero::{AddressKind, validate_mainnet_address},
+};
+
+/// Static identities and recovery-critical policy which may never change while
+/// durable solver state exists. RPC endpoints and bid-exposure caps are omitted
+/// so operators can repair connectivity and tighten admission policy without
+/// rewriting recovery history.
+#[derive(Clone, Debug)]
+pub struct StateDomain {
+    pub chain_id: u64,
+    pub contract_address: String,
+    pub ethereum_signer_address: String,
+    pub trust_domain_sha256: String,
+}
 
 /// Top-level configuration. Unknown fields are rejected to prevent typo-driven
 /// weakening of policy.
@@ -43,6 +62,9 @@ pub struct EthereumConfig {
     pub expected_minimum_settlement_window_seconds: u32,
     pub expected_maximum_settlement_window_seconds: u32,
     pub signer_key_file: PathBuf,
+    /// Address derived from `signer_key_file`. Requiring both prevents a
+    /// replaced key file from silently creating a new signer domain.
+    pub expected_signer_address: String,
     pub confirmations: u64,
     pub expected_block_seconds: u64,
     pub bid_gas_limit: u64,
@@ -81,6 +103,8 @@ pub struct MoneroConfig {
     pub wallet_rpc_username: Option<String>,
     pub wallet_rpc_password_file: Option<PathBuf>,
     pub account_index: u32,
+    /// Primary address returned by the configured wallet for `account_index`.
+    pub expected_primary_address: String,
     #[serde(default)]
     pub subaddress_indices: Vec<u32>,
     pub transfer_priority: u32,
@@ -116,6 +140,8 @@ pub struct PolicyConfig {
 pub struct ProofConfig {
     pub elf_path: PathBuf,
     pub requester_key_file: PathBuf,
+    /// Address derived from `requester_key_file` and used for paid requests.
+    pub expected_requester_address: String,
     pub network_rpc_url: Url,
     pub cycle_limit: u64,
     pub pgu_limit: u64,
@@ -162,6 +188,10 @@ impl Config {
             ethereum_rpcs.len() == self.ethereum.secondary_rpc_urls.len() + 1,
             "primary and secondary Ethereum RPC URLs must be distinct"
         );
+        ensure_distinct_hosts(
+            std::iter::once(&self.ethereum.rpc_url).chain(self.ethereum.secondary_rpc_urls.iter()),
+            "Ethereum RPC providers",
+        )?;
         ensure!(
             (1..=4).contains(&self.ethereum.maximum_provider_block_skew),
             "maximum Ethereum provider block skew must be within 1..=4"
@@ -177,6 +207,10 @@ impl Config {
         ensure!(
             is_prefixed_hash(&self.ethereum.contract_code_keccak),
             "contract code Keccak must be a 0x-prefixed bytes32 value"
+        );
+        ensure!(
+            is_prefixed_address(&self.ethereum.expected_signer_address),
+            "expected Ethereum signer must be a nonzero 0x-prefixed address"
         );
         ensure!(
             self.ethereum.expected_bond_bps != 0,
@@ -267,6 +301,7 @@ impl Config {
             distinct_daemons.len() == self.monero.daemon_urls.len(),
             "Monero daemon URLs must be distinct"
         );
+        ensure_distinct_hosts(self.monero.daemon_urls.iter(), "Monero quorum daemons")?;
         ensure!(
             !self.monero.rebroadcast_daemon_urls.is_empty(),
             "at least one remote Monero rebroadcast daemon is required"
@@ -292,15 +327,36 @@ impl Config {
             "Monero rebroadcast daemons must be separate from trusted quorum daemons"
         );
         validate_sensitive_rpc_url(&self.monero.wallet_rpc_url, "Monero wallet RPC")?;
-        match (
-            self.monero.wallet_rpc_username.as_ref(),
-            self.monero.wallet_rpc_password_file.as_ref(),
-        ) {
-            (Some(_), Some(_)) | (None, None) => {}
-            _ => bail!(
-                "wallet RPC username and password file must either both be set or both absent"
-            ),
-        }
+        ensure!(
+            url_is_loopback(&self.monero.wallet_rpc_url)?,
+            "Monero wallet RPC must run on a loopback address"
+        );
+        ensure!(
+            self.monero.account_index == 0,
+            "production solver requires Monero account_index 0"
+        );
+        ensure!(
+            validate_mainnet_address(&self.monero.expected_primary_address)?
+                == AddressKind::Standard,
+            "expected Monero wallet primary address must be a mainnet standard address"
+        );
+        let username = self
+            .monero
+            .wallet_rpc_username
+            .as_deref()
+            .context("authenticated Monero wallet RPC username is required")?;
+        ensure!(
+            !username.is_empty()
+                && username.is_ascii()
+                && !username
+                    .bytes()
+                    .any(|byte| byte == b':' || byte.is_ascii_control()),
+            "Monero wallet RPC username is malformed"
+        );
+        ensure!(
+            self.monero.wallet_rpc_password_file.is_some(),
+            "authenticated Monero wallet RPC password file is required"
+        );
         ensure!(
             self.monero.expected_block_seconds != 0,
             "Monero expected block time must be nonzero"
@@ -366,6 +422,10 @@ impl Config {
 
         validate_sensitive_rpc_url(&self.proof.network_rpc_url, "SP1 network RPC")?;
         ensure!(
+            is_prefixed_address(&self.proof.expected_requester_address),
+            "expected SP1 requester must be a nonzero 0x-prefixed address"
+        );
+        ensure!(
             self.proof.cycle_limit != 0,
             "proof cycle limit must be nonzero"
         );
@@ -411,6 +471,75 @@ impl Config {
             "state file path must not be empty"
         );
         Ok(())
+    }
+
+    /// Construct the immutable state binding. Any change here makes an
+    /// existing state refuse to open instead of silently changing the wallet,
+    /// signer, prover, or reviewed program used to recover committed swaps.
+    pub fn state_domain(&self) -> StateDomain {
+        let contract_address = self.ethereum.contract_address.to_ascii_lowercase();
+        let ethereum_signer_address = self.ethereum.expected_signer_address.to_ascii_lowercase();
+        let requester_address = self.proof.expected_requester_address.to_ascii_lowercase();
+        let subaddresses = self
+            .monero
+            .subaddress_indices
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let binding = format!(
+            concat!(
+                "chainjump-solver-trust-domain-v1\n",
+                "chain_id={}\n",
+                "contract_address={}\n",
+                "contract_code_keccak={}\n",
+                "ethereum_confirmations={}\n",
+                "ethereum_signer={}\n",
+                "monero_wallet_primary={}\n",
+                "monero_account_index={}\n",
+                "monero_subaddresses={}\n",
+                "proof_requester={}\n",
+                "proof_cycle_limit={}\n",
+                "proof_pgu_limit={}\n",
+                "proof_request_timeout_seconds={}\n",
+                "proof_auction_timeout_seconds={}\n",
+                "proof_minimum_auction_period_seconds={}\n",
+                "proof_maximum_price_per_pgu_wei={}\n",
+                "proof_maximum_total_cost_wei={}\n",
+                "protocol_revision={}\n",
+                "elf_sha256={}\n",
+                "program_vkey={}\n",
+                "groth16_selector={}\n",
+                "sp1_gateway={}\n"
+            ),
+            self.ethereum.chain_id,
+            contract_address,
+            self.ethereum.contract_code_keccak.to_ascii_lowercase(),
+            self.ethereum.confirmations,
+            ethereum_signer_address,
+            self.monero.expected_primary_address,
+            self.monero.account_index,
+            subaddresses,
+            requester_address,
+            self.proof.cycle_limit,
+            self.proof.pgu_limit,
+            self.proof.request_timeout_seconds,
+            self.proof.auction_timeout_seconds,
+            self.proof.minimum_auction_period_seconds,
+            self.proof.maximum_price_per_pgu_wei,
+            self.proof.maximum_total_cost_wei,
+            CHAINJUMP_PROTOCOL_REVISION,
+            CHAINJUMP_ELF_SHA256,
+            CHAINJUMP_PROGRAM_VKEY.to_ascii_lowercase(),
+            hex::encode(SP1_GROTH16_SELECTOR),
+            ETHEREUM_SP1_GATEWAY.to_ascii_lowercase(),
+        );
+        StateDomain {
+            chain_id: self.ethereum.chain_id,
+            contract_address,
+            ethereum_signer_address,
+            trust_domain_sha256: hex::encode(Sha256::digest(binding.as_bytes())),
+        }
     }
 
     /// Read the optional wallet RPC password without retaining it in a normal
@@ -502,17 +631,44 @@ fn validate_sensitive_rpc_url(url: &Url, description: &str) -> Result<()> {
     if url.scheme() == "https" {
         return Ok(());
     }
-    let loopback = match url
-        .host()
-        .with_context(|| format!("{description} URL has no host"))?
-    {
-        Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
-        Host::Ipv4(address) => address.is_loopback(),
-        Host::Ipv6(address) => address.is_loopback(),
-    };
+    let loopback = url_is_loopback(url)?;
     ensure!(
         loopback,
         "unencrypted {description} is permitted only on a loopback address"
+    );
+    Ok(())
+}
+
+fn url_is_loopback(url: &Url) -> Result<bool> {
+    Ok(match url.host().context("RPC URL has no host")? {
+        Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    })
+}
+
+fn ensure_distinct_hosts<'a>(
+    urls: impl IntoIterator<Item = &'a Url>,
+    description: &str,
+) -> Result<()> {
+    let mut hosts = HashSet::new();
+    let mut loopback_hosts = 0usize;
+    for url in urls {
+        let host = url
+            .host_str()
+            .with_context(|| format!("{description} URL has no host"))?
+            .to_ascii_lowercase();
+        ensure!(
+            hosts.insert(host),
+            "{description} must use distinct hosts, not merely distinct URLs"
+        );
+        if url_is_loopback(url)? {
+            loopback_hosts += 1;
+        }
+    }
+    ensure!(
+        loopback_hosts <= 1,
+        "{description} may include at most one loopback endpoint"
     );
     Ok(())
 }
@@ -576,9 +732,7 @@ mod tests {
     fn permits_cleartext_only_for_loopback_rpcs() {
         let mut config = valid_config();
         config.ethereum.rpc_url = "http://127.0.0.1:8545".parse().unwrap();
-        config.monero.daemon_urls = [18081, 18082, 18083]
-            .map(|port| format!("http://127.0.0.1:{port}").parse().unwrap())
-            .to_vec();
+        config.monero.daemon_urls[0] = "http://127.0.0.1:18081".parse().unwrap();
         config.monero.wallet_rpc_url = "http://localhost:18084".parse().unwrap();
         config.proof.network_rpc_url = "http://[::1]:50051".parse().unwrap();
         config.validate().unwrap();
@@ -602,6 +756,12 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
+        config.ethereum.secondary_rpc_urls[0] = "https://ethereum.example.invalid/other-account"
+            .parse()
+            .unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
         config.ethereum.maximum_provider_block_skew = 0;
         assert!(config.validate().is_err());
     }
@@ -610,6 +770,17 @@ mod tests {
     fn rejects_duplicate_daemons_and_underreserved_timing() {
         let mut config = valid_config();
         config.monero.daemon_urls[1] = config.monero.daemon_urls[0].clone();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.daemon_urls[1] = "https://monero-a.example.invalid/another-path"
+            .parse()
+            .unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.daemon_urls[0] = "http://127.0.0.1:18081".parse().unwrap();
+        config.monero.daemon_urls[1] = "http://localhost:18082".parse().unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -623,6 +794,30 @@ mod tests {
         let mut config = valid_config();
         config.policy.minimum_seconds_before_payment = 1;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn wallet_rpc_is_local_authenticated_and_identity_bound() {
+        let mut config = valid_config();
+        config.monero.wallet_rpc_url = "https://wallet.example.invalid".parse().unwrap();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.wallet_rpc_username = None;
+        config.monero.wallet_rpc_password_file = None;
+        assert!(config.validate().is_err());
+
+        let config = valid_config();
+        let baseline = config.state_domain().trust_domain_sha256;
+        let mut changed = config.clone();
+        changed.monero.expected_primary_address =
+            "49dM7VAgZJZdZzVjHbdVtoWAWStdL1Z4sZ9q8eg92S3vTAV9sK4U4W5PNKFi9oTAMU1aHhFY7xseZBTNYpA65fAg7o6J1pV".to_owned();
+        assert_ne!(baseline, changed.state_domain().trust_domain_sha256);
+
+        let mut changed = config;
+        changed.proof.expected_requester_address =
+            "0x4444444444444444444444444444444444444444".to_owned();
+        assert_ne!(baseline, changed.state_domain().trust_domain_sha256);
     }
 
     #[test]

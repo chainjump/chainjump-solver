@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed on 2026-08-05 UTC. It is engineering
+This record covers offline and read-only validation performed through 2026-08-06 UTC. It is engineering
 evidence, not an independent audit and not a mainnet authorization. No Monero/Ethereum write and no
 SP1 proof generation or request occurred.
 
@@ -11,7 +11,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --locked`: 82 library tests and 1 integration test passed, including strict
+- `cargo test --locked`: 86 library tests and 1 integration test passed, including strict
   configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
   mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
   requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
@@ -34,8 +34,13 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   maps every durable phase to its automatic next action and fixes witness/proof paths from the swap
   ID. Proof recovery tests require an exact capped-request history match, adopt a discovered ID,
   wait after any unexplained requester nonce advance, and permit resubmission only after an
-  unchanged nonce and visibility grace period.
-- `cargo test --release --locked`: the same 82 library tests and integration fixture passed under
+  unchanged nonce and visibility grace period. Hardening regressions additionally require distinct
+  integrity-provider hosts, authenticated loopback wallet policy, official wallet identity/height
+  reads, trust-domain identity changes, signed EVM chain/signer/calldata/hash binding, contiguous
+  nonces, and phase-valid durable recovery holds. The TWAP fixture uses 60 equal-value candles,
+  confirming repeated low-volume prices are accepted while duplicate timestamps and missing
+  minutes are rejected.
+- `cargo test --release --locked`: the same 86 library tests and integration fixture passed under
   the optimized release profile.
 - `cargo check --all-features --locked` and
   `cargo check --release --all-targets --no-default-features --locked`: passed for both the normal

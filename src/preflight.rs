@@ -50,6 +50,8 @@ pub struct PreflightReport {
     pub viable_candidate_blocks: usize,
     pub qualification_probability_ppm: u32,
     pub wallet_unlocked_atomic: u64,
+    pub wallet_height: u64,
+    pub wallet_primary_address: String,
     pub bidder: String,
 }
 
@@ -114,6 +116,8 @@ pub(crate) async fn preflight_with_quote(
     validate_wallet_recipient(intent.local_address_kind, &wallet_validation)?;
 
     let (lowest_tip, highest_tip, network_difficulty) = daemon_tip_quorum(config, daemons).await?;
+    let (wallet_primary_address, wallet_height) =
+        ensure_wallet_ready(config, wallet, lowest_tip, highest_tip).await?;
     let strategy = validate_settlement_strategy(
         config,
         &swap,
@@ -194,6 +198,8 @@ pub(crate) async fn preflight_with_quote(
         viable_candidate_blocks: strategy.timing.candidate_blocks,
         qualification_probability_ppm: strategy.timing.probability_ppm,
         wallet_unlocked_atomic: wallet_balance.unlocked_balance,
+        wallet_height,
+        wallet_primary_address,
         bidder: format!("{bidder:#x}"),
     })
 }
@@ -383,6 +389,35 @@ pub(crate) async fn daemon_tip_quorum(
         config.monero.minimum_daemon_responses
     );
     Ok((lowest, highest, expected_difficulty))
+}
+
+/// Pin the live official wallet process to the configured account and require
+/// it to have refreshed through the quorum-backed daemon height.
+pub(crate) async fn ensure_wallet_ready(
+    config: &Config,
+    wallet: &MoneroWallet,
+    lowest_tip: u64,
+    highest_tip: u64,
+) -> Result<(String, u64)> {
+    let (address, height) = tokio::try_join!(
+        wallet.primary_address(config.monero.account_index),
+        wallet.height(),
+    )?;
+    ensure!(
+        address == config.monero.expected_primary_address,
+        "connected Monero wallet/account does not match expected_primary_address"
+    );
+    let minimum_height = lowest_tip
+        .checked_add(1)
+        .context("quorum-backed Monero wallet height overflow")?;
+    let maximum_height = highest_tip
+        .checked_add(1)
+        .context("quorum-backed Monero wallet height overflow")?;
+    ensure!(
+        (minimum_height..=maximum_height).contains(&height),
+        "Monero wallet height {height} is outside the trusted daemon range {minimum_height}..={maximum_height}"
+    );
+    Ok((address, height))
 }
 
 fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u128) -> Result<u64> {

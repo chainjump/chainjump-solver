@@ -25,8 +25,6 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const PRICE_SCALE: u128 = 100_000_000;
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const ATOMIC_PER_XMR: u128 = 1_000_000_000_000;
-const DISCOUNT_NUMERATOR: u128 = 99;
-const DISCOUNT_DENOMINATOR: u128 = 100;
 const KUCOIN_WEIGHT: u128 = 4;
 const KRAKEN_WEIGHT: u128 = 1;
 const TOTAL_WEIGHT: u128 = KUCOIN_WEIGHT + KRAKEN_WEIGHT;
@@ -36,7 +34,6 @@ const TWAP_WINDOW_SECONDS: u64 = TWAP_CANDLES as u64 * TWAP_CANDLE_SECONDS;
 const MAX_TICKER_AGE_SECONDS: u64 = 60;
 const MAX_TICKER_FUTURE_SKEW_SECONDS: u64 = 30;
 pub const MAX_QUOTE_AGE_SECONDS: u64 = 60;
-pub const FIXED_BID_RESERVE_ATOMIC: u64 = 3_000_000_000;
 
 /// One independently validated public market snapshot. Each provider's
 /// executable ETH/XMR ratio is weighted directly, avoiding any assumption
@@ -228,26 +225,29 @@ impl PriceOracle {
 }
 
 impl FiatQuote {
-    /// Apply exactly: principal * weighted provider-local ETH/XMR ratio * 99%
-    /// - 0.003 XMR. The result is floored once in atomic XMR.
-    pub fn bid_xmr_atomic(&self, eth_principal_wei: U256) -> Result<u64> {
+    /// Apply exactly: principal * weighted provider-local ETH/XMR ratio * the
+    /// configured multiplier - the configured fixed XMR subtraction. The
+    /// result is floored once in atomic XMR.
+    pub fn bid_xmr_atomic(&self, config: &PricingConfig, eth_principal_wei: U256) -> Result<u64> {
         ensure!(!eth_principal_wei.is_zero(), "ETH principal is zero");
         let (ratio_numerator, ratio_denominator) = self.weighted_ratio()?;
+        let (multiplier_numerator, multiplier_denominator) = config.bid_price_multiplier_ratio()?;
+        let fixed_subtraction = config.bid_fixed_subtraction_atomic()?;
         let numerator = eth_principal_wei
             .checked_mul(ratio_numerator)
             .and_then(|value| value.checked_mul(U256::from(ATOMIC_PER_XMR)))
-            .and_then(|value| value.checked_mul(U256::from(DISCOUNT_NUMERATOR)))
+            .and_then(|value| value.checked_mul(U256::from(multiplier_numerator)))
             .context("fiat bid numerator overflows uint256")?;
         let denominator = ratio_denominator
             .checked_mul(U256::from(WEI_PER_ETH))
-            .and_then(|value| value.checked_mul(U256::from(DISCOUNT_DENOMINATOR)))
+            .and_then(|value| value.checked_mul(U256::from(multiplier_denominator)))
             .context("fiat bid denominator overflows uint256")?;
         let discounted = numerator / denominator;
         ensure!(
-            discounted > U256::from(FIXED_BID_RESERVE_ATOMIC),
-            "fiat-derived bid does not cover the fixed 0.003 XMR reserve"
+            discounted > U256::from(fixed_subtraction),
+            "fiat-derived bid does not cover the configured fixed XMR subtraction"
         );
-        u64::try_from(discounted - U256::from(FIXED_BID_RESERVE_ATOMIC))
+        u64::try_from(discounted - U256::from(fixed_subtraction))
             .context("fiat-derived bid exceeds the protocol uint64 amount domain")
     }
 
@@ -667,6 +667,16 @@ mod tests {
         parse_decimal_price, parse_kraken_candles, parse_kraken_ticker, parse_kucoin_candles,
         parse_kucoin_ticker,
     };
+    use crate::config::PricingConfig;
+
+    fn pricing() -> PricingConfig {
+        PricingConfig {
+            poll_seconds: 5,
+            request_timeout_seconds: 10,
+            bid_price_multiplier: "0.99".to_owned(),
+            bid_fixed_subtraction_xmr: "0.003".to_owned(),
+        }
+    }
 
     fn quote(kucoin_eth: &str, kucoin_xmr: &str, kraken_eth: &str, kraken_xmr: &str) -> FiatQuote {
         FiatQuote {
@@ -691,13 +701,13 @@ mod tests {
         let one_eth = U256::from(1_000_000_000_000_000_000_u128);
         assert_eq!(
             quote("3000", "150", "3000", "150")
-                .bid_xmr_atomic(one_eth)
+                .bid_xmr_atomic(&pricing(), one_eth)
                 .unwrap(),
             19_797_000_000_000
         );
         assert_eq!(
             quote("3000", "150", "1500", "150")
-                .bid_xmr_atomic(one_eth)
+                .bid_xmr_atomic(&pricing(), one_eth)
                 .unwrap(),
             17_817_000_000_000
         );
@@ -706,6 +716,18 @@ mod tests {
                 .wei_per_atomic_xmr()
                 .unwrap(),
             50_000
+        );
+
+        let configured = PricingConfig {
+            bid_price_multiplier: "0.5".to_owned(),
+            bid_fixed_subtraction_xmr: "0.1".to_owned(),
+            ..pricing()
+        };
+        assert_eq!(
+            quote("3000", "150", "3000", "150")
+                .bid_xmr_atomic(&configured, one_eth)
+                .unwrap(),
+            9_900_000_000_000
         );
     }
 

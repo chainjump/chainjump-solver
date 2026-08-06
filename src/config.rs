@@ -19,6 +19,13 @@ use crate::{
     monero::{AddressKind, validate_mainnet_address},
 };
 
+const PICONERO_PER_XMR: u64 = 1_000_000_000_000;
+const MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS: u64 = 60;
+/// SP1 represents one PROVE token with 18 decimal base units.
+pub const PROVE_WEI_PER_PROVE: u128 = 1_000_000_000_000_000_000;
+/// Operator-facing proof prices are quoted per one billion PGU.
+pub const PGU_PER_PROOF_PRICE_UNIT: u128 = 1_000_000_000;
+
 /// Static identities and recovery-critical policy which may never change while
 /// durable solver state exists. RPC endpoints and bid-exposure caps are omitted
 /// so operators can repair connectivity and tighten admission policy without
@@ -77,14 +84,43 @@ pub struct EthereumConfig {
     pub deployment_block: u64,
 }
 
-/// Public market data used to calculate autonomous bids. Endpoints, markets,
-/// 80/20 provider weights, the one-hour TWAP window, and its 10% guard are
-/// fixed in code; these fields only bound local retry and request timing.
+/// Public market data and exact autonomous-bid formula policy. Endpoints,
+/// markets, 80/20 provider weights, the one-hour TWAP window, and its 10%
+/// guard remain fixed in code.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {
     pub poll_seconds: u64,
     pub request_timeout_seconds: u64,
+    /// Exact decimal multiplier applied to the weighted ETH/XMR rate.
+    pub bid_price_multiplier: String,
+    /// Exact decimal XMR amount subtracted after applying the multiplier.
+    pub bid_fixed_subtraction_xmr: String,
+}
+
+impl PricingConfig {
+    pub fn bid_price_multiplier_ratio(&self) -> Result<(u128, u128)> {
+        let parts =
+            parse_canonical_decimal(&self.bid_price_multiplier, 18, "bid price multiplier")?;
+        let denominator = 10u128.pow(parts.fractional_digits);
+        let numerator = parts
+            .whole
+            .checked_mul(denominator)
+            .and_then(|value| value.checked_add(parts.fractional))
+            .context("bid price multiplier overflow")?;
+        ensure!(numerator != 0, "bid price multiplier must be positive");
+        ensure!(
+            numerator <= denominator,
+            "bid price multiplier must not exceed 1"
+        );
+        Ok((numerator, denominator))
+    }
+
+    pub fn bid_fixed_subtraction_atomic(&self) -> Result<u64> {
+        let amount = parse_xmr_amount(&self.bid_fixed_subtraction_xmr, "fixed bid subtraction")?;
+        ensure!(amount != 0, "fixed bid subtraction must be positive");
+        Ok(amount)
+    }
 }
 
 /// Monero daemon quorum and wallet configuration.
@@ -108,7 +144,8 @@ pub struct MoneroConfig {
     #[serde(default)]
     pub subaddress_indices: Vec<u32>,
     pub transfer_priority: u32,
-    pub fee_reserve_atomic: u64,
+    /// Exact decimal XMR held in addition to each payment amount for fees.
+    pub fee_reserve_xmr: String,
     pub expected_block_seconds: u64,
     pub payment_poll_seconds: u64,
 }
@@ -118,20 +155,49 @@ pub struct MoneroConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
-    pub maximum_xmr_atomic: u64,
+    /// Whole-XMR maximum payment exposure for one bid.
+    pub maximum_xmr: u64,
     pub maximum_bond_wei: u128,
     pub minimum_profit_wei: u128,
     pub estimated_proof_cost_wei: u128,
     pub estimated_evm_cost_wei: u128,
     pub maximum_min_height_lag_blocks: u64,
+    /// Minimum user-selected interval from auction close to settlement deadline.
+    /// Validation enforces the solver's absolute two-hour safety floor.
+    pub minimum_settlement_window_seconds: u64,
+    /// Maximum accepted intent difficulty as an integer multiple of the
+    /// quorum-backed current Monero network difficulty.
+    pub maximum_difficulty_multiplier: u128,
     /// Required chance, in parts per million, of seeing a qualifying block
     /// within the usable link/time budget under the honest-chain model.
     pub minimum_qualification_probability_ppm: u32,
+    /// Complete payment-confirmed through locally-verified-proof budget,
+    /// including witness construction, setup, request, and verification.
     pub proof_latency_seconds: u64,
+    /// Worst-case signing, broadcast, and canonical-receipt budget for each
+    /// serialized EVM transaction.
     pub evm_submission_seconds: u64,
     pub timing_safety_margin_seconds: u64,
-    pub minimum_seconds_before_payment: u64,
+    /// Admission-only processing duration assigned to each unresolved swap.
+    /// It never cancels or gates committed recovery.
+    pub per_swap_processing_seconds: u64,
     pub allow_contract_bidder: bool,
+}
+
+impl MoneroConfig {
+    pub fn fee_reserve_atomic(&self) -> Result<u64> {
+        let amount = parse_xmr_amount(&self.fee_reserve_xmr, "Monero fee reserve")?;
+        ensure!(amount != 0, "Monero fee reserve must be positive");
+        Ok(amount)
+    }
+}
+
+impl PolicyConfig {
+    pub fn maximum_xmr_atomic(&self) -> Result<u64> {
+        self.maximum_xmr
+            .checked_mul(PICONERO_PER_XMR)
+            .context("maximum XMR exposure exceeds the protocol uint64 domain")
+    }
 }
 
 /// Reviewed guest identity and paid prover request limits.
@@ -149,8 +215,34 @@ pub struct ProofConfig {
     pub auction_timeout_seconds: u64,
     pub minimum_auction_period_seconds: u64,
     pub maximum_market_price_age_seconds: u64,
-    pub maximum_price_per_pgu_wei: u64,
-    pub maximum_total_cost_wei: u128,
+    /// Whole PROVE tokens paid per one billion PGU.
+    pub maximum_price_per_billion_pgu_prove: u128,
+    /// Whole PROVE tokens reserved as the maximum cost of one request.
+    pub maximum_total_cost_prove: u128,
+    /// PROVE balance kept above the worst-case funding reserved for every
+    /// committed swap. This is admission accounting, not an SP1-side lock.
+    pub requester_balance_cushion_prove: u128,
+}
+
+impl ProofConfig {
+    pub fn maximum_price_per_pgu_wei(&self) -> Result<u64> {
+        let amount = self
+            .maximum_price_per_billion_pgu_prove
+            .checked_mul(PROVE_WEI_PER_PROVE / PGU_PER_PROOF_PRICE_UNIT)
+            .context("maximum proof price per billion PGU overflows SP1 base units per PGU")?;
+        u64::try_from(amount).context("maximum proof price per PGU exceeds the SP1 u64 domain")
+    }
+
+    pub fn maximum_total_cost_wei(&self) -> Result<u128> {
+        whole_prove_to_wei(self.maximum_total_cost_prove, "maximum proof total cost")
+    }
+
+    pub fn requester_balance_cushion_wei(&self) -> Result<u128> {
+        whole_prove_to_wei(
+            self.requester_balance_cushion_prove,
+            "SP1 requester balance cushion",
+        )
+    }
 }
 
 /// Crash-safe state location.
@@ -227,13 +319,23 @@ impl Config {
             "expected settlement window bounds are invalid"
         );
         ensure!(
-            u64::from(self.ethereum.expected_maximum_settlement_window_seconds)
-                >= crate::SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
-            "expected contract maximum settlement window must permit the solver's two-hour floor"
+            self.policy.minimum_settlement_window_seconds
+                >= crate::MINIMUM_SAFE_SETTLEMENT_WINDOW_SECONDS,
+            "minimum settlement window must be at least two hours (7200 seconds)"
         );
         ensure!(
-            self.ethereum.confirmations >= 12,
-            "production Ethereum confirmation depth must be at least 12 blocks"
+            self.policy.minimum_settlement_window_seconds
+                >= u64::from(self.ethereum.expected_minimum_settlement_window_seconds),
+            "solver minimum settlement window must not be below the expected contract minimum"
+        );
+        ensure!(
+            self.policy.minimum_settlement_window_seconds
+                <= u64::from(self.ethereum.expected_maximum_settlement_window_seconds),
+            "expected contract maximum settlement window must permit the configured solver minimum"
+        );
+        ensure!(
+            self.ethereum.confirmations >= 3,
+            "production Ethereum confirmation depth must be at least 3 blocks"
         );
         ensure!(
             self.ethereum.expected_block_seconds >= 12,
@@ -385,14 +487,13 @@ impl Config {
             (1..=30).contains(&self.pricing.request_timeout_seconds),
             "fiat price request timeout must be within 1..=30 seconds"
         );
+        self.pricing.bid_price_multiplier_ratio()?;
+        self.pricing.bid_fixed_subtraction_atomic()?;
         ensure!(
             self.monero.transfer_priority <= 4,
             "Monero transfer priority must be within 0..=4"
         );
-        ensure!(
-            self.monero.fee_reserve_atomic != 0,
-            "Monero fee reserve must be nonzero"
-        );
+        self.monero.fee_reserve_atomic()?;
         let distinct_subaddresses: HashSet<_> = self.monero.subaddress_indices.iter().collect();
         ensure!(
             distinct_subaddresses.len() == self.monero.subaddress_indices.len(),
@@ -400,16 +501,21 @@ impl Config {
         );
 
         ensure!(
-            self.policy.maximum_xmr_atomic != 0,
+            self.policy.maximum_xmr != 0,
             "maximum XMR amount must be nonzero"
         );
+        self.policy.maximum_xmr_atomic()?;
         ensure!(
             self.policy.maximum_bond_wei != 0,
             "maximum solver bond must be nonzero"
         );
         ensure!(
-            (950_000..=1_000_000).contains(&self.policy.minimum_qualification_probability_ppm),
-            "qualification probability must be within 950,000..=1,000,000 ppm"
+            self.policy.maximum_difficulty_multiplier != 0,
+            "maximum difficulty multiplier must be nonzero"
+        );
+        ensure!(
+            (999_000..=1_000_000).contains(&self.policy.minimum_qualification_probability_ppm),
+            "qualification probability must be within 999,000..=1,000,000 ppm"
         );
         ensure!(
             self.policy.proof_latency_seconds != 0,
@@ -424,31 +530,26 @@ impl Config {
             "EVM submission reserve must cover the configured confirmation depth"
         );
         ensure!(
+            self.policy.evm_submission_seconds >= self.ethereum.receipt_timeout_seconds,
+            "EVM submission reserve must cover the full receipt timeout"
+        );
+        ensure!(
             self.policy.timing_safety_margin_seconds >= self.monero.expected_block_seconds,
             "timing safety margin must reserve at least one expected Monero block"
-        );
-        let evm_receipt_reserve = self
-            .policy
-            .evm_submission_seconds
-            .checked_add(self.policy.timing_safety_margin_seconds)
-            .context("EVM receipt timing reserve overflow")?;
-        ensure!(
-            evm_receipt_reserve >= self.ethereum.receipt_timeout_seconds,
-            "EVM submission and safety reserves must cover the receipt timeout"
         );
         let payment_propagation_reserve = self
             .monero
             .expected_block_seconds
             .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
             .context("Monero payment propagation reserve overflow")?;
-        let post_award_reserve = payment_propagation_reserve
+        let minimum_per_swap_processing = payment_propagation_reserve
             .checked_add(self.policy.proof_latency_seconds)
             .and_then(|value| value.checked_add(self.policy.evm_submission_seconds))
             .and_then(|value| value.checked_add(self.policy.timing_safety_margin_seconds))
-            .context("post-award timing reserve overflow")?;
+            .context("minimum per-swap processing duration overflow")?;
         ensure!(
-            self.policy.minimum_seconds_before_payment >= post_award_reserve,
-            "minimum time before payment must cover delayed Monero repropagation and inclusion, proof, EVM, and safety reserves"
+            self.policy.per_swap_processing_seconds >= minimum_per_swap_processing,
+            "per-swap processing duration must cover delayed Monero repropagation and inclusion, proof, EVM, and safety reserves"
         );
 
         validate_sensitive_rpc_url(&self.proof.network_rpc_url, "SP1 network RPC")?;
@@ -462,8 +563,8 @@ impl Config {
         );
         ensure!(self.proof.pgu_limit != 0, "proof PGU limit must be nonzero");
         ensure!(
-            self.proof.request_timeout_seconds >= 600,
-            "proof request timeout must be at least ten minutes"
+            self.proof.request_timeout_seconds >= 60,
+            "proof request timeout must be at least one minute"
         );
         ensure!(
             self.proof.auction_timeout_seconds >= 60,
@@ -481,21 +582,32 @@ impl Config {
             self.proof.minimum_auction_period_seconds <= self.proof.auction_timeout_seconds,
             "minimum proof auction period must fit within the auction timeout"
         );
+        let proof_request_and_local_overhead = self
+            .proof
+            .request_timeout_seconds
+            .checked_add(MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS)
+            .context("proof request and local-overhead reserve overflow")?;
         ensure!(
-            self.proof.request_timeout_seconds <= self.policy.proof_latency_seconds,
-            "paid proof request timeout must fit within the reserved proof latency"
+            proof_request_and_local_overhead <= self.policy.proof_latency_seconds,
+            "paid proof request timeout must leave at least one minute of the proof latency for local steps"
         );
         ensure!(
             (1..=600).contains(&self.proof.maximum_market_price_age_seconds),
             "proof market-price age limit must be within 1..=600 seconds"
         );
         ensure!(
-            self.proof.maximum_price_per_pgu_wei != 0,
+            self.proof.maximum_price_per_pgu_wei()? != 0,
             "proof price cap must be nonzero"
         );
         ensure!(
-            self.proof.maximum_total_cost_wei != 0,
+            self.proof.maximum_total_cost_prove != 0,
             "proof total cost cap must be nonzero"
+        );
+        self.proof.maximum_total_cost_wei()?;
+        self.proof.requester_balance_cushion_wei()?;
+        ensure!(
+            self.proof.requester_balance_cushion_prove >= self.proof.maximum_total_cost_prove,
+            "SP1 requester balance cushion must cover at least one maximum-cost proof request"
         );
         ensure!(
             !self.storage.state_file.as_os_str().is_empty(),
@@ -518,6 +630,14 @@ impl Config {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let maximum_price_per_pgu_wei = self
+            .proof
+            .maximum_price_per_pgu_wei()
+            .expect("state-domain configuration must already be validated");
+        let maximum_total_cost_wei = self
+            .proof
+            .maximum_total_cost_wei()
+            .expect("state-domain configuration must already be validated");
         let binding = format!(
             concat!(
                 "chainjump-solver-trust-domain-v1\n",
@@ -557,8 +677,8 @@ impl Config {
             self.proof.request_timeout_seconds,
             self.proof.auction_timeout_seconds,
             self.proof.minimum_auction_period_seconds,
-            self.proof.maximum_price_per_pgu_wei,
-            self.proof.maximum_total_cost_wei,
+            maximum_price_per_pgu_wei,
+            maximum_total_cost_wei,
             CHAINJUMP_PROTOCOL_REVISION,
             CHAINJUMP_ELF_SHA256,
             CHAINJUMP_PROGRAM_VKEY.to_ascii_lowercase(),
@@ -586,6 +706,99 @@ impl Config {
     pub const fn receipt_timeout(&self) -> Duration {
         Duration::from_secs(self.ethereum.receipt_timeout_seconds)
     }
+}
+
+fn whole_prove_to_wei(amount: u128, description: &str) -> Result<u128> {
+    amount
+        .checked_mul(PROVE_WEI_PER_PROVE)
+        .with_context(|| format!("{description} overflows PROVE base units"))
+}
+
+struct DecimalParts {
+    whole: u128,
+    fractional: u128,
+    fractional_digits: u32,
+}
+
+fn parse_canonical_decimal(
+    value: &str,
+    maximum_fractional_digits: u32,
+    description: &str,
+) -> Result<DecimalParts> {
+    ensure!(
+        !value.is_empty() && value.trim() == value,
+        "{description} must be a nonempty canonical decimal"
+    );
+    let mut components = value.split('.');
+    let whole = components.next().expect("split always returns one part");
+    let fractional = components.next();
+    ensure!(
+        components.next().is_none(),
+        "{description} has multiple decimal points"
+    );
+    ensure!(
+        !whole.is_empty() && whole.bytes().all(|byte| byte.is_ascii_digit()),
+        "{description} has a malformed whole component"
+    );
+    ensure!(
+        whole == "0" || !whole.starts_with('0'),
+        "{description} has a noncanonical leading zero"
+    );
+    let whole = whole
+        .parse::<u128>()
+        .with_context(|| format!("parsing {description} whole component"))?;
+    let Some(fractional) = fractional else {
+        return Ok(DecimalParts {
+            whole,
+            fractional: 0,
+            fractional_digits: 0,
+        });
+    };
+    ensure!(
+        !fractional.is_empty()
+            && fractional.len() <= maximum_fractional_digits as usize
+            && fractional.bytes().all(|byte| byte.is_ascii_digit()),
+        "{description} must have between 1 and {maximum_fractional_digits} fractional digits"
+    );
+    ensure!(
+        !fractional.ends_with('0'),
+        "{description} has noncanonical trailing fractional zeros"
+    );
+    Ok(DecimalParts {
+        whole,
+        fractional: fractional
+            .parse::<u128>()
+            .with_context(|| format!("parsing {description} fractional component"))?,
+        fractional_digits: fractional.len() as u32,
+    })
+}
+
+/// Parse a canonical operator-facing XMR amount without floating point.
+pub fn parse_xmr_amount(value: &str, description: &str) -> Result<u64> {
+    let parts = parse_canonical_decimal(value, 12, description)?;
+    let amount = parts
+        .whole
+        .checked_mul(u128::from(PICONERO_PER_XMR))
+        .and_then(|whole| {
+            whole.checked_add(
+                parts
+                    .fractional
+                    .checked_mul(10u128.pow(12 - parts.fractional_digits))?,
+            )
+        })
+        .with_context(|| format!("{description} exceeds the XMR amount domain"))?;
+    u64::try_from(amount).with_context(|| format!("{description} exceeds the XMR amount domain"))
+}
+
+/// Render a protocol amount in canonical operator-facing XMR units.
+pub fn format_xmr(amount: u64) -> String {
+    let whole = amount / PICONERO_PER_XMR;
+    let remainder = amount % PICONERO_PER_XMR;
+    if remainder == 0 {
+        return whole.to_string();
+    }
+    let fractional = format!("{remainder:012}");
+    format!("{whole}.{}", fractional.trim_end_matches('0'))
 }
 
 /// Read a single-line secret from a regular, owner-only file.
@@ -720,7 +933,10 @@ fn is_prefixed_address(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, read_secret_file};
+    use super::{
+        Config, PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE, format_xmr, parse_xmr_amount,
+        read_secret_file,
+    };
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
     fn valid_config() -> Config {
@@ -779,7 +995,7 @@ mod tests {
     #[test]
     fn rejects_optimistic_consensus_and_timing_assumptions() {
         let mut config = valid_config();
-        config.ethereum.confirmations = 11;
+        config.ethereum.confirmations = 2;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -803,8 +1019,20 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.minimum_qualification_probability_ppm = 949_999;
+        config.policy.minimum_qualification_probability_ppm = 998_999;
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.minimum_settlement_window_seconds = 7_199;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.maximum_difficulty_multiplier = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.maximum_difficulty_multiplier = u128::MAX;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -866,7 +1094,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.minimum_seconds_before_payment = 1;
+        config.policy.per_swap_processing_seconds = 1;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -875,9 +1103,9 @@ mod tests {
             + config.policy.proof_latency_seconds
             + config.policy.evm_submission_seconds
             + config.policy.timing_safety_margin_seconds;
-        config.policy.minimum_seconds_before_payment = exact_payment_reserve - 1;
+        config.policy.per_swap_processing_seconds = exact_payment_reserve - 1;
         assert!(config.validate().is_err());
-        config.policy.minimum_seconds_before_payment = exact_payment_reserve;
+        config.policy.per_swap_processing_seconds = exact_payment_reserve;
         config.validate().unwrap();
     }
 
@@ -906,9 +1134,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_contract_window_cap_below_solver_floor() {
+    fn configured_settlement_floor_must_fit_safe_contract_bounds() {
         let mut config = valid_config();
         config.ethereum.expected_maximum_settlement_window_seconds = 7_199;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.minimum_settlement_window_seconds = 7_201;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.expected_minimum_settlement_window_seconds = 7_201;
         assert!(config.validate().is_err());
     }
 
@@ -927,17 +1163,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.evm_submission_seconds =
-            config.ethereum.confirmations * config.ethereum.expected_block_seconds - 1;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.policy.timing_safety_margin_seconds = config
-            .ethereum
-            .receipt_timeout_seconds
-            .checked_sub(config.policy.evm_submission_seconds)
-            .unwrap()
-            - 1;
+        config.policy.evm_submission_seconds = config.ethereum.receipt_timeout_seconds - 1;
         assert!(config.validate().is_err());
     }
 
@@ -948,7 +1174,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.maximum_xmr_atomic = 0;
+        config.policy.maximum_xmr = 0;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -958,12 +1184,96 @@ mod tests {
         let mut config = valid_config();
         config.pricing.poll_seconds = 0;
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.proof.requester_balance_cushion_prove = config.proof.maximum_total_cost_prove - 1;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn bid_formula_parameters_are_exact_and_bounded() {
+        let config = valid_config();
+        assert_eq!(
+            config.pricing.bid_price_multiplier_ratio().unwrap(),
+            (99, 100)
+        );
+        assert_eq!(
+            config.pricing.bid_fixed_subtraction_atomic().unwrap(),
+            3_000_000_000
+        );
+        assert_eq!(config.policy.maximum_xmr, 5);
+        assert_eq!(
+            config.policy.maximum_xmr_atomic().unwrap(),
+            5_000_000_000_000
+        );
+        assert_eq!(config.monero.fee_reserve_xmr, "0.0001");
+        assert_eq!(config.monero.fee_reserve_atomic().unwrap(), 100_000_000);
+        assert_eq!(parse_xmr_amount("5", "test").unwrap(), 5_000_000_000_000);
+        assert_eq!(format_xmr(5_000_000_000_000), "5");
+        assert_eq!(format_xmr(3_000_000_000), "0.003");
+
+        for multiplier in ["0", "1.01", "0.990", " 0.99", "0.1234567890123456789"] {
+            let mut config = valid_config();
+            config.pricing.bid_price_multiplier = multiplier.to_owned();
+            assert!(config.validate().is_err(), "accepted {multiplier}");
+        }
+
+        for subtraction in ["0", "0.0030", ".003", "0.0000000000001"] {
+            let mut config = valid_config();
+            config.pricing.bid_fixed_subtraction_xmr = subtraction.to_owned();
+            assert!(config.validate().is_err(), "accepted {subtraction}");
+        }
+
+        let mut config = valid_config();
+        config.pricing.bid_price_multiplier = "1".to_owned();
+        config.pricing.bid_fixed_subtraction_xmr = "18446744.073709551615".to_owned();
+        config.validate().unwrap();
+
+        config.pricing.bid_fixed_subtraction_xmr = "18446744.073709551616".to_owned();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.fee_reserve_xmr = "0.0000000000001".to_owned();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.maximum_xmr = u64::MAX / 1_000_000_000_000 + 1;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn proof_values_use_whole_prove_operator_units() {
+        let config = valid_config();
+        assert_eq!(config.policy.proof_latency_seconds, 300);
+        assert_eq!(config.proof.request_timeout_seconds, 240);
+        assert_eq!(
+            config.proof.maximum_price_per_pgu_wei().unwrap(),
+            1_000_000_000
+        );
+        assert_eq!(
+            config.proof.maximum_total_cost_wei().unwrap(),
+            10_000_000_000_000_000_000
+        );
+        assert_eq!(
+            config.proof.requester_balance_cushion_wei().unwrap(),
+            10_000_000_000_000_000_000
+        );
+
+        let mut config = config.clone();
+        config.proof.maximum_price_per_billion_pgu_prove =
+            u128::from(u64::MAX) / (PROVE_WEI_PER_PROVE / PGU_PER_PROOF_PRICE_UNIT) + 1;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.proof.maximum_total_cost_prove = u128::MAX;
+        config.proof.requester_balance_cushion_prove = u128::MAX;
+        assert!(config.validate().is_err());
     }
 
     #[test]
     fn rejects_proof_timeouts_outside_the_reserved_window() {
         let mut config = valid_config();
-        config.proof.request_timeout_seconds = config.policy.proof_latency_seconds + 1;
+        config.proof.request_timeout_seconds = config.policy.proof_latency_seconds;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();

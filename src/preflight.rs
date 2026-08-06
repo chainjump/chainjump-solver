@@ -6,8 +6,7 @@ use num_bigint::BigUint;
 use serde::Serialize;
 
 use crate::{
-    SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER, SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
-    config::Config,
+    config::{Config, format_xmr},
     ethereum::{ChainjumpContract, LiveSwap},
     monero::{AddressKind, validate_mainnet_address},
     pricing::{FiatQuote, PriceOracle},
@@ -20,10 +19,10 @@ use crate::{
 pub struct PreflightReport {
     pub swap_id: String,
     pub recipient_address: String,
-    pub proposed_bid_xmr_atomic: u64,
-    pub current_best_xmr_atomic: u64,
-    pub maximum_fiat_bid_xmr_atomic: u64,
-    pub maximum_economic_bid_xmr_atomic: u64,
+    pub proposed_bid_xmr: String,
+    pub current_best_xmr: String,
+    pub maximum_fiat_bid_xmr: String,
+    pub maximum_economic_bid_xmr: String,
     pub kucoin_eth_usdt_bid: String,
     pub kucoin_xmr_usdt_ask: String,
     pub kraken_eth_usd_bid: String,
@@ -33,7 +32,7 @@ pub struct PreflightReport {
     pub kraken_eth_usd_twap: String,
     pub kraken_xmr_usd_twap: String,
     pub price_observed_at_unix_seconds: u64,
-    pub wei_per_atomic_xmr: u128,
+    pub conservative_wei_per_xmr: u128,
     pub eth_principal_wei: String,
     pub solver_bond_wei: String,
     pub bidder_eth_balance_wei: String,
@@ -49,7 +48,7 @@ pub struct PreflightReport {
     pub required_difficulty: u128,
     pub viable_candidate_blocks: usize,
     pub qualification_probability_ppm: u32,
-    pub wallet_unlocked_atomic: u64,
+    pub wallet_unlocked_xmr: String,
     pub wallet_height: u64,
     pub wallet_primary_address: String,
     pub bidder: String,
@@ -101,7 +100,7 @@ pub(crate) async fn preflight_with_quote(
     let swap = contract.live_swap(swap_id).await?;
     let clock = contract.latest_clock().await?;
     contract.ensure_fee_cap(&clock)?;
-    let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(swap.eth_principal)?;
+    let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(&config.pricing, swap.eth_principal)?;
     let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr()?;
     let intent = validate_intent_policy(
         config,
@@ -128,7 +127,7 @@ pub(crate) async fn preflight_with_quote(
 
     let wallet_balance = wallet.balance(config.monero.account_index).await?;
     let required_atomic = proposed_bid
-        .checked_add(config.monero.fee_reserve_atomic)
+        .checked_add(config.monero.fee_reserve_atomic()?)
         .context("wallet requirement overflows u64")?;
     ensure!(
         wallet_balance.unlocked_balance >= required_atomic,
@@ -168,10 +167,10 @@ pub(crate) async fn preflight_with_quote(
     Ok(PreflightReport {
         swap_id: format!("0x{}", hex::encode(swap_id)),
         recipient_address: intent.recipient_address,
-        proposed_bid_xmr_atomic: proposed_bid,
-        current_best_xmr_atomic: swap.best_xmr_amount,
-        maximum_fiat_bid_xmr_atomic: maximum_fiat_bid,
-        maximum_economic_bid_xmr_atomic: intent.maximum_economic_bid,
+        proposed_bid_xmr: format_xmr(proposed_bid),
+        current_best_xmr: format_xmr(swap.best_xmr_amount),
+        maximum_fiat_bid_xmr: format_xmr(maximum_fiat_bid),
+        maximum_economic_bid_xmr: format_xmr(intent.maximum_economic_bid),
         kucoin_eth_usdt_bid: fiat_quote.kucoin_eth_usdt_bid.clone(),
         kucoin_xmr_usdt_ask: fiat_quote.kucoin_xmr_usdt_ask.clone(),
         kraken_eth_usd_bid: fiat_quote.kraken_eth_usd_bid.clone(),
@@ -181,7 +180,9 @@ pub(crate) async fn preflight_with_quote(
         kraken_eth_usd_twap: fiat_quote.kraken_eth_usd_twap.clone(),
         kraken_xmr_usd_twap: fiat_quote.kraken_xmr_usd_twap.clone(),
         price_observed_at_unix_seconds: fiat_quote.observed_at_unix_seconds,
-        wei_per_atomic_xmr,
+        conservative_wei_per_xmr: wei_per_atomic_xmr
+            .checked_mul(1_000_000_000_000)
+            .context("conservative XMR price overflows wei")?,
         eth_principal_wei: swap.eth_principal.to_string(),
         solver_bond_wei: bond.to_string(),
         bidder_eth_balance_wei: bidder_eth_balance.to_string(),
@@ -197,7 +198,7 @@ pub(crate) async fn preflight_with_quote(
         required_difficulty: swap.randomx_difficulty,
         viable_candidate_blocks: strategy.timing.candidate_blocks,
         qualification_probability_ppm: strategy.timing.probability_ppm,
-        wallet_unlocked_atomic: wallet_balance.unlocked_balance,
+        wallet_unlocked_xmr: format_xmr(wallet_balance.unlocked_balance),
         wallet_height,
         wallet_primary_address,
         bidder: format!("{bidder:#x}"),
@@ -230,8 +231,9 @@ fn validate_intent_policy(
         .checked_sub(auction_end)
         .context("deadline precedes auction end")?;
     ensure!(
-        settlement_window >= SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
-        "intent settlement window must be at least two hours (7200 seconds)"
+        settlement_window >= config.policy.minimum_settlement_window_seconds,
+        "intent settlement window is below the configured minimum of {} seconds",
+        config.policy.minimum_settlement_window_seconds
     );
     ensure!(evm_timestamp < auction_end, "auction is closed");
     ensure!(
@@ -239,7 +241,7 @@ fn validate_intent_policy(
         "bid does not strictly improve the quote"
     );
     ensure!(
-        proposed_bid <= config.policy.maximum_xmr_atomic,
+        proposed_bid <= config.policy.maximum_xmr_atomic()?,
         "bid exceeds configured XMR exposure"
     );
     ensure!(
@@ -424,7 +426,7 @@ fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u1
     ensure!(wei_per_atomic_xmr != 0, "fiat-derived XMR cost is zero");
     let principal =
         u128::try_from(principal).context("ETH principal does not fit solver economics domain")?;
-    let fee_cost = u128::from(config.monero.fee_reserve_atomic)
+    let fee_cost = u128::from(config.monero.fee_reserve_atomic()?)
         .checked_mul(wei_per_atomic_xmr)
         .context("Monero fee reserve cost overflow")?;
     let fixed_costs = config
@@ -441,7 +443,7 @@ fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u1
     let affordable = (principal - fixed_costs) / wei_per_atomic_xmr;
     Ok(u64::try_from(affordable)
         .unwrap_or(u64::MAX)
-        .min(config.policy.maximum_xmr_atomic))
+        .min(config.policy.maximum_xmr_atomic()?))
 }
 
 pub(crate) fn ensure_minimum_payment_height_is_relayable(
@@ -513,37 +515,26 @@ fn qualification_timing(
         "difficulty must be nonzero"
     );
     ensure!(
-        settlement_window >= SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS,
-        "intent settlement window must be at least two hours (7200 seconds)"
+        settlement_window >= config.policy.minimum_settlement_window_seconds,
+        "intent settlement window is below the configured minimum of {} seconds",
+        config.policy.minimum_settlement_window_seconds
     );
     let maximum_difficulty =
-        network_difficulty.saturating_mul(SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER);
+        network_difficulty.saturating_mul(config.policy.maximum_difficulty_multiplier);
     ensure!(
         required_difficulty <= maximum_difficulty,
-        "intent RandomX difficulty exceeds four times the quorum-backed network difficulty"
+        "intent RandomX difficulty exceeds the configured {}x quorum-backed network difficulty limit",
+        config.policy.maximum_difficulty_multiplier
     );
-    let award_finality = config
-        .ethereum
-        .confirmations
-        .checked_mul(config.ethereum.expected_block_seconds)
-        .context("award finality estimate overflow")?;
-    let payment_start_reserve = award_finality
-        .checked_add(config.policy.minimum_seconds_before_payment)
-        .context("award and payment-start timing reserve overflow")?;
-    let payment_propagation_reserve = config
-        .monero
-        .expected_block_seconds
-        .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
-        .context("Monero payment propagation reserve overflow")?;
+    // The normal finality estimate is only a few slots, but admission must
+    // tolerate the full configured wait before treating the award as final.
+    let award_finality = config.ethereum.receipt_timeout_seconds;
     let reserved = award_finality
-        .checked_add(payment_propagation_reserve)
-        .and_then(|value| value.checked_add(config.policy.proof_latency_seconds))
-        .and_then(|value| value.checked_add(config.policy.evm_submission_seconds))
-        .and_then(|value| value.checked_add(config.policy.timing_safety_margin_seconds))
+        .checked_add(config.policy.per_swap_processing_seconds)
         .context("settlement timing reserve overflow")?;
     ensure!(
-        settlement_window >= reserved && settlement_window >= payment_start_reserve,
-        "settlement window does not cover configured finality, payment, proof, and safety latency"
+        settlement_window >= reserved,
+        "settlement window does not cover configured finality and per-swap processing duration"
     );
     let work_time = settlement_window - reserved;
     let candidate_blocks = (1 + work_time / config.monero.expected_block_seconds)
@@ -704,13 +695,13 @@ mod tests {
             "bid does not strictly improve",
         );
 
-        config.policy.maximum_xmr_atomic = 100;
+        config.policy.maximum_xmr = 1;
         assert_error(
-            validate_intent_policy(&config, &swap, 999, 101, u64::MAX, 50_000),
+            validate_intent_policy(&config, &swap, 999, 1_000_000_000_001, u64::MAX, 50_000),
             "bid exceeds configured XMR exposure",
         );
 
-        config.policy.maximum_xmr_atomic = u64::MAX;
+        config.policy.maximum_xmr = u64::MAX / 1_000_000_000_000;
         assert_error(
             validate_intent_policy(&config, &swap, 999, 100, 99, 50_000),
             "exceeds the current fiat-derived amount",
@@ -727,7 +718,7 @@ mod tests {
         let fixed_costs = config.policy.minimum_profit_wei
             + config.policy.estimated_proof_cost_wei
             + config.policy.estimated_evm_cost_wei
-            + u128::from(config.monero.fee_reserve_atomic) * 50_000;
+            + u128::from(config.monero.fee_reserve_atomic().unwrap()) * 50_000;
         uneconomic.eth_principal = U256::from(fixed_costs);
         assert_error(
             validate_intent_policy(&config, &uneconomic, 999, 100, u64::MAX, 50_000),
@@ -784,7 +775,7 @@ mod tests {
         swap.deadline_timestamp = U256::from(8_199);
         assert_error(
             validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000),
-            "at least two hours",
+            "configured minimum",
         );
 
         swap = live_swap();
@@ -793,10 +784,30 @@ mod tests {
         swap.randomx_difficulty = 401;
         assert_error(
             validate_settlement_strategy(&config, &swap, 7_200, 100, 100),
-            "exceeds four times",
+            "configured 4x",
         );
         swap.randomx_difficulty = u128::MAX;
         validate_settlement_strategy(&config, &swap, 7_200, 100, u128::MAX).unwrap();
+
+        let mut stricter_difficulty = config.clone();
+        stricter_difficulty.policy.maximum_difficulty_multiplier = 2;
+        swap.randomx_difficulty = 200;
+        validate_settlement_strategy(&stricter_difficulty, &swap, 7_200, 100, 100).unwrap();
+        swap.randomx_difficulty = 201;
+        assert_error(
+            validate_settlement_strategy(&stricter_difficulty, &swap, 7_200, 100, 100),
+            "configured 2x",
+        );
+
+        let mut wider_difficulty = config.clone();
+        wider_difficulty.policy.maximum_difficulty_multiplier = 5;
+        swap.randomx_difficulty = 500;
+        validate_settlement_strategy(&wider_difficulty, &swap, 7_200, 100, 100).unwrap();
+        swap.randomx_difficulty = 501;
+        assert_error(
+            validate_settlement_strategy(&wider_difficulty, &swap, 7_200, 100, 100),
+            "configured 5x",
+        );
 
         let mut strict_probability = config.clone();
         strict_probability
@@ -815,7 +826,7 @@ mod tests {
         let fixed = config.policy.minimum_profit_wei
             + config.policy.estimated_proof_cost_wei
             + config.policy.estimated_evm_cost_wei
-            + u128::from(config.monero.fee_reserve_atomic) * 50_000;
+            + u128::from(config.monero.fee_reserve_atomic().unwrap()) * 50_000;
         let principal = fixed + 123 * 50_000 + 7;
         assert_eq!(
             maximum_economic_bid(&config, U256::from(principal), 50_000).unwrap(),
@@ -847,22 +858,27 @@ mod tests {
     fn too_short_window_is_rejected() {
         assert!(qualification_timing(&config(), 7_199, 1, 1).is_err());
         assert!(qualification_timing(&config(), 7_200, 1, 1).is_ok());
+
+        let mut stricter = config();
+        stricter.policy.minimum_settlement_window_seconds = 8_000;
+        assert!(qualification_timing(&stricter, 7_999, 1, 1).is_err());
+        assert!(qualification_timing(&stricter, 8_000, 1, 1).is_ok());
     }
 
     #[test]
-    fn qualification_reserves_delayed_rebroadcast_plus_inclusion() {
+    fn qualification_uses_the_fixed_per_swap_timeout() {
         let mut config = config();
         config.policy.minimum_qualification_probability_ppm = 1;
         let timing = qualification_timing(&config, 7_200, 1, 1).unwrap();
-        assert_eq!(timing.candidate_blocks, 41);
+        assert_eq!(timing.candidate_blocks, 36);
     }
 
     #[test]
-    fn payment_start_reserve_is_in_addition_to_award_finality() {
+    fn fixed_swap_timeout_is_in_addition_to_award_finality() {
         let mut config = config();
-        config.policy.minimum_seconds_before_payment = 8_000;
-        let award_finality = config.ethereum.confirmations * config.ethereum.expected_block_seconds;
-        let minimum = award_finality + config.policy.minimum_seconds_before_payment;
+        config.policy.per_swap_processing_seconds = 8_000;
+        let award_finality = config.ethereum.receipt_timeout_seconds;
+        let minimum = award_finality + config.policy.per_swap_processing_seconds;
         assert!(qualification_timing(&config, minimum - 1, 1, 1).is_err());
         assert!(qualification_timing(&config, minimum, 1, 1).is_ok());
     }

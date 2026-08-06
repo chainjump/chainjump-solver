@@ -22,10 +22,8 @@ pub use monero::{PreparedWitness, WitnessBuilder};
 pub use preflight::{PreflightReport, preflight};
 pub use state::{BondLoss, BondLossReason, PaymentPhase, SolverState, StateStore, SwapRecord};
 
-/// Hard solver floor for the user-selected post-auction settlement window.
-pub const SOLVER_MINIMUM_SETTLEMENT_WINDOW_SECONDS: u64 = 2 * 60 * 60;
-/// Hard solver cap for intent difficulty relative to quorum-backed Monero difficulty.
-pub const SOLVER_MAXIMUM_DIFFICULTY_MULTIPLIER: u128 = 4;
+/// Absolute lower bound for the configurable post-auction settlement window.
+pub const MINIMUM_SAFE_SETTLEMENT_WINDOW_SECONDS: u64 = 2 * 60 * 60;
 /// Quorum-observed blocks waited before sending the stored Monero transaction
 /// to its deterministic propagation-only daemon.
 pub const PAYMENT_REBROADCAST_DELAY_BLOCKS: u64 = 2;

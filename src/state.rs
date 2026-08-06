@@ -119,6 +119,34 @@ pub enum PaymentPhase {
     Expired,
 }
 
+/// Irreversible single-domain work which must be ordered across swaps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SharedStage {
+    MoneroWallet,
+    #[cfg_attr(not(feature = "network-prover"), allow(dead_code))]
+    Prover,
+    EthereumSigner,
+}
+
+impl SharedStage {
+    const fn description(self) -> &'static str {
+        match self {
+            Self::MoneroWallet => "Monero wallet",
+            Self::Prover => "paid prover",
+            Self::EthereumSigner => "Ethereum signer",
+        }
+    }
+}
+
+/// Normal scheduler backpressure, not a swap failure. The autonomous runner
+/// retries after the earlier durable obligation advances.
+#[derive(Debug, thiserror::Error)]
+#[error("{stage} work is reserved for higher-priority swap {ahead}")]
+pub(crate) struct SharedStagePending {
+    stage: &'static str,
+    ahead: String,
+}
+
 /// Durable state associated with one deployment-local swap ID.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -535,6 +563,105 @@ impl SolverState {
         }
     }
 
+    /// Select the only swap allowed to enter a shared irreversible stage.
+    /// An interrupted operation is always resumed first; otherwise work is
+    /// earliest-settlement-deadline first with the swap ID as a stable tie
+    /// breaker. Ethereum transactions already signed to durable state are
+    /// additionally ordered by nonce.
+    pub(crate) fn ensure_shared_stage_turn(&self, swap_id: &str, stage: SharedStage) -> Result<()> {
+        let selected = match stage {
+            SharedStage::MoneroWallet => self
+                .earliest_deadline_swap(|record| {
+                    matches!(
+                        record.phase,
+                        PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared
+                    )
+                })?
+                .or(self.earliest_outstanding_obligation()?),
+            SharedStage::Prover => self
+                .earliest_deadline_swap(|record| {
+                    matches!(
+                        record.phase,
+                        PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
+                    )
+                })?
+                .or(self.earliest_outstanding_obligation()?),
+            SharedStage::EthereumSigner => {
+                let phase = self
+                    .swaps
+                    .get(swap_id)
+                    .map_or(PaymentPhase::Observed, |record| record.phase);
+                self.lowest_pending_evm_nonce_swap()?
+                    .or(if phase == PaymentPhase::ProofReady {
+                        self.earliest_outstanding_obligation()?
+                    } else {
+                        self.earliest_deadline_swap(|record| {
+                            record.phase == PaymentPhase::ProofReady
+                        })?
+                    })
+            }
+        };
+        if let Some(ahead) = selected
+            && ahead != swap_id
+        {
+            return Err(SharedStagePending {
+                stage: stage.description(),
+                ahead,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn earliest_deadline_swap(
+        &self,
+        mut eligible: impl FnMut(&SwapRecord) -> bool,
+    ) -> Result<Option<String>> {
+        let mut earliest: Option<(u64, &str)> = None;
+        for (swap_id, record) in &self.swaps {
+            if !eligible(record) {
+                continue;
+            }
+            let deadline = record
+                .intent_deadline_timestamp
+                .with_context(|| format!("scheduled swap {swap_id} omitted its deadline"))?;
+            let candidate = (deadline, swap_id.as_str());
+            if earliest.is_none_or(|current| candidate < current) {
+                earliest = Some(candidate);
+            }
+        }
+        Ok(earliest.map(|(_, swap_id)| swap_id.to_owned()))
+    }
+
+    fn earliest_outstanding_obligation(&self) -> Result<Option<String>> {
+        self.earliest_deadline_swap(|record| {
+            record.phase >= PaymentPhase::BidBroadcast
+                && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+        })
+    }
+
+    fn lowest_pending_evm_nonce_swap(&self) -> Result<Option<String>> {
+        let mut lowest: Option<(u64, &str)> = None;
+        for (swap_id, record) in &self.swaps {
+            let raw = match record.phase {
+                PaymentPhase::BidBroadcast => record.bid_raw_transaction.as_deref(),
+                PaymentPhase::SettlementBroadcast => record.settlement_raw_transaction.as_deref(),
+                _ => None,
+            };
+            let Some(raw) = raw else {
+                continue;
+            };
+            let nonce = SignedTransaction::from_raw_hex(raw)
+                .with_context(|| format!("decoding pending EVM transaction for {swap_id}"))?
+                .nonce;
+            let candidate = (nonce, swap_id.as_str());
+            if lowest.is_none_or(|current| candidate < current) {
+                lowest = Some(candidate);
+            }
+        }
+        Ok(lowest.map(|(_, swap_id)| swap_id.to_owned()))
+    }
+
     fn validate(&self, domain: &StateDomain) -> Result<()> {
         ensure!(
             self.version == STATE_VERSION,
@@ -756,6 +883,21 @@ impl SolverState {
         ensure!(
             !self.recovery_required(),
             "new bids are disabled while a committed swap requires recovery"
+        );
+        ensure!(
+            !self.swaps.values().any(|record| {
+                matches!(
+                    record.phase,
+                    PaymentPhase::BidBroadcast
+                        | PaymentPhase::PaymentPreparing
+                        | PaymentPhase::PaymentPrepared
+                        | PaymentPhase::ProofSubmitting
+                        | PaymentPhase::ProofRequested
+                        | PaymentPhase::ProofReady
+                        | PaymentPhase::SettlementBroadcast
+                )
+            }),
+            "new bids are disabled while an irreversible shared-stage operation is pending"
         );
         Ok(())
     }
@@ -1151,8 +1293,9 @@ mod tests {
     #[cfg(feature = "network-prover")]
     use super::ProverOperationGuard;
     use super::{
-        BondLoss, BondLossReason, PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord,
-        WalletOperationGuard, parent_directory,
+        BondLoss, BondLossReason, PaymentPhase, SharedStage, SharedStagePending,
+        SolverInstanceGuard, SolverState, StateStore, SwapRecord, WalletOperationGuard,
+        parent_directory,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -1226,6 +1369,101 @@ mod tests {
         record.intent_deadline_timestamp = Some(20);
         record.bid_transaction_hash = Some(hash);
         record.bid_raw_transaction = Some(raw);
+    }
+
+    #[test]
+    fn shared_stages_use_deadlines_but_resume_in_flight_work_first() {
+        let mut state = SolverState::new(&domain());
+        let earlier = state.record_mut(SWAP).unwrap();
+        earlier.phase = PaymentPhase::Awarded;
+        earlier.intent_deadline_timestamp = Some(100);
+        let later = state.record_mut(OTHER_SWAP).unwrap();
+        later.phase = PaymentPhase::Awarded;
+        later.intent_deadline_timestamp = Some(200);
+
+        state
+            .ensure_shared_stage_turn(SWAP, SharedStage::MoneroWallet)
+            .unwrap();
+        let error = state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
+            .unwrap_err();
+        assert!(error.downcast_ref::<SharedStagePending>().is_some());
+
+        state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::PaymentPrepared;
+        let error = state
+            .ensure_shared_stage_turn(SWAP, SharedStage::MoneroWallet)
+            .unwrap_err();
+        assert!(error.downcast_ref::<SharedStagePending>().is_some());
+        state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
+            .unwrap();
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::BidConfirmed;
+        state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::Awarded;
+        assert!(
+            state
+                .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
+                .unwrap_err()
+                .downcast_ref::<SharedStagePending>()
+                .is_some()
+        );
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::WitnessBuilt;
+        state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::WitnessBuilt;
+        state
+            .ensure_shared_stage_turn(SWAP, SharedStage::Prover)
+            .unwrap();
+        assert!(
+            state
+                .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::Prover)
+                .unwrap_err()
+                .downcast_ref::<SharedStagePending>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ethereum_stage_finishes_nonce_order_before_deadline_order() {
+        let mut state = SolverState::new(&domain());
+        let later_nonce = state.record_mut(SWAP).unwrap();
+        populate_bid_for(later_nonce, SWAP, 42, 8);
+        later_nonce.phase = PaymentPhase::BidBroadcast;
+        later_nonce.intent_deadline_timestamp = Some(100);
+        let earlier_nonce = state.record_mut(OTHER_SWAP).unwrap();
+        populate_bid_for(earlier_nonce, OTHER_SWAP, 43, 7);
+        earlier_nonce.phase = PaymentPhase::BidBroadcast;
+        earlier_nonce.intent_deadline_timestamp = Some(200);
+
+        state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::EthereumSigner)
+            .unwrap();
+        assert!(
+            state
+                .ensure_shared_stage_turn(SWAP, SharedStage::EthereumSigner)
+                .unwrap_err()
+                .downcast_ref::<SharedStagePending>()
+                .is_some()
+        );
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::ProofReady;
+        state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::ProofReady;
+        state
+            .ensure_shared_stage_turn(SWAP, SharedStage::EthereumSigner)
+            .unwrap();
+    }
+
+    #[test]
+    fn fresh_bids_pause_only_while_a_shared_operation_is_irreversible() {
+        let mut state = SolverState::new(&domain());
+        let record = state.record_mut(SWAP).unwrap();
+        record.phase = PaymentPhase::WitnessBuilt;
+        assert!(state.ensure_new_bid_allowed().is_ok());
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::ProofRequested;
+        assert!(state.ensure_new_bid_allowed().is_err());
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::PaymentRelayed;
+        assert!(state.ensure_new_bid_allowed().is_ok());
     }
 
     #[test]

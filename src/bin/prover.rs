@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 
 use chainjump_solver::{
     Config,
-    prover::{account, adopt_request, resume, submit},
+    prover::{account, adopt_request, format_prove, format_prove_per_billion_pgu, resume, submit},
     state::SolverInstanceGuard,
     workflow::parse_bytes32,
 };
@@ -55,21 +55,32 @@ async fn main() -> Result<()> {
         Command::Account => {
             let quote = account(&config).await?;
             println!("requester: {}", quote.requester);
-            println!("balance (PROVE wei): {}", quote.balance_wei);
+            println!("balance (PROVE): {}", format_prove(quote.balance_wei));
             println!(
-                "market price (PROVE wei/PGU): {}",
-                quote.market_price_per_pgu_wei
+                "market price (PROVE/billion PGU): {}",
+                format_prove_per_billion_pgu(quote.market_price_per_pgu_wei)
             );
             println!("market price timestamp: {}", quote.market_price_as_of);
-            println!("Groth16 base fee (PROVE wei): {}", quote.base_fee_wei);
             println!(
-                "configured price cap (PROVE wei/PGU): {}",
-                quote.configured_price_per_pgu_wei
+                "Groth16 base fee (PROVE): {}",
+                format_prove(u128::from(quote.base_fee_wei))
+            );
+            println!(
+                "configured price cap (PROVE/billion PGU): {}",
+                format_prove_per_billion_pgu(u128::from(quote.configured_price_per_pgu_wei))
             );
             println!("PGU limit: {}", quote.pgu_limit);
             println!(
-                "maximum request cost (PROVE wei): {}",
-                quote.maximum_cost_wei
+                "maximum request cost (PROVE): {}",
+                format_prove(quote.maximum_cost_wei)
+            );
+            println!(
+                "per-swap reservation cap (PROVE): {}",
+                quote.maximum_total_cost_cap_prove
+            );
+            println!(
+                "admission cushion (PROVE): {}",
+                quote.requester_balance_cushion_prove
             );
         }
         Command::Submit {

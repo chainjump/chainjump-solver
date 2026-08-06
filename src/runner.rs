@@ -12,10 +12,14 @@ use tokio::{sync::Mutex, task::JoinSet, time::sleep};
 
 use crate::{
     Config,
+    config::format_xmr,
     ethereum::{ChainjumpContract, SwapTerminalEvent, SwapTerminalOutcome},
     pricing::{FiatQuote, PriceOracle},
     prover::advance_proof,
-    state::{BondLoss, BondLossReason, PaymentPhase, SolverInstanceGuard, StateStore, SwapRecord},
+    state::{
+        BondLoss, BondLossReason, PaymentPhase, SharedStagePending, SolverInstanceGuard,
+        StateStore, SwapRecord,
+    },
     workflow::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
         ensure_live_matches_snapshot, place_bid, place_bid_with_quote, prepare_payment,
@@ -308,6 +312,10 @@ async fn run_swap(
                 sleep(retry_delay).await;
                 continue;
             }
+            if error.downcast_ref::<SharedStagePending>().is_some() {
+                sleep(retry_delay).await;
+                continue;
+            }
             let phase = status(config, swap_id)?.phase;
             if phase >= PaymentPhase::BidBroadcast
                 && !matches!(phase, PaymentPhase::Settled | PaymentPhase::Expired)
@@ -363,16 +371,16 @@ async fn determine_and_place_bid(
         return Ok(());
     }
     let quote = bid_admission.quote(config).await?;
-    let bid = quote.bid_xmr_atomic(live.eth_principal)?;
+    let bid = quote.bid_xmr_atomic(&config.pricing, live.eth_principal)?;
     ensure!(
         bid > live.best_xmr_amount,
         "fiat-derived bid {bid} does not improve current best {}",
         live.best_xmr_amount
     );
     eprintln!(
-        "swap {} bidding {} atomic XMR (KuCoin ETH-USDT bid {}/XMR-USDT ask {}; Kraken ETH/USD bid {}/XMR/USD ask {})",
+        "swap {} bidding {} XMR (KuCoin ETH-USDT bid {}/XMR-USDT ask {}; Kraken ETH/USD bid {}/XMR/USD ask {})",
         format_swap_id(swap_id),
-        bid,
+        format_xmr(bid),
         quote.kucoin_eth_usdt_bid,
         quote.kucoin_xmr_usdt_ask,
         quote.kraken_eth_usd_bid,
@@ -836,11 +844,11 @@ mod tests {
         );
         assert_eq!(
             intent_scan_range(&config, 1_000, Some(1_000)).unwrap(),
-            (988, 1_000)
+            (997, 1_000)
         );
         assert_eq!(
             intent_scan_range(&config, 1_000, Some(1_001)).unwrap(),
-            (988, 1_000)
+            (997, 1_000)
         );
     }
 }

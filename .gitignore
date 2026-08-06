@@ -2,8 +2,11 @@
 /cache/
 /out/
 /state/
+/config/solver.toml
 /.env
 *.key
+*.password
+*.secret
 *.proof
 *.witness
 *.request-id

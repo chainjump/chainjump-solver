@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use chainjump_solver::runner::run;
 use chainjump_solver::{
     Config,
+    config::parse_xmr_amount,
     state::SolverInstanceGuard,
     workflow::{
         build_witness, check_preflight, confirm_award, confirm_payment, parse_bytes32, place_bid,
@@ -40,12 +41,14 @@ enum Command {
     /// Run all mandatory checks without bidding.
     Preflight {
         swap_id: String,
-        bid_xmr_atomic: u64,
+        /// Bid amount in XMR, with at most 12 decimal places.
+        bid_xmr: String,
     },
     /// Sign, durably record, broadcast, and confirm a bid.
     Bid {
         swap_id: String,
-        bid_xmr_atomic: u64,
+        /// Bid amount in XMR, with at most 12 decimal places.
+        bid_xmr: String,
     },
     /// Wait for an auction result to reach configured EVM finality.
     ConfirmAward { swap_id: String },
@@ -98,20 +101,16 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&resume_bidding(&config, swap_id)?)?
             );
         }
-        Command::Preflight {
-            swap_id,
-            bid_xmr_atomic,
-        } => {
+        Command::Preflight { swap_id, bid_xmr } => {
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let report = check_preflight(&config, swap_id, bid_xmr_atomic).await?;
+            let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
+            let report = check_preflight(&config, swap_id, bid).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Command::Bid {
-            swap_id,
-            bid_xmr_atomic,
-        } => {
+        Command::Bid { swap_id, bid_xmr } => {
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let receipt = place_bid(&config, swap_id, bid_xmr_atomic).await?;
+            let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
+            let receipt = place_bid(&config, swap_id, bid).await?;
             println!("bid transaction: {:#x}", receipt.transaction_hash);
             println!("confirmed in block: {}", receipt.block_number);
         }

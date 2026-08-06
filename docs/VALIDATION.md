@@ -11,9 +11,10 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --release --locked`: 101 library tests, 1 CLI test, and 1 integration test passed,
-  including strict
-  configuration/state tests, fixed Monero vectors, Base58/varint/property regressions, a complete
+- `cargo test --release --locked --all-targets`: 110 library tests, 1 CLI test, and 1 integration
+  test passed, including strict configuration/state tests, exact operator-facing XMR parsing,
+  configurable bid-formula arithmetic, whole-PROVE proof-unit conversions, fixed Monero vectors,
+  Base58/varint/property regressions, and a complete
   mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
   requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
   public-values fixture shared with Solidity. Recovery tests permit automatic reconstruction only
@@ -22,17 +23,20 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   additional inclusion block reserved by timing policy.
   The production preflight policy path rejects malformed and valid-checksum wrong-network addresses,
   wallet/address-domain disagreement, unsupported or uneconomic amounts, stale heights, any height
-  above the quorum-backed common Monero tip plus one, settlement windows below 7,200 seconds,
-  difficulty above four times quorum-backed network difficulty, and additional infeasible
-  timing/probability combinations. Configuration additionally enforces 12 Ethereum confirmations,
+  above the quorum-backed common Monero tip plus one, settlement windows below the configured
+  (at least 7,200-second) floor, difficulty above the configurable nonzero multiplier (which has no
+  solver-imposed upper bound), and additional infeasible timing/probability combinations.
+  Configuration additionally enforces three Ethereum confirmations,
   non-optimistic 12/120-second Ethereum/Monero timing, at most three blocks of Monero tip skew,
-  60-second payment polling, and a 95% qualification floor. Ethereum mocks also require
+  60-second payment polling, and a 99.9% qualification floor. Ethereum mocks also require
   secondary-provider agreement, every-provider pending-nonce constraints, exact-hash recovery,
   broadcast fallback through a secondary, and the conservative lowest provider height for
   finality. Autonomous-runner regressions cover exact 80%
   KuCoin / 20% Kraken provider-ratio arithmetic, complete one-hour candle TWAPs, the exact 10%
   deviation boundary, provider-agreed intent-log decoding, durable scan state, aggregate multi-swap
-  XMR/ETH/prover reservations, local EVM nonce recovery, and rejection of a second runner. The
+  XMR/ETH/prover reservations plus the dedicated PROVE cushion, fixed per-swap deadline slots,
+  earliest-deadline shared-stage ordering, local EVM nonce recovery, and rejection of a second
+  runner. The
   persisted auction-closure block hash must
   remain canonical at the configured depth; mocks reject receipt disagreement and deep
   reorganizations. Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet,
@@ -56,6 +60,8 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 - `cargo check --release --locked` and
   `cargo check --release --all-targets --no-default-features --locked`: passed for both the normal
   end-to-end solver and the core-only diagnostic build without invoking a network.
+- `cargo test --release --locked --lib --no-default-features`: 103 core tests passed after the final
+  fixed-slot and full award-wait reserve simplification.
 - The default SP1 client ELF/vkey and interrupted-request recovery tests passed without a network
   call.
 - `cargo clippy --release --all-targets --all-features --locked -- -D warnings`: passed.

@@ -53,7 +53,10 @@ Before a new bid, the runner also checks the exact SP1 requester key, reviewed E
 registration, live request quote/caps, and enough requester balance for the configured maximum cost
 of every outstanding swap which can still need a proof. The slow live prover read runs immediately
 before the state lock; aggregate reservation and signing admission run inside it so committed
-recovery is not blocked on the prover. It pins the signer, wallet/account,
+recovery is not blocked on the prover. Deadline admission pessimistically gives every unresolved
+swap one complete configurable processing slot and checks the cumulative slots in deadline order.
+That duration can reject a bid but is never consulted to stop progress after commitment. It pins
+the signer, wallet/account,
 requester, confirmation depth, proof-request parameters, and reviewed artifacts into a durable
 trust-domain digest. A different key, open wallet, or recovery-critical configuration cannot be
 silently adopted by an existing state file.
@@ -70,6 +73,11 @@ makes progress. State corruption/trust-domain mismatch and worker panic are proc
 continuing around either would make internal invariants unknowable. Ordinary dependency failure is
 not process-fatal after commitment: the runner retries it because stopping proof or settlement can
 lose XMR and bond.
+
+Estimated timing reserves prevent new exposure but never prevent payment, proof
+generation/recovery, or settlement after a bid is signed. Those actions continue until the actual
+immutable intent deadline. This deliberately prefers an attempt with diminishing success
+probability over guaranteeing loss by stopping committed work.
 
 Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
 deliberately; changing fee fields changes the signed transaction hash and must be recorded as an
@@ -88,7 +96,11 @@ The prover requester key must be dedicated to this solver and state file. Automa
 submission recovery treats its nonce and filtered request history as one serialized request domain;
 using the same key elsewhere invalidates that assumption. The solver allows only one unresolved paid
 request in that domain at a time, brackets paid creation/adoption with a cross-process lock, and
-excludes request IDs already assigned to another local swap when reconciling history.
+excludes request IDs already assigned to another local swap when reconciling history. Before each
+new bid, local admission accounting reserves the configured worst-case request cost for every
+committed swap through `proof_ready`, plus a dedicated requester-balance cushion of at least one more
+maximum-cost request. SP1 does not lock these future reservations, so external use of the requester
+balance can still invalidate the guarantee.
 
 `monero-wallet-rpc` can spend the wallet. Bind it to loopback, use authentication, firewall it, and
 run it as a dedicated OS account. The primary daemon must be locally trusted, fully synchronized,
@@ -105,12 +117,17 @@ unconfirmed for two quorum-observed blocks. That node learns the same transactio
 the wallet's daemon. Its URL is persisted before transmission and it never participates in tip,
 block, difficulty, or transaction-data quorum decisions.
 
-The minimum payment-time reserve budgets three Monero blocks: two to reach the fallback threshold
-and one more for inclusion after repropagation. EVM submission time must cover configured
+Payment begins as soon as the auction-closed EVM award reaches configured finality. The minimum
+payment-time reserve nevertheless budgets three later Monero blocks: two to reach the fallback
+threshold if the initial relay stalls and one more for inclusion after repropagation. It imposes no
+three-block delay before payment. EVM submission time must cover configured
 confirmation depth, and EVM submission plus the safety margin must cover the receipt timeout.
-Configuration cannot weaken the model below 12 Ethereum confirmations, 12-second Ethereum slots,
-120-second Monero blocks, a 95% qualification probability, one Monero block of safety margin, or
-raise trusted-daemon skew above three blocks/payment polling above 60 seconds.
+Configuration cannot weaken the model below three Ethereum confirmations, 12-second Ethereum slots,
+120-second Monero blocks, a two-hour settlement window, a 99.9% qualification probability, one
+Monero block of safety margin, or set a zero difficulty multiplier, trusted-daemon skew above three
+blocks, or payment polling above 60 seconds. There is no solver-imposed upper bound on the
+operator-selected difficulty multiplier; probability, link-count, and deadline feasibility checks
+still apply independently.
 
 ## Deployment binding
 

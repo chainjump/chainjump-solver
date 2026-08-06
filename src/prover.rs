@@ -27,10 +27,10 @@ use sp1_sdk::{
 
 use crate::{
     CHAINJUMP_ELF_SHA256, CHAINJUMP_PROGRAM_VKEY, Config, SP1_GROTH16_SELECTOR,
-    config::read_secret_file,
+    config::{PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE, read_secret_file},
     ethereum::ChainjumpContract,
-    state::{PaymentPhase, ProverOperationGuard, StateStore},
-    workflow::parse_bytes32,
+    state::{PaymentPhase, ProverOperationGuard, SharedStage, StateStore},
+    workflow::{ensure_before_settlement_deadline, parse_bytes32},
 };
 
 const SUBMISSION_VISIBILITY_GRACE: Duration = Duration::from_secs(30);
@@ -45,6 +45,31 @@ pub struct NetworkQuote {
     pub configured_price_per_pgu_wei: u64,
     pub pgu_limit: u64,
     pub maximum_cost_wei: u128,
+    pub maximum_total_cost_cap_prove: u128,
+    pub requester_balance_cushion_prove: u128,
+}
+
+/// Render SP1's 18-decimal base-unit amounts in operator-facing PROVE units.
+pub fn format_prove(amount_wei: u128) -> String {
+    let whole = amount_wei / PROVE_WEI_PER_PROVE;
+    let remainder = amount_wei % PROVE_WEI_PER_PROVE;
+    if remainder == 0 {
+        return whole.to_string();
+    }
+    let fractional = format!("{remainder:018}");
+    format!("{whole}.{}", fractional.trim_end_matches('0'))
+}
+
+/// Render an SDK price in operator-facing PROVE per billion PGU.
+pub fn format_prove_per_billion_pgu(amount_wei_per_pgu: u128) -> String {
+    let scale = PROVE_WEI_PER_PROVE / PGU_PER_PROOF_PRICE_UNIT;
+    let whole = amount_wei_per_pgu / scale;
+    let remainder = amount_wei_per_pgu % scale;
+    if remainder == 0 {
+        return whole.to_string();
+    }
+    let fractional = format!("{remainder:09}");
+    format!("{whole}.{}", fractional.trim_end_matches('0'))
 }
 
 struct ProofJob {
@@ -83,11 +108,17 @@ pub async fn advance_proof(
     evm_proof_path: &Path,
 ) -> Result<B256> {
     let key = format!("0x{}", hex::encode(swap_id));
-    let phase = open_state(config)?
-        .state
-        .record(&key)?
-        .context("swap has no local state")?
-        .phase;
+    let phase = {
+        let store = open_state(config)?;
+        store
+            .state
+            .ensure_shared_stage_turn(&key, SharedStage::Prover)?;
+        store
+            .state
+            .record(&key)?
+            .context("swap has no local state")?
+            .phase
+    };
     match phase {
         PaymentPhase::WitnessBuilt => submit(config, swap_id, sdk_proof_path, evm_proof_path).await,
         PaymentPhase::ProofSubmitting => {
@@ -377,6 +408,9 @@ async fn request_new_proof_with_store(
     let started_at = unix_time()?;
     {
         let mut store = open_state(config)?;
+        store
+            .state
+            .ensure_shared_stage_turn(&key, SharedStage::Prover)?;
         let phase = store
             .state
             .record(&key)?
@@ -503,7 +537,7 @@ fn is_recovery_candidate(
             .max_price_per_pgu
             .as_deref()
             .and_then(|value| value.parse::<u64>().ok())
-            == Some(config.proof.maximum_price_per_pgu_wei)
+            == config.proof.maximum_price_per_pgu_wei().ok()
         && request.created_at >= started_at.saturating_sub(5)
         && request.created_at <= now.saturating_add(30)
         && request.deadline >= started_at
@@ -754,20 +788,11 @@ async fn ensure_live_proof_context(config: &Config, job: &ProofJob) -> Result<()
     let auction_end = u64::try_from(live.auction_end_timestamp)
         .context("auction timestamp does not fit host clock")?;
     ensure!(clock.timestamp >= auction_end, "award is not final yet");
-    let deadline = u64::try_from(live.deadline_timestamp)
-        .context("settlement deadline does not fit host clock")?;
-    let reserve = config
-        .policy
-        .proof_latency_seconds
-        .checked_add(config.policy.evm_submission_seconds)
-        .and_then(|value| value.checked_add(config.policy.timing_safety_margin_seconds))
-        .context("proof submission time reserve overflow")?;
-    ensure!(
-        deadline
-            .checked_sub(clock.timestamp)
-            .is_some_and(|remaining| remaining >= reserve),
-        "too little settlement time remains to buy a proof"
-    );
+    ensure_before_settlement_deadline(
+        live.deadline_timestamp,
+        clock.timestamp,
+        "buy or recover a proof",
+    )?;
     Ok(())
 }
 
@@ -776,6 +801,8 @@ async fn query_quote(
     client: &NetworkClient,
     requester: String,
 ) -> Result<NetworkQuote> {
+    let maximum_price_per_pgu_wei = config.proof.maximum_price_per_pgu_wei()?;
+    let maximum_total_cost_wei = config.proof.maximum_total_cost_wei()?;
     let balance = client
         .get_balance()
         .await
@@ -801,7 +828,7 @@ async fn query_quote(
         "SP1 market quote is stale"
     );
     ensure!(
-        market.wei <= u128::from(config.proof.maximum_price_per_pgu_wei),
+        market.wei <= u128::from(maximum_price_per_pgu_wei),
         "current SP1 market price exceeds the configured cap"
     );
     let params = client
@@ -816,27 +843,24 @@ async fn query_quote(
         "SP1 network returned a zero price tick"
     );
     ensure!(
-        config
-            .proof
-            .maximum_price_per_pgu_wei
-            .is_multiple_of(params.tick_size),
+        maximum_price_per_pgu_wei.is_multiple_of(params.tick_size),
         "configured proof price cap is not aligned to the network tick"
     );
     let rpc_price = parse_u64(&params.max_price_per_pgu, "RPC max price per PGU")?;
     ensure!(
-        config.proof.maximum_price_per_pgu_wei >= rpc_price,
+        maximum_price_per_pgu_wei >= rpc_price,
         "configured proof price cap is below the current RPC quote"
     );
     let base_fee = parse_u64(&params.base_fee, "Groth16 base fee")?;
     let maximum_cost = u128::from(base_fee)
         .checked_add(
-            u128::from(config.proof.maximum_price_per_pgu_wei)
+            u128::from(maximum_price_per_pgu_wei)
                 .checked_mul(u128::from(config.proof.pgu_limit))
                 .context("proof request variable cost overflow")?,
         )
         .context("proof request cost overflow")?;
     ensure!(
-        maximum_cost <= config.proof.maximum_total_cost_wei,
+        maximum_cost <= maximum_total_cost_wei,
         "proof request cap exceeds configured maximum total cost"
     );
     ensure!(
@@ -849,9 +873,11 @@ async fn query_quote(
         market_price_per_pgu_wei: market.wei,
         market_price_as_of: market.as_of,
         base_fee_wei: base_fee,
-        configured_price_per_pgu_wei: config.proof.maximum_price_per_pgu_wei,
+        configured_price_per_pgu_wei: maximum_price_per_pgu_wei,
         pgu_limit: config.proof.pgu_limit,
         maximum_cost_wei: maximum_cost,
+        maximum_total_cost_cap_prove: config.proof.maximum_total_cost_prove,
+        requester_balance_cushion_prove: config.proof.requester_balance_cushion_prove,
     })
 }
 
@@ -1034,13 +1060,26 @@ mod tests {
     };
 
     use super::{
-        SUBMISSION_VISIBILITY_GRACE, SubmissionRecovery, ensure_approved_vkey,
-        is_recovery_candidate, load_approved_elf, submission_recovery_action,
+        SUBMISSION_VISIBILITY_GRACE, SubmissionRecovery, ensure_approved_vkey, format_prove,
+        format_prove_per_billion_pgu, is_recovery_candidate, load_approved_elf,
+        submission_recovery_action,
     };
     use crate::{CHAINJUMP_PROGRAM_VKEY, Config};
 
     fn config() -> Config {
         toml::from_str(include_str!("../config/example.toml")).unwrap()
+    }
+
+    #[test]
+    fn formats_operator_facing_prove_units() {
+        assert_eq!(format_prove(10_000_000_000_000_000_000), "10");
+        assert_eq!(format_prove(1_250_000_000_000_000_000), "1.25");
+        assert_eq!(format_prove_per_billion_pgu(1_000_000_000), "1");
+        assert_eq!(format_prove_per_billion_pgu(1), "0.000000001");
+        assert_eq!(
+            format_prove_per_billion_pgu(u128::MAX),
+            "340282366920938463463374607431.768211455"
+        );
     }
 
     fn matching_request(config: &Config, requester: &[u8], started_at: u64) -> ProofRequest {
@@ -1056,7 +1095,13 @@ mod tests {
             created_at: started_at,
             gas_limit: config.proof.pgu_limit,
             min_auction_period: config.proof.minimum_auction_period_seconds,
-            max_price_per_pgu: Some(config.proof.maximum_price_per_pgu_wei.to_string()),
+            max_price_per_pgu: Some(
+                config
+                    .proof
+                    .maximum_price_per_pgu_wei()
+                    .unwrap()
+                    .to_string(),
+            ),
             ..Default::default()
         }
     }
@@ -1090,7 +1135,8 @@ mod tests {
             started_at + 10,
         ));
 
-        request.max_price_per_pgu = Some((config.proof.maximum_price_per_pgu_wei + 1).to_string());
+        request.max_price_per_pgu =
+            Some((config.proof.maximum_price_per_pgu_wei().unwrap() + 1).to_string());
         assert!(!is_recovery_candidate(
             &config,
             &request,

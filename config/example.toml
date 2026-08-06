@@ -11,7 +11,7 @@ expected_minimum_settlement_window_seconds = 600
 expected_maximum_settlement_window_seconds = 7200
 signer_key_file = "state/ethereum.key"
 expected_signer_address = "0x2222222222222222222222222222222222222222"
-confirmations = 12
+confirmations = 3
 expected_block_seconds = 12
 bid_gas_limit = 300000
 settle_gas_limit = 2000000
@@ -39,26 +39,30 @@ account_index = 0
 expected_primary_address = "4ADT1BtbxqEWeMKp9GgPr2NeyJXXtNxvoDawpyA4WpzFcGcoHUvXeijE66DNfohE9r1bQYaBiQjEtKE7CtkTdLwiDznFzra"
 subaddress_indices = []
 transfer_priority = 1
-fee_reserve_atomic = 100000000
+fee_reserve_xmr = "0.0001"
 expected_block_seconds = 120
 payment_poll_seconds = 15
 
 [pricing]
 poll_seconds = 5
 request_timeout_seconds = 10
+bid_price_multiplier = "0.99"
+bid_fixed_subtraction_xmr = "0.003"
 
 [policy]
-maximum_xmr_atomic = 100000000000000
+maximum_xmr = 5
 maximum_bond_wei = 10000000000000000000
 minimum_profit_wei = 10000000000000000
 estimated_proof_cost_wei = 10000000000000000
 estimated_evm_cost_wei = 230000000000000000
 maximum_min_height_lag_blocks = 20
-minimum_qualification_probability_ppm = 950000
-proof_latency_seconds = 900
-evm_submission_seconds = 300
+minimum_settlement_window_seconds = 7200
+maximum_difficulty_multiplier = 4
+minimum_qualification_probability_ppm = 999000
+proof_latency_seconds = 300
+evm_submission_seconds = 600
 timing_safety_margin_seconds = 600
-minimum_seconds_before_payment = 2400
+per_swap_processing_seconds = 2400
 allow_contract_bidder = false
 
 [proof]
@@ -68,12 +72,13 @@ expected_requester_address = "0x3333333333333333333333333333333333333333"
 network_rpc_url = "https://rpc.mainnet.succinct.xyz"
 cycle_limit = 6500000000
 pgu_limit = 8000000000
-request_timeout_seconds = 900
-auction_timeout_seconds = 600
+request_timeout_seconds = 240
+auction_timeout_seconds = 180
 minimum_auction_period_seconds = 15
 maximum_market_price_age_seconds = 120
-maximum_price_per_pgu_wei = 1000000000
-maximum_total_cost_wei = 10000000000000000000
+maximum_price_per_billion_pgu_prove = 1
+maximum_total_cost_prove = 10
+requester_balance_cushion_prove = 10
 
 [storage]
 state_file = "state/solver-state.json"

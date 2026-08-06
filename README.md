@@ -86,6 +86,10 @@ install -m 0600 /dev/null state/wallet-rpc.password
 install -m 0600 /dev/null state/prover.key
 ```
 
+The repository ignores `/state/`, `*.key`, `*.password`, `*.secret`, and the default operational
+`config/solver.toml`. Keep all secret files under the private state directory even when using a
+different filename; Git cannot infer that an arbitrary configured path contains a secret.
+
 `contract_code_keccak` is the Keccak-256 of the actual deployed runtime, including constructor
 immutables. Obtain it independently from the reviewed deployment record. A source-build hash is
 not a substitute. `deployment_block` is the block containing that deployment; the runner uses it as
@@ -100,8 +104,10 @@ Kraken [tickers](https://docs.kraken.com/api-reference/market-data/get-ticker-in
 [one-minute OHLC](https://docs.kraken.com/api-reference/market-data/get-ohlc-data). The executable
 rate is `0.8 × (KuCoin ETH-USDT bid / XMR-USDT ask) + 0.2 × (Kraken ETH-USD bid / XMR-USD ask)`.
 Weighting provider-local ratios avoids treating USDT as exactly equal to USD. For an intent
-principal `P` ETH, the exact atomic-XMR amount remains
-`floor(P × weighted_rate × 0.99 × 10^12) - 3,000,000,000`.
+principal `P` ETH, multiplier `M`, and fixed subtraction `S` XMR, the bid is
+`floor_to_12_decimals(P × weighted_rate × M) - S`. The example config sets
+`pricing.bid_price_multiplier = "0.99"` and `pricing.bid_fixed_subtraction_xmr = "0.003"`.
+Both are strings so parsing remains exact and no floating-point value enters bid arithmetic.
 
 Each executable price must be within 10% of its one-hour TWAP, defined as the equal-time average of
 OHLC4 over exactly 60 completed one-minute candles. Each provider-local ETH/XMR ratio must also be
@@ -116,10 +122,29 @@ price. A missing minute still blocks bidding because neither exchange documents 
 which to fill it (KuCoin explicitly may omit no-tick intervals). The next bid requires a newly
 complete, healthy window; won swaps continue independently of market-data health.
 
-`maximum_bond_wei` and `maximum_xmr_atomic` are independent loss-exposure caps. Proof-request
-timeout must fit inside `proof_latency_seconds`; this prevents a paid request from remaining live
-after the time budget reserved for proving. The example cycle and PGU limits are not a substitute
-for measuring a fresh fulfilled proof for the current ELF.
+`maximum_bond_wei` and `maximum_xmr` are independent loss-exposure caps. The example XMR cap is
+`maximum_xmr = 5`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
+strings. Proof-request timeout must leave at least 60 seconds inside `proof_latency_seconds` for
+local steps; this prevents a paid request from consuming the complete time budget reserved for
+proving. The example reserves 300 seconds for the complete payment-confirmed through
+locally-verified-proof path and gives the paid request 240 seconds of that total. The example cycle
+and PGU limits are not a substitute for measuring a fresh fulfilled proof for the current ELF.
+
+`policy.minimum_settlement_window_seconds` and `policy.maximum_difficulty_multiplier` are
+operator-selectable admission limits. The settlement window cannot be configured below 7,200
+seconds. The example difficulty multiplier is `4`, but validation accepts any nonzero integer; the
+qualification-probability and usable-link checks remain independent admission limits.
+`minimum_qualification_probability_ppm` is also configurable from `999000` (99.9%) through
+`1000000`. `per_swap_processing_seconds` is a configurable admission-only duration assigned to
+each unresolved swap; the example uses 2,400 seconds. It is never a runtime timer or phase gate.
+Proof monetary configuration uses operator-facing PROVE units:
+`maximum_price_per_billion_pgu_prove` is whole PROVE per 1,000,000,000 PGU, while
+`maximum_total_cost_prove` and `requester_balance_cushion_prove` are whole PROVE balances. The
+cushion must be at least one maximum-cost request and is never allocated to new bid exposure. The
+solver performs checked conversion to SP1's 18-decimal base units only at the SDK boundary.
+
+The example and minimum accepted EVM finality depth are three blocks. Raising `confirmations` is
+supported; lowering it below three is rejected.
 
 Validate local configuration without network access:
 
@@ -170,20 +195,45 @@ signs and confirms settlement. Losing or rejecting an auction creates no Monero 
 
 Payment preparation and relay are serialized across workers and processes. A preparing or prepared
 unrelayed transaction must be resolved before another swap may ask the wallet to select outputs;
-bidding, confirmation, and proof work remain concurrent. A separate lifetime lock rejects a second
-autonomous runner or overlapping state-mutating diagnostic command using the same state file.
+bidding, chain confirmation, and witness work remain concurrent. Paid proof requests use one
+dedicated requester and queue one at a time. The earliest outstanding settlement deadline owns the
+wallet and prover path end to end, except that an already-started durable operation is always
+recovered before new work. EVM
+transactions use contiguous nonces and the next transaction is not signed until the lowest durable
+nonce confirms; proof-ready settlements take priority over fresh bids. A separate lifetime lock
+rejects a second autonomous runner or overlapping state-mutating diagnostic command using the same
+state file.
 Before signing each new bid, the solver reserves XMR, fee, bond, bid-gas, settlement-gas, and the
-configured maximum SP1 request cost across every outstanding swap. It also derives a local nonce
-floor from all persisted raw EVM transactions. The first transaction adopts the dedicated signer's
-provider-agreed pending nonce; thereafter an external nonce advance, duplicate, gap, wrong signer,
-wrong chain/contract, or calldata/state mismatch is rejected. Do not use the Ethereum signer or
-SP1 requester outside this state domain.
+configured maximum SP1 request cost across every outstanding swap. It additionally assumes every
+signed bid wins and simulates a conservative serial earliest-deadline-first schedule. Every
+unresolved obligation, including the candidate, receives one complete
+`per_swap_processing_seconds` slot regardless of its current phase. For aligned deadlines this is
+the configured duration multiplied by the resulting active-swap count; with different deadlines,
+the same cumulative check is applied to each swap in deadline order. A bid which would make any
+slot miss its immutable deadline is not signed. The duration is validated to cover payment
+propagation, the complete proof budget, EVM confirmation, and the safety margin. It also derives a
+local nonce floor from all persisted raw EVM transactions. The first
+transaction adopts the dedicated signer's provider-agreed pending nonce;
+thereafter an external nonce advance, duplicate, gap, wrong signer, wrong chain/contract, or
+calldata/state mismatch is rejected. Do not use the Ethereum signer or SP1 requester outside this
+state domain.
+
+An unresolved bid keeps its prospective XMR, ETH, and proof funding reserved. Once the canonical
+auction result proves that the bid lost, its record advances to `expired` and is excluded from every
+future aggregate reservation. Multiple wins are allowed to remain active and queue at the shared
+wallet, prover, and EVM nonce boundaries.
 
 Before committing a bid, failed pricing or preflight exits without changing state. Once a bid has
 been durably committed, pricing is no longer consulted: the process remains active and retries
 provider, daemon, wallet, and prover failures behind the same safety checks. Every irreversible
 boundary is durable, so after a host or process restart, run the same command; it discovers new
 intents and resumes every recorded nonterminal swap from its durable phase.
+
+The per-swap duration and proof-latency estimate govern new-bid admission only. Once a bid is
+signed, neither estimate blocks payment preparation/relay, confirmation, proof generation/recovery,
+or settlement signing. The solver continues those actions while the provider-agreed EVM timestamp
+is strictly below the intent's creation-time `deadlineTimestamp`; only that protocol deadline ends
+the attempt.
 
 Bid admission additionally verifies the reviewed ELF/vkey, exact requester key, program
 registration, current prover quote/caps, and live requester balance immediately before the locked
@@ -217,7 +267,8 @@ retained for inspection and controlled diagnostics.
 Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor
 is checked again immediately before the solver sends XMR. A deep EVM reorganization therefore fails
-closed before payment.
+closed before payment. The runner begins payment immediately after this finalized award check; it
+does not wait for any additional Monero blocks before preparing or relaying the transaction.
 
 The solver accepts `minPaymentHeight` through the next block after the current quorum-backed Monero
 tip. Thus `tip + 1` is immediately relayable, while `tip + 2` is rejected rather than waited on.
@@ -231,7 +282,8 @@ If a relayed payment is still not included after two quorum-observed Monero bloc
 propagates the stored raw bytes to one deterministic node from `rebroadcast_daemon_urls`. The
 selected URL is durably fixed before the call; retries may resend to that node after an ambiguous
 result but never widen the set of nodes receiving the payment. Admission and relay timing reserve
-the two-block detection delay plus one further inclusion block before proof and EVM reserves.
+the two-block detection delay plus one further inclusion block before proof and EVM reserves. These
+three blocks are deadline budget for a stalled payment, not a pre-payment delay.
 
 Proof recovery is automatic too. The solver registers the reviewed program before recording the
 requester's nonce and submission time. A recorded request ID is resumed directly. If the submit
@@ -241,7 +293,10 @@ nonce it waits through a visibility grace period before safely trying again, and
 nonce but no visible match it keeps reconciling instead of blindly creating another request. The
 configured prover identity must therefore be dedicated to this solver and must not be used by a
 separate process. The state machine also permits only one unresolved paid proof request in that
-requester domain at a time.
+requester domain at a time. Before a new bid is signed, the live requester balance must cover one
+full `maximum_total_cost_prove` reservation for that bid, one for every other committed swap below
+`proof_ready`, and `requester_balance_cushion_prove`. This is conservative local accounting rather
+than an SP1-side lock; exclusive use of the requester key is therefore mandatory.
 
 The settlement call is permissionless, but the contract always pays the recorded winner. The
 solver checks that the payment txid was consumed after configured EVM confirmations.
@@ -255,8 +310,9 @@ Before every bid, the implementation checks:
 - an authenticated loopback official wallet whose configured account address matches durable state
   and whose height lies within the trusted daemon range;
 - a non-stale `minPaymentHeight` no greater than the current common Monero tip plus one;
-- a settlement window of at least 7,200 seconds and intent difficulty no greater than four times
-  quorum-backed network difficulty;
+- a settlement window at least the configured floor (never below 7,200 seconds) and intent
+  difficulty no greater than the configured nonzero multiplier of quorum-backed network
+  difficulty;
 - unlocked wallet balance, XMR and bond exposure caps, fee reserve, a conservatively rounded current
   fiat XMR cost, fixed costs, and minimum profit;
 - exact checked bond-floor arithmetic and bidder ETH balance;

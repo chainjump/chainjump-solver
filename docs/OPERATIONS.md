@@ -36,6 +36,28 @@ observed -> bid_broadcast -> bid_confirmed -> awarded
 records the dedicated requester nonce and local submission time so the runner can automatically
 reconcile a paid remote request even when its response is lost.
 
+The runner starts one worker per active swap. The earliest outstanding settlement deadline owns the
+serialized wallet/prover/settlement path until it completes; a durable operation already in
+progress is recovered first. EVM signing allocates contiguous nonces, confirms the lowest durable
+nonce before signing another transaction, and prioritizes proof-ready settlements over fresh bids.
+Independent discovery and canonical confirmation can continue concurrently. Multiple wins
+therefore queue instead of being rejected. Before a new bid is signed, a conservative serial
+schedule assumes every signed bid wins and gives every unresolved obligation one complete
+`policy.per_swap_processing_seconds` slot. For equal deadlines, admission therefore requires the
+resulting swap count multiplied by this duration to fit; for differing deadlines, it checks every
+cumulative slot in earliest-deadline order. The configured duration must contain payment
+propagation, complete proof, EVM, and safety reserves. It is admission accounting only.
+
+Once a bid is signed, estimated processing/proof durations no longer gate progress: payment
+preparation/relay, payment confirmation, proof submission/recovery, and settlement signing continue
+until the provider-agreed EVM timestamp reaches the immutable intent `deadlineTimestamp`.
+Dependency, price-cap, identity, proof-validity, and canonical-chain checks still fail closed and
+retry; only estimated elapsed time is ignored.
+
+A pending bid remains part of the aggregate XMR, ETH, and PROVE admission reservation. Once the
+canonical award check establishes that it lost, the swap becomes `expired` and all prospective
+reservations for it are released automatically.
+
 ## Operating modes
 
 - Normal: no recovery hold exists. Healthy observed intents may be priced and bid while committed
@@ -152,17 +174,28 @@ remains a last-resort diagnostic override, not part of normal recovery. The stat
 paid requests and will not start one swap's request while another swap remains in
 `proof_submitting` or `proof_requested`.
 
-The configured request timeout may not exceed the proof latency reserved by solver policy, and the
-auction timeout must fit within that request timeout. A timeout is a maximum exposure window, not a
-prediction that proof fulfillment will succeed. Re-measure current cycle and PGU requirements
-before funding the requester.
+The configured request timeout must leave at least 60 seconds of the proof latency for local steps,
+and the auction timeout must fit within that request timeout. `proof_latency_seconds` covers the
+complete payment-confirmed through locally-verified-proof path, including witness construction,
+setup, request, download, and verification; the example reserves 300 seconds total and 240 seconds
+for the paid request. A timeout is a maximum exposure window, not a prediction that proof
+fulfillment will succeed. Re-measure current cycle and PGU requirements before funding the
+requester.
 
 The same requester/program/quote path is checked live immediately before every new autonomous bid.
 The slow read never holds the global state lock; the subsequent locked aggregate admission requires
 that balance to cover the configured maximum request cost for the new bid and every existing swap
-which can still need a proof. No cached readiness result can authorize exposure. This reduces—but
-cannot eliminate—the risk that prover availability changes after an auction commitment. After a
-bid, prover failure is retried and never used as a reason to abandon settlement.
+which can still need a proof, plus `proof.requester_balance_cushion_prove`. The cushion must be at
+least one additional `proof.maximum_total_cost_prove` request. The price cap is configured as whole
+`proof.maximum_price_per_billion_pgu_prove`; internal SP1 base units are not operator inputs. No
+cached readiness result can authorize exposure. These are
+logical reservations derived from durable phases; SP1 does not lock funds for requests which have
+not yet been submitted. The guarantee therefore assumes the requester key and balance have no
+external user. A submitted request is conservatively counted until its locally verified proof is
+durable, even if its cost has already left the live balance. This may block harmless new bids, but it
+cannot underreserve them. This reduces—but cannot eliminate—the risk that prover availability or
+market pricing changes after an auction commitment. After a bid, prover failure is retried and never
+used as a reason to abandon settlement.
 
 ## EVM ambiguity
 

@@ -15,6 +15,7 @@ use tokio::time::{Duration, sleep};
 
 use crate::{
     Config,
+    config::format_xmr,
     ethereum::{ChainjumpContract, ConfirmedReceipt, LiveSwap, SignedTransaction},
     monero::{WitnessBuilder, transaction_blob_id},
     preflight::{
@@ -23,7 +24,9 @@ use crate::{
     },
     pricing::FiatQuote,
     rpc::{MoneroDaemon, MoneroWallet, RpcCredentials, TransferRequest},
-    state::{BondLoss, PaymentPhase, SolverInstanceGuard, StateStore, WalletOperationGuard},
+    state::{
+        BondLoss, PaymentPhase, SharedStage, SolverInstanceGuard, StateStore, WalletOperationGuard,
+    },
 };
 
 #[cfg(feature = "network-prover")]
@@ -47,7 +50,9 @@ pub struct SwapStatus {
     pub new_bidding_halted_for_bond_loss: bool,
     pub unacknowledged_bond_loss_count: usize,
     pub bond_losses: Vec<BondLoss>,
-    pub bid_xmr_amount: Option<u64>,
+    #[serde(skip)]
+    pub(crate) bid_xmr_amount: Option<u64>,
+    pub bid_xmr: Option<String>,
     pub bid_transaction_hash: Option<String>,
     pub payment_txid: Option<String>,
     pub payment_height: Option<u64>,
@@ -134,9 +139,7 @@ async fn place_bid_inner(
         }
         phase
     };
-    let fresh: Option<(PreflightReport, LiveSwap, U256, FiatQuote)> = if existing_phase
-        == PaymentPhase::Observed
-    {
+    let fresh: Option<(LiveSwap, U256, FiatQuote)> = if existing_phase == PaymentPhase::Observed {
         #[cfg(feature = "network-prover")]
         {
             let fiat_quote = match supplied_quote {
@@ -174,7 +177,7 @@ async fn place_bid_inner(
                 bond.to_string() == report.solver_bond_wei,
                 "preflight bond changed before signing"
             );
-            Some((report, live, bond, fiat_quote))
+            Some((live, bond, fiat_quote))
         }
         #[cfg(not(feature = "network-prover"))]
         {
@@ -201,6 +204,9 @@ async fn place_bid_inner(
     // long confirmation wait does not hold that lock.
     let (transaction, already_confirmed) = {
         let mut store = open_state(config)?;
+        store
+            .state
+            .ensure_shared_stage_turn(&key, SharedStage::EthereumSigner)?;
         let phase = store
             .state
             .record(&key)?
@@ -231,12 +237,11 @@ async fn place_bid_inner(
             transaction
         } else {
             store.state.ensure_new_bid_allowed()?;
-            let (report, live, bond, fiat_quote) =
-                fresh.context("new bid lost its preflight context")?;
+            let (live, bond, fiat_quote) = fresh.context("new bid lost its preflight context")?;
             let current = contract.live_swap(swap_id).await?;
             ensure!(current == live, "intent terms changed after preflight");
             ensure!(
-                report.maximum_fiat_bid_xmr_atomic >= bid,
+                fiat_quote.bid_xmr_atomic(&config.pricing, current.eth_principal)? >= bid,
                 "fiat-derived bid changed before signing"
             );
             let (_, wallet) = monero_clients(config)?;
@@ -256,6 +261,17 @@ async fn place_bid_inner(
                     requester_balance_wei: requester_balance
                         .context("new bid omitted prover readiness balance")?,
                 },
+            )?;
+            let clock = contract.latest_clock().await?;
+            ensure_deadline_queue_capacity(
+                config,
+                &store.state,
+                &key,
+                u64::try_from(live.auction_end_timestamp)
+                    .context("auction timestamp does not fit host clock")?,
+                u64::try_from(live.deadline_timestamp)
+                    .context("deadline timestamp does not fit host clock")?,
+                clock.timestamp,
             )?;
             let minimum_nonce = next_local_evm_nonce(&store.state)?;
             let transaction = contract.sign_bid(swap_id, bid, bond, minimum_nonce).await?;
@@ -370,10 +386,13 @@ pub async fn confirm_award(config: &Config, swap_id: [u8; 32]) -> Result<u64> {
 /// selected outputs spent.
 pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<String> {
     let _wallet_operation = WalletOperationGuard::acquire(&config.storage.state_file)?;
+    let key = format_bytes32(swap_id);
+    open_state(config)?
+        .state
+        .ensure_shared_stage_turn(&key, SharedStage::MoneroWallet)?;
     confirm_award(config, swap_id).await?;
     let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
     let (daemons, wallet) = monero_clients(config)?;
-    let key = format_bytes32(swap_id);
     let existing = {
         let store = open_state(config)?;
         store
@@ -395,12 +414,11 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
     let live = contract.live_swap(swap_id).await?;
     ensure_live_matches_snapshot(&live, &existing)?;
     let clock = contract.latest_clock().await?;
-    let deadline =
-        u64::try_from(live.deadline_timestamp).context("deadline does not fit host clock")?;
-    ensure!(
-        deadline.saturating_sub(clock.timestamp) >= config.policy.minimum_seconds_before_payment,
-        "too little settlement time remains to create the Monero payment"
-    );
+    ensure_before_settlement_deadline(
+        live.deadline_timestamp,
+        clock.timestamp,
+        "prepare the Monero payment",
+    )?;
     ensure!(
         live.best_solver == contract.signer_address()?,
         "solver is no longer the winner"
@@ -414,6 +432,9 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
 
     {
         let mut store = open_state(config)?;
+        store
+            .state
+            .ensure_shared_stage_turn(&key, SharedStage::MoneroWallet)?;
         ensure!(
             !store.state.swaps.iter().any(|(candidate_key, record)| {
                 candidate_key != &key
@@ -442,7 +463,7 @@ pub async fn prepare_payment(config: &Config, swap_id: [u8; 32]) -> Result<Strin
         })
         .await?;
     ensure!(
-        prepared.fee <= config.monero.fee_reserve_atomic,
+        prepared.fee <= config.monero.fee_reserve_atomic()?,
         "wallet fee exceeds configured reserve"
     );
     let normalized_txid = format!("0x{}", prepared.tx_hash.to_ascii_lowercase());
@@ -489,10 +510,13 @@ fn payment_preparation_is_retryable(phase: PaymentPhase) -> bool {
 /// Relay the exact transaction saved by `prepare_payment`.
 pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String> {
     let _wallet_operation = WalletOperationGuard::acquire(&config.storage.state_file)?;
+    let key = format_bytes32(swap_id);
+    open_state(config)?
+        .state
+        .ensure_shared_stage_turn(&key, SharedStage::MoneroWallet)?;
     confirm_award(config, swap_id).await?;
     let contract = ChainjumpContract::connect(&config.ethereum, true).await?;
     let (daemons, wallet) = monero_clients(config)?;
-    let key = format_bytes32(swap_id);
     let record = {
         let store = open_state(config)?;
         store
@@ -545,10 +569,9 @@ pub async fn relay_payment(config: &Config, swap_id: [u8; 32]) -> Result<String>
     );
     revalidate_award_anchor(&contract, &record).await?;
     let clock = contract.latest_clock().await?;
-    ensure_deadline_reserve(
+    ensure_before_settlement_deadline(
         live.deadline_timestamp,
         clock.timestamp,
-        config.policy.minimum_seconds_before_payment,
         "relay the Monero payment",
     )?;
     {
@@ -656,12 +679,6 @@ pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> 
         live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
         "live award amount differs from the relayed payment"
     );
-    let proof_reserve = config
-        .policy
-        .proof_latency_seconds
-        .checked_add(config.policy.evm_submission_seconds)
-        .and_then(|value| value.checked_add(config.policy.timing_safety_margin_seconds))
-        .context("post-payment time reserve overflow")?;
     let transfer = loop {
         let transfer = wallet
             .transfer_by_txid(&txid_owned, config.monero.account_index)
@@ -694,16 +711,15 @@ pub async fn confirm_payment(config: &Config, swap_id: [u8; 32]) -> Result<u64> 
         )
         .await?;
         let clock = contract.latest_clock().await?;
-        ensure_deadline_reserve(
+        ensure_before_settlement_deadline(
             live.deadline_timestamp,
             clock.timestamp,
-            proof_reserve,
             "wait for Monero payment inclusion",
         )?;
         sleep(Duration::from_secs(config.monero.payment_poll_seconds)).await;
     };
     ensure!(
-        transfer.fee <= config.monero.fee_reserve_atomic,
+        transfer.fee <= config.monero.fee_reserve_atomic()?,
         "confirmed wallet fee exceeds the configured reserve"
     );
     ensure!(
@@ -843,6 +859,9 @@ pub async fn settle(config: &Config, swap_id: [u8; 32]) -> Result<ConfirmedRecei
         let store = open_state(config)?;
         store
             .state
+            .ensure_shared_stage_turn(&key, SharedStage::EthereumSigner)?;
+        store
+            .state
             .record(&key)?
             .cloned()
             .context("swap has no local state")?
@@ -888,15 +907,9 @@ pub async fn settle(config: &Config, swap_id: [u8; 32]) -> Result<ConfirmedRecei
             "solver is no longer the awarded winner"
         );
         let clock = contract.latest_clock().await?;
-        let reserve = config
-            .policy
-            .evm_submission_seconds
-            .checked_add(config.policy.timing_safety_margin_seconds)
-            .context("settlement time reserve overflow")?;
-        ensure_deadline_reserve(
+        ensure_before_settlement_deadline(
             live.deadline_timestamp,
             clock.timestamp,
-            reserve,
             "sign a settlement transaction",
         )?;
         let proof_path = record
@@ -905,6 +918,9 @@ pub async fn settle(config: &Config, swap_id: [u8; 32]) -> Result<ConfirmedRecei
             .context("proof state omitted EVM proof")?;
         let proof = read_hex_file(proof_path, "EVM proof")?;
         let mut store = open_state(config)?;
+        store
+            .state
+            .ensure_shared_stage_turn(&key, SharedStage::EthereumSigner)?;
         let current = store
             .state
             .record(&key)?
@@ -963,6 +979,7 @@ pub fn status(config: &Config, swap_id: [u8; 32]) -> Result<SwapStatus> {
         unacknowledged_bond_loss_count,
         bond_losses,
         bid_xmr_amount: record.bid_xmr_amount,
+        bid_xmr: record.bid_xmr_amount.map(format_xmr),
         bid_transaction_hash: record.bid_transaction_hash,
         payment_txid: record.payment_txid,
         payment_height: record.payment_height,
@@ -1052,9 +1069,10 @@ fn ensure_aggregate_capacity(
     current_key: &str,
     capacity: BidCapacity,
 ) -> Result<()> {
+    let fee_reserve = config.monero.fee_reserve_atomic()?;
     let mut required_xmr = capacity
         .current_bid
-        .checked_add(config.monero.fee_reserve_atomic)
+        .checked_add(fee_reserve)
         .context("current XMR reservation overflow")?;
     for (key, record) in &state.swaps {
         if key != current_key
@@ -1063,7 +1081,7 @@ fn ensure_aggregate_capacity(
         {
             required_xmr = required_xmr
                 .checked_add(record.bid_xmr_amount.context("active bid omitted amount")?)
-                .and_then(|value| value.checked_add(config.monero.fee_reserve_atomic))
+                .and_then(|value| value.checked_add(fee_reserve))
                 .context("aggregate XMR reservation overflow")?;
         }
     }
@@ -1118,21 +1136,105 @@ fn ensure_aggregate_capacity(
     // is already pending is conservatively counted against the live balance
     // until its verified proof is durable; double-reserving briefly is safer
     // than admitting an unfundable winning swap.
-    let mut required_prove = config.proof.maximum_total_cost_wei;
+    let maximum_total_cost_wei = config.proof.maximum_total_cost_wei()?;
+    let mut required_prove = config
+        .proof
+        .requester_balance_cushion_wei()?
+        .checked_add(maximum_total_cost_wei)
+        .context("SP1 requester cushion and current proof reservation overflow")?;
     for (key, record) in &state.swaps {
         if key != current_key
             && record.phase >= PaymentPhase::BidBroadcast
             && record.phase < PaymentPhase::ProofReady
         {
             required_prove = required_prove
-                .checked_add(config.proof.maximum_total_cost_wei)
+                .checked_add(maximum_total_cost_wei)
                 .context("aggregate proof requester reservation overflow")?;
         }
     }
     ensure!(
         capacity.requester_balance_wei >= required_prove,
-        "SP1 requester balance cannot cover every outstanding swap's maximum proof cost"
+        "SP1 requester balance cannot cover every outstanding swap's maximum proof cost plus the configured cushion"
     );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct DeadlineObligation {
+    swap_id: String,
+    phase: PaymentPhase,
+    auction_end: u64,
+    deadline: u64,
+}
+
+/// Admit a bid only when every signed bid can be treated as a win and still
+/// complete under a deliberately serial worst-case schedule. Shared work is
+/// earliest-deadline first and every unresolved obligation consumes the same
+/// fixed, operator-reviewed processing slot regardless of its current phase.
+fn ensure_deadline_queue_capacity(
+    config: &Config,
+    state: &crate::state::SolverState,
+    current_key: &str,
+    current_auction_end: u64,
+    current_deadline: u64,
+    now: u64,
+) -> Result<()> {
+    let mut obligations = Vec::new();
+    for (swap_id, record) in &state.swaps {
+        if swap_id == current_key
+            || record.phase < PaymentPhase::BidBroadcast
+            || matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+        {
+            continue;
+        }
+        obligations.push(DeadlineObligation {
+            swap_id: swap_id.clone(),
+            phase: record.phase,
+            auction_end: record
+                .intent_auction_end_timestamp
+                .with_context(|| format!("queued swap {swap_id} omitted its auction end"))?,
+            deadline: record
+                .intent_deadline_timestamp
+                .with_context(|| format!("queued swap {swap_id} omitted its deadline"))?,
+        });
+    }
+    // The candidate consumes an Ethereum nonce and confirmation slot before
+    // it becomes a normal bid-confirmed obligation.
+    obligations.push(DeadlineObligation {
+        swap_id: current_key.to_owned(),
+        phase: PaymentPhase::BidConfirmed,
+        auction_end: current_auction_end,
+        deadline: current_deadline,
+    });
+    obligations.sort_by(|left, right| {
+        left.deadline
+            .cmp(&right.deadline)
+            .then_with(|| left.swap_id.cmp(&right.swap_id))
+    });
+
+    let award_finality = config.ethereum.receipt_timeout_seconds;
+    let mut cursor = now
+        .checked_add(config.policy.evm_submission_seconds)
+        .context("candidate bid-confirmation reserve overflow")?;
+
+    for obligation in obligations {
+        if obligation.phase <= PaymentPhase::BidConfirmed {
+            cursor = cursor.max(
+                obligation
+                    .auction_end
+                    .checked_add(award_finality)
+                    .context("queued award release time overflow")?,
+            );
+        }
+        cursor = cursor
+            .checked_add(config.policy.per_swap_processing_seconds)
+            .context("queued fixed per-swap schedule overflow")?;
+        ensure!(
+            cursor <= obligation.deadline,
+            "admitting this bid would make queued swap {} miss its settlement deadline under configured worst-case timings",
+            obligation.swap_id
+        );
+    }
     Ok(())
 }
 
@@ -1404,19 +1506,16 @@ async fn revalidate_award_anchor(
     Ok(confirmation)
 }
 
-fn ensure_deadline_reserve(
+pub(crate) fn ensure_before_settlement_deadline(
     deadline: alloy::primitives::U256,
     now: u64,
-    reserve: u64,
     action: &str,
 ) -> Result<()> {
     let deadline =
         u64::try_from(deadline).context("settlement deadline does not fit host clock")?;
     ensure!(
-        deadline
-            .checked_sub(now)
-            .is_some_and(|remaining| remaining >= reserve),
-        "too little settlement time remains to {action}"
+        now < deadline,
+        "settlement deadline has been reached; cannot {action}"
     );
     Ok(())
 }
@@ -1424,7 +1523,8 @@ fn ensure_deadline_reserve(
 #[cfg(test)]
 mod tests {
     use super::{
-        BidCapacity, ensure_aggregate_capacity, parse_bytes32, payment_preparation_is_retryable,
+        BidCapacity, ensure_aggregate_capacity, ensure_before_settlement_deadline,
+        ensure_deadline_queue_capacity, parse_bytes32, payment_preparation_is_retryable,
         payment_rebroadcast_due, read_hex_file, rebroadcast_daemon_index, resume_bidding,
     };
     use crate::{
@@ -1457,7 +1557,7 @@ mod tests {
                 BidCapacity {
                     current_bid,
                     current_bond,
-                    wallet_unlocked: current_bid + config.monero.fee_reserve_atomic,
+                    wallet_unlocked: current_bid + config.monero.fee_reserve_atomic().unwrap(),
                     bidder_balance: U256::MAX,
                     requester_balance_wei: u128::MAX,
                 },
@@ -1471,7 +1571,7 @@ mod tests {
             BidCapacity {
                 current_bid,
                 current_bond,
-                wallet_unlocked: 2 * (current_bid + config.monero.fee_reserve_atomic),
+                wallet_unlocked: 2 * (current_bid + config.monero.fee_reserve_atomic().unwrap()),
                 bidder_balance: U256::MAX,
                 requester_balance_wei: u128::MAX,
             },
@@ -1492,7 +1592,9 @@ mod tests {
         other.phase = PaymentPhase::BidConfirmed;
         other.bid_xmr_amount = Some(1);
 
-        let cap = config.proof.maximum_total_cost_wei;
+        let cap = config.proof.maximum_total_cost_wei().unwrap();
+        let cushion = config.proof.requester_balance_cushion_wei().unwrap();
+        let two_reservations = cushion.checked_add(cap.checked_mul(2).unwrap()).unwrap();
         let current_key = format!("0x{}", "11".repeat(32));
         assert!(
             ensure_aggregate_capacity(
@@ -1504,7 +1606,7 @@ mod tests {
                     current_bond: U256::ZERO,
                     wallet_unlocked: u64::MAX,
                     bidder_balance: U256::MAX,
-                    requester_balance_wei: cap.checked_mul(2).unwrap() - 1,
+                    requester_balance_wei: two_reservations - 1,
                 },
             )
             .is_err()
@@ -1518,7 +1620,7 @@ mod tests {
                 current_bond: U256::ZERO,
                 wallet_unlocked: u64::MAX,
                 bidder_balance: U256::MAX,
-                requester_balance_wei: cap.checked_mul(2).unwrap(),
+                requester_balance_wei: two_reservations,
             },
         )
         .unwrap();
@@ -1537,10 +1639,83 @@ mod tests {
                 current_bond: U256::ZERO,
                 wallet_unlocked: u64::MAX,
                 bidder_balance: U256::MAX,
-                requester_balance_wei: cap,
+                requester_balance_wei: cushion.checked_add(cap).unwrap(),
             },
         )
         .unwrap();
+
+        assert!(
+            ensure_aggregate_capacity(
+                &config,
+                &store.state,
+                &current_key,
+                BidCapacity {
+                    current_bid: 1,
+                    current_bond: U256::ZERO,
+                    wallet_unlocked: u64::MAX,
+                    bidder_balance: U256::MAX,
+                    requester_balance_wei: cushion.checked_add(cap).unwrap() - 1,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deadline_admission_reserves_one_configured_duration_per_unresolved_swap() {
+        let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut store =
+            StateStore::open(&directory.path().join("state.json"), &config.state_domain()).unwrap();
+        let existing_key = format!("0x{}", "22".repeat(32));
+        let existing = store.state.record_mut(&existing_key).unwrap();
+        existing.phase = PaymentPhase::PaymentConfirmed;
+        existing.intent_auction_end_timestamp = Some(900);
+        // max(now + bid confirmation, auction end + award wait)
+        // + 2 swaps * 2,400 seconds = 6,460.
+        existing.intent_deadline_timestamp = Some(6_460);
+        let candidate_key = format!("0x{}", "11".repeat(32));
+
+        ensure_deadline_queue_capacity(&config, &store.state, &candidate_key, 1_060, 6_460, 1_000)
+            .unwrap();
+
+        config.policy.per_swap_processing_seconds += 1;
+        assert!(
+            ensure_deadline_queue_capacity(
+                &config,
+                &store.state,
+                &candidate_key,
+                1_060,
+                6_460,
+                1_000,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deadline_admission_rejects_a_fixed_slot_that_does_not_fit() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut store =
+            StateStore::open(&directory.path().join("state.json"), &config.state_domain()).unwrap();
+        let existing_key = format!("0x{}", "22".repeat(32));
+        let existing = store.state.record_mut(&existing_key).unwrap();
+        existing.phase = PaymentPhase::BidConfirmed;
+        existing.intent_auction_end_timestamp = Some(1_060);
+        existing.intent_deadline_timestamp = Some(3_600);
+
+        assert!(
+            ensure_deadline_queue_capacity(
+                &config,
+                &store.state,
+                &format!("0x{}", "11".repeat(32)),
+                1_060,
+                8_260,
+                1_000,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1551,6 +1726,13 @@ mod tests {
         );
         assert!(parse_bytes32(&"11".repeat(32), "value").is_err());
         assert!(parse_bytes32("0x11", "value").is_err());
+    }
+
+    #[test]
+    fn post_payment_work_stops_only_at_the_actual_settlement_deadline() {
+        ensure_before_settlement_deadline(U256::from(101), 100, "continue").unwrap();
+        assert!(ensure_before_settlement_deadline(U256::from(101), 101, "continue").is_err());
+        assert!(ensure_before_settlement_deadline(U256::from(101), 102, "continue").is_err());
     }
 
     #[test]

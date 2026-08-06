@@ -45,8 +45,8 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   divergent contract results, block hashes, and receipts fail closed within the allowed tip skew.
 - Put that exact address, runtime hash, bond rate, auction duration, and settlement-window bounds in
   solver configuration. `check-config` validates syntax; `preflight` validates live bytecode and
-  getters. The deployed maximum settlement window must permit at least 7,200 seconds or solver
-  configuration is rejected.
+  getters. Set the solver's configured minimum settlement window at or above 7,200 seconds and no
+  higher than the deployed maximum, or configuration is rejected.
 - Repeat the current proof's read-only gateway and production-settlement calls against the deployed
   environment. Do not publish the private witness.
 
@@ -67,18 +67,20 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   deadline, fee cap, daemon divergence, stuck transaction, and prover request.
 - Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
-  strict 10% component-price and provider-ratio TWAP boundaries, 1% discount, and 0.003 XMR
-  subtraction.
+  strict 10% component-price and provider-ratio TWAP boundaries, and the configured exact bid-price
+  multiplier and fixed XMR subtraction.
 - Rehearse a total pricing outage while swaps are in every durable phase. Confirm it blocks only new
   bids and does not delay award resolution, payment, proof recovery, or settlement.
 - Rehearse unavailable SP1 quote/program/balance checks before a bid and after a simulated win.
   Confirm pre-bid failure blocks exposure, while post-bid failure sets the durable recovery hold and
   keeps retrying rather than abandoning proof/settlement. Exercise restart re-arming and automatic
   hold clearing.
-- Review `maximum_xmr_atomic`, `maximum_bond_wei`, the independent derived economic check,
-  aggregate worst-case requester funding, fee/proof/EVM reserves, the three-block Monero
-  propagation/inclusion reserve, the enforced 12-block Ethereum and 95% qualification floors,
-  qualification probability, confirmation depths, and all timeouts as explicit loss limits.
+- Review `maximum_xmr`, `maximum_bond_wei`, the independent derived economic check,
+  aggregate worst-case requester funding and its extra one-request-or-larger PROVE cushion,
+  fee/proof/EVM reserves, the three-block Monero propagation/inclusion budget, the enforced
+  three-block Ethereum and two-hour settlement floors, the configured difficulty multiplier, the
+  enforced 99.9% qualification policy, confirmation depths, and all timeouts as explicit loss
+  limits.
 - Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous
   responses, EVM nonce ambiguity, reorg rejection, deadline loss, backup restoration, and process
   restart without real funds. Every normal restart must resume through the same `run` command,

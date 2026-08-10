@@ -2,23 +2,25 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
-use tokio::{sync::Mutex, task::JoinSet, time::sleep};
+use tokio::{task::JoinSet, time::sleep};
 
 use crate::{
-    Config,
+    Config, ETHEREUM_BLOCK_SECONDS,
+    artifacts::ArtifactPaths,
+    clients::ProcessClients,
     config::format_xmr,
-    ethereum::{ChainjumpContract, SwapTerminalEvent, SwapTerminalOutcome},
-    pricing::{FiatQuote, PriceOracle},
+    ethereum::{ChainjumpContract, SignedTransaction, SwapTerminalEvent, SwapTerminalOutcome},
+    monero::QualifyingWorkPending,
+    operation::acquire_ethereum_operation,
     prover::advance_proof,
     state::{
-        BondLoss, BondLossReason, PaymentPhase, SharedStagePending, SolverInstanceGuard,
-        StateStore, SwapRecord,
+        BondLoss, BondLossReason, PaymentPhase, SharedStagePending, StateSession, StateStore,
+        SwapRecord,
     },
     workflow::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
@@ -27,42 +29,14 @@ use crate::{
     },
 };
 
-const INTENT_SCAN_BLOCKS: u64 = 2_000;
+const MAXIMUM_INTENT_SCAN_BLOCKS: u64 = 2_000;
 const MINIMUM_INITIAL_INTENT_LOOKBACK_BLOCKS: u64 = 64;
 
-struct ArtifactPaths {
-    witness: PathBuf,
-    sdk_proof: PathBuf,
-    evm_proof: PathBuf,
-}
-
-/// Shared pricing gate for new exposure. Complete prover readiness runs later,
-/// immediately before the durable signing section; aggregate requester
-/// accounting runs under its lock, so no cached result can authorize a bid.
-struct BidAdmission {
-    price_oracle: Mutex<Option<PriceOracle>>,
-}
-
-impl BidAdmission {
-    fn new() -> Self {
-        Self {
-            price_oracle: Mutex::new(None),
-        }
-    }
-
-    async fn quote(&self, config: &Config) -> Result<FiatQuote> {
-        ensure_bid_admission_open(config)?;
-        let oracle = {
-            let mut oracle = self.price_oracle.lock().await;
-            if oracle.is_none() {
-                *oracle = Some(PriceOracle::new(&config.pricing)?);
-            }
-            oracle.as_ref().expect("price oracle initialized").clone()
-        };
-        let quote = oracle.quote().await?;
-        ensure_bid_admission_open(config)?;
-        Ok(quote)
-    }
+#[derive(Clone, Copy)]
+struct IntentCandidate {
+    swap_id: [u8; 32],
+    creation_block: u64,
+    auction_end_timestamp: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,42 +54,76 @@ enum NextAction {
     Expired,
 }
 
-/// Discover intents forever and run every nonterminal swap independently. A
-/// Ctrl-C stops the process; every external commitment remains resumable.
+/// Discover intents forever and run a bounded set of nonterminal swaps.
+/// Committed work is never pruned and remains resumable across Ctrl-C/restart.
 pub async fn run(config: &Config) -> Result<()> {
-    let _instance = SolverInstanceGuard::acquire(&config.storage.state_file)?;
-    arm_recovery_after_restart(config)?;
-    report_bond_loss_halt(config)?;
+    let clients = Arc::new(ProcessClients::new(config).await?);
+    let state = Arc::new(StateStore::open(
+        &config.storage.state_file,
+        &config.state_domain()?,
+    )?);
+    cleanup_finished_swaps(config, &state)?;
+    arm_recovery_after_restart(&state)?;
+    report_bond_loss_halt(&state)?;
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
-    let wallet_gate = Arc::new(Mutex::new(()));
-    let bid_admission = Arc::new(BidAdmission::new());
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let poll = Duration::from_secs(config.pricing.poll_seconds);
 
     loop {
-        if let Err(error) = discover_intents(config).await {
-            eprintln!("intent discovery failed: {error:#}; retrying");
-        }
-        for swap_id in active_swap_ids(config)? {
+        for swap_id in active_swap_ids(config, &state)? {
             if running.insert(swap_id) {
                 let worker_config = config.clone();
-                let worker_wallet_gate = Arc::clone(&wallet_gate);
-                let worker_bid_admission = Arc::clone(&bid_admission);
+                let worker_clients = Arc::clone(&clients);
+                let worker_state = Arc::clone(&state);
                 let task = workers.spawn(async move {
                     (
                         swap_id,
                         run_swap(
                             &worker_config,
+                            &worker_clients,
+                            &worker_state,
                             swap_id,
-                            &worker_wallet_gate,
-                            &worker_bid_admission,
+                            None,
                         )
                         .await,
                     )
                 });
                 task_swaps.insert(task.id(), swap_id);
+            }
+        }
+        let available = config
+            .policy
+            .maximum_concurrent_swaps
+            .saturating_sub(running.len());
+        if available != 0 {
+            match discover_intents(config, &clients, &state, available).await {
+                Ok(candidates) => {
+                    for candidate in candidates {
+                        if running.insert(candidate.swap_id) {
+                            let worker_config = config.clone();
+                            let worker_clients = Arc::clone(&clients);
+                            let worker_state = Arc::clone(&state);
+                            let swap_id = candidate.swap_id;
+                            let task = workers.spawn(async move {
+                                (
+                                    swap_id,
+                                    run_swap(
+                                        &worker_config,
+                                        &worker_clients,
+                                        &worker_state,
+                                        swap_id,
+                                        Some(candidate),
+                                    )
+                                    .await,
+                                )
+                            });
+                            task_swaps.insert(task.id(), swap_id);
+                        }
+                    }
+                }
+                Err(error) => eprintln!("intent discovery failed: {error:#}; retrying"),
             }
         }
 
@@ -135,7 +143,7 @@ pub async fn run(config: &Config) -> Result<()> {
                         Ok((task_id, (swap_id, Err(error)))) => {
                             task_swaps.remove(&task_id);
                             running.remove(&swap_id);
-                            let _ = set_recovery_required(config, swap_id, true);
+                            let _ = set_recovery_required(&state, swap_id, true);
                             workers.abort_all();
                             while workers.join_next().await.is_some() {}
                             return Err(error).with_context(|| format!(
@@ -146,7 +154,7 @@ pub async fn run(config: &Config) -> Result<()> {
                         Err(error) => {
                             if let Some(swap_id) = task_swaps.remove(&error.id()) {
                                 running.remove(&swap_id);
-                                let _ = set_recovery_required(config, swap_id, true);
+                                let _ = set_recovery_required(&state, swap_id, true);
                             }
                             workers.abort_all();
                             while workers.join_next().await.is_some() {}
@@ -160,98 +168,97 @@ pub async fn run(config: &Config) -> Result<()> {
     }
 }
 
-async fn discover_intents(config: &Config) -> Result<()> {
-    let contract = ChainjumpContract::connect(&config.ethereum, false).await?;
+async fn discover_intents(
+    config: &Config,
+    clients: &ProcessClients,
+    state: &StateStore,
+    maximum: usize,
+) -> Result<Vec<IntentCandidate>> {
+    let contract = &clients.ethereum;
     let clock = contract.latest_clock().await?;
     if clock.number < config.ethereum.deployment_block {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let last_scanned = {
-        let store = open_state(config)?;
-        store.state.last_scanned_intent_block
+    let known = {
+        let store = open_state(state)?;
+        store.state.swaps.keys().cloned().collect::<HashSet<_>>()
     };
-    let (from, to) = intent_scan_range(config, clock.number, last_scanned)?;
+    let deployment = &clients.deployment;
+    let (from, to) =
+        intent_scan_range(config, clock.number, u64::from(deployment.auction_seconds))?;
     let events = contract.intent_events(from, to).await?;
-    let mut observed = Vec::with_capacity(events.len());
+
+    // Observations remain transient. A hard restart simply scans the bounded
+    // open-auction tail again; only a signed bid becomes durable state.
+    let mut creation_blocks = HashMap::new();
+    let mut candidates = Vec::new();
+    let mut selected_ids = HashSet::new();
     for event in events {
-        let creation = contract.block_clock(event.block_number).await?;
+        let key = format_swap_id(event.swap_id);
+        if known.contains(&key) || !selected_ids.insert(key) {
+            continue;
+        }
+        let creation = match creation_blocks.get(&event.block_number).cloned() {
+            Some(creation) => creation,
+            None => {
+                let creation = contract.block_clock(event.block_number).await?;
+                creation_blocks.insert(event.block_number, creation.clone());
+                creation
+            }
+        };
         ensure!(
             creation.hash == event.block_hash,
             "intent creation log block is no longer canonical"
         );
-        observed.push((event, creation.timestamp));
-    }
-
-    let maximum_lifetime = u64::from(config.ethereum.expected_auction_seconds)
-        .checked_add(u64::from(
-            config.ethereum.expected_maximum_settlement_window_seconds,
-        ))
-        .context("maximum intent lifetime overflow")?;
-    let mut store = open_state(config)?;
-    for (event, created_at) in observed {
-        let key = format_swap_id(event.swap_id);
-        store.state.observe_intent(
-            &key,
-            event.block_number,
-            &format!("{:#x}", event.block_hash),
-            created_at,
-        )?;
-        let record = store.state.record_mut(&key)?;
-        if record.phase == PaymentPhase::Observed
-            && clock.timestamp >= created_at.saturating_add(maximum_lifetime)
-        {
-            record.advance(PaymentPhase::Expired)?;
+        let auction_end = creation
+            .timestamp
+            .checked_add(u64::from(deployment.auction_seconds))
+            .context("intent auction timestamp overflow")?;
+        if clock.timestamp >= auction_end {
+            continue;
+        }
+        candidates.push(IntentCandidate {
+            swap_id: event.swap_id,
+            creation_block: event.block_number,
+            auction_end_timestamp: auction_end,
+        });
+        if candidates.len() == maximum {
+            break;
         }
     }
-    store.state.last_scanned_intent_block = Some(to);
-    store.save()
+    Ok(candidates)
 }
 
 fn intent_scan_range(
     config: &Config,
     latest_block: u64,
-    last_scanned: Option<u64>,
+    auction_seconds: u64,
 ) -> Result<(u64, u64)> {
     // Only still-open auctions can be newly bid. Starting with a generous
     // mainnet tail finds those immediately instead of replaying years of
     // terminal deployment history; durable state already carries prior bids.
-    let auction_blocks = u64::from(config.ethereum.expected_auction_seconds)
-        .div_ceil(config.ethereum.expected_block_seconds);
+    let auction_blocks = auction_seconds.div_ceil(ETHEREUM_BLOCK_SECONDS);
     let initial_lookback = auction_blocks
         .checked_add(config.ethereum.confirmations)
         .and_then(|blocks| blocks.checked_add(8))
         .context("initial intent lookback overflow")?
         .max(MINIMUM_INITIAL_INTENT_LOOKBACK_BLOCKS);
-    let initial_from = latest_block
+    ensure!(
+        initial_lookback <= MAXIMUM_INTENT_SCAN_BLOCKS,
+        "contract auction duration exceeds the bounded intent scan window"
+    );
+    let from = latest_block
         .saturating_sub(initial_lookback)
         .max(config.ethereum.deployment_block);
-    // A solver which was offline does not need to replay auctions which are
-    // already impossible to enter. Jump to the actionable tail while durable
-    // state continues to resume every swap on which this solver did bid.
-    let last_scanned = last_scanned
-        .unwrap_or(initial_from - 1)
-        .max(initial_from - 1)
-        .min(latest_block);
-    let from = if last_scanned < latest_block {
-        last_scanned
-            .checked_add(1)
-            .context("intent scan block overflow")?
-    } else {
-        last_scanned
-            .saturating_sub(config.ethereum.confirmations)
-            .max(config.ethereum.deployment_block)
-    };
-    let to = from
-        .saturating_add(INTENT_SCAN_BLOCKS - 1)
-        .min(latest_block);
-    Ok((from, to))
+    Ok((from, latest_block))
 }
 
 async fn run_swap(
     config: &Config,
+    clients: &ProcessClients,
+    state: &StateStore,
     swap_id: [u8; 32],
-    wallet_gate: &Mutex<()>,
-    bid_admission: &BidAdmission,
+    candidate: Option<IntentCandidate>,
 ) -> Result<()> {
     let artifacts = ArtifactPaths::new(config, swap_id);
     let retry_delay = Duration::from_secs(config.pricing.poll_seconds);
@@ -259,7 +266,7 @@ async fn run_swap(
     let mut last_error = None;
 
     loop {
-        let current = status(config, swap_id)?;
+        let current = status(state, swap_id)?;
         if last_phase != Some(current.phase) {
             eprintln!(
                 "swap {} phase: {:?}",
@@ -272,43 +279,66 @@ async fn run_swap(
 
         let operation = match next_action(current.phase) {
             NextAction::DetermineBid => {
-                determine_and_place_bid(config, bid_admission, swap_id).await
+                determine_and_place_bid(config, clients, state, swap_id, candidate).await
             }
             NextAction::ResumeBid => match current.bid_xmr_amount {
-                Some(bid) => place_bid(config, swap_id, bid).await.map(|_| ()),
+                Some(bid) => place_bid(config, clients, state, swap_id, bid)
+                    .await
+                    .map(|_| ()),
                 None => Err(anyhow::anyhow!("signed bid state omitted amount")),
             },
-            NextAction::ConfirmAward => confirm_award(config, swap_id).await.map(|_| ()),
+            NextAction::ConfirmAward => confirm_award(clients, state, swap_id).await.map(|_| ()),
             NextAction::PreparePayment => {
-                let _wallet = wallet_gate.lock().await;
-                match prepare_payment(config, swap_id).await {
-                    Ok(_) => relay_payment(config, swap_id).await.map(|_| ()),
+                match prepare_payment(config, clients, state, swap_id).await {
+                    Ok(_) => relay_payment(config, clients, state, swap_id)
+                        .await
+                        .map(|_| ()),
                     Err(error) => Err(error),
                 }
             }
-            NextAction::RelayPayment => {
-                let _wallet = wallet_gate.lock().await;
-                relay_payment(config, swap_id).await.map(|_| ())
-            }
-            NextAction::ConfirmPayment => confirm_payment(config, swap_id).await.map(|_| ()),
-            NextAction::BuildWitness => build_witness(config, swap_id, &artifacts.witness)
+            NextAction::RelayPayment => relay_payment(config, clients, state, swap_id)
                 .await
                 .map(|_| ()),
-            NextAction::Prove => {
-                advance_proof(config, swap_id, &artifacts.sdk_proof, &artifacts.evm_proof)
+            NextAction::ConfirmPayment => confirm_payment(config, clients, state, swap_id)
+                .await
+                .map(|_| ()),
+            NextAction::BuildWitness => {
+                build_witness(config, clients, state, swap_id, &artifacts.witness)
                     .await
                     .map(|_| ())
             }
-            NextAction::Settle => settle(config, swap_id).await.map(|_| ()),
-            NextAction::Complete | NextAction::Expired => return Ok(()),
+            NextAction::Prove => advance_proof(
+                config,
+                clients,
+                state,
+                swap_id,
+                &artifacts.sdk_proof,
+                &artifacts.evm_proof,
+            )
+            .await
+            .map(|_| ()),
+            NextAction::Settle => settle(clients, state, swap_id).await.map(|_| ()),
+            NextAction::Complete | NextAction::Expired => {
+                finalize_terminal_swap(config, clients, state, swap_id).await?;
+                return Ok(());
+            }
         };
 
         if let Err(error) = operation {
             if error.downcast_ref::<AuctionNotAwarded>().is_some() {
-                mark_expired(config, swap_id)?;
-                continue;
+                if status(state, swap_id)?.known {
+                    mark_expired(state, swap_id)?;
+                    continue;
+                }
+                return Ok(());
             }
             if error.downcast_ref::<AuctionPending>().is_some() {
+                set_recovery_required(state, swap_id, false)?;
+                sleep(retry_delay).await;
+                continue;
+            }
+            if error.downcast_ref::<QualifyingWorkPending>().is_some() {
+                set_recovery_required(state, swap_id, false)?;
                 sleep(retry_delay).await;
                 continue;
             }
@@ -316,26 +346,16 @@ async fn run_swap(
                 sleep(retry_delay).await;
                 continue;
             }
-            let phase = status(config, swap_id)?.phase;
+            let phase = status(state, swap_id)?.phase;
             if phase >= PaymentPhase::BidBroadcast
                 && !matches!(phase, PaymentPhase::Settled | PaymentPhase::Expired)
             {
-                set_recovery_required(config, swap_id, true)?;
-                match reconcile_committed_terminal_state(config, swap_id).await {
+                set_recovery_required(state, swap_id, true)?;
+                match reconcile_committed_terminal_state(config, clients, state, swap_id).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(reconciliation_error) => eprintln!(
                         "swap {} could not reconcile terminal state: {reconciliation_error:#}",
-                        format_swap_id(swap_id)
-                    ),
-                }
-            }
-            if phase == PaymentPhase::Observed {
-                match expire_observed_if_closed(config, swap_id).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(expiry_error) => eprintln!(
-                        "swap {} could not recheck auction closure: {expiry_error:#}",
                         format_swap_id(swap_id)
                     ),
                 }
@@ -351,26 +371,42 @@ async fn run_swap(
             }
             sleep(retry_delay).await;
         } else {
-            set_recovery_required(config, swap_id, false)?;
+            set_recovery_required(state, swap_id, false)?;
         }
     }
 }
 
 async fn determine_and_place_bid(
     config: &Config,
-    bid_admission: &BidAdmission,
+    clients: &ProcessClients,
+    state: &StateStore,
     swap_id: [u8; 32],
+    candidate: Option<IntentCandidate>,
 ) -> Result<()> {
-    let contract = ChainjumpContract::connect(&config.ethereum, false).await?;
-    let live = contract.live_swap(swap_id).await?;
+    let contract = &clients.ethereum;
+    let candidate = candidate.context("transient intent omitted its discovery metadata")?;
+    ensure!(
+        candidate.swap_id == swap_id,
+        "transient intent worker has mismatched discovery metadata"
+    );
+    // Uncommitted intent state is deliberately not persisted. Use the
+    // canonical creation-block timestamp already verified during discovery so
+    // an expired/deleted contract record cannot strand this worker before it
+    // reaches the auction-end decision.
     let clock = contract.latest_clock().await?;
-    let auction_end = u64::try_from(live.auction_end_timestamp)
-        .context("auction timestamp does not fit host clock")?;
-    if clock.timestamp >= auction_end {
-        mark_expired(config, swap_id)?;
-        return Ok(());
+    if clock.timestamp >= candidate.auction_end_timestamp {
+        return Err(AuctionNotAwarded.into());
     }
-    let quote = bid_admission.quote(config).await?;
+    let live = contract.live_swap(swap_id).await?;
+    ensure!(
+        u64::try_from(live.auction_end_timestamp)
+            .context("auction timestamp does not fit host clock")?
+            == candidate.auction_end_timestamp,
+        "live auction end differs from canonical discovery metadata"
+    );
+    ensure_bid_admission_open(state)?;
+    let quote = clients.prices.quote().await?;
+    ensure_bid_admission_open(state)?;
     let bid = quote.bid_xmr_atomic(&config.pricing, live.eth_principal)?;
     ensure!(
         bid > live.best_xmr_amount,
@@ -386,39 +422,17 @@ async fn determine_and_place_bid(
         quote.kraken_eth_usd_bid,
         quote.kraken_xmr_usd_ask,
     );
-    place_bid_with_quote(config, swap_id, bid, &quote)
-        .await
-        .map(|_| ())
-}
-
-async fn expire_observed_if_closed(config: &Config, swap_id: [u8; 32]) -> Result<bool> {
-    let contract = ChainjumpContract::connect(&config.ethereum, false).await?;
-    let clock = contract.latest_clock().await?;
-    if let Ok(live) = contract.live_swap(swap_id).await {
-        let auction_end = u64::try_from(live.auction_end_timestamp)
-            .context("auction timestamp does not fit host clock")?;
-        if clock.timestamp >= auction_end {
-            mark_expired(config, swap_id)?;
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    let created_at = {
-        let store = open_state(config)?;
-        store
-            .state
-            .record(&format_swap_id(swap_id))?
-            .and_then(|record| record.intent_created_timestamp)
-    };
-    let maximum_lifetime = u64::from(config.ethereum.expected_auction_seconds).saturating_add(
-        u64::from(config.ethereum.expected_maximum_settlement_window_seconds),
-    );
-    if created_at.is_some_and(|created| clock.timestamp >= created.saturating_add(maximum_lifetime))
-    {
-        mark_expired(config, swap_id)?;
-        return Ok(true);
-    }
-    Ok(false)
+    place_bid_with_quote(
+        config,
+        clients,
+        state,
+        swap_id,
+        bid,
+        &quote,
+        candidate.creation_block,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Reconcile an errored committed swap against canonical contract state. A
@@ -426,10 +440,15 @@ async fn expire_observed_if_closed(config: &Config, swap_id: [u8; 32]) -> Result
 /// irrecoverable bond loss: `settle` rejects at that boundary even if nobody
 /// has called `expire` yet. If the live record has been deleted, terminal and
 /// final-bid logs distinguish settlement, an outbid refund, and bond loss.
-async fn reconcile_committed_terminal_state(config: &Config, swap_id: [u8; 32]) -> Result<bool> {
+async fn reconcile_committed_terminal_state(
+    config: &Config,
+    clients: &ProcessClients,
+    state: &StateStore,
+    swap_id: [u8; 32],
+) -> Result<bool> {
     let key = format_swap_id(swap_id);
     let record = {
-        let store = open_state(config)?;
+        let store = open_state(state)?;
         store
             .state
             .record(&key)?
@@ -442,12 +461,8 @@ async fn reconcile_committed_terminal_state(config: &Config, swap_id: [u8; 32]) 
         return Ok(false);
     }
 
-    let contract = ChainjumpContract::connect(&config.ethereum, false).await?;
-    let signer = config
-        .ethereum
-        .expected_signer_address
-        .parse::<alloy::primitives::Address>()
-        .context("parsing configured Ethereum signer for loss detection")?;
+    let contract = &clients.ethereum;
+    let signer = contract.signer_address()?;
     let clock = contract.latest_clock().await?;
     match contract.live_swap(swap_id).await {
         Ok(live) => {
@@ -472,12 +487,13 @@ async fn reconcile_committed_terminal_state(config: &Config, swap_id: [u8; 32]) 
                 canonical_anchor.hash == anchor.hash && canonical_anchor.timestamp >= deadline,
                 "settlement-deadline evidence is no longer canonical"
             );
+            consume_terminal_evm_nonce(state, &contract, swap_id, &record).await?;
             match contract.live_swap(swap_id).await {
                 Ok(confirmed_live) => {
                     ensure_live_matches_snapshot(&confirmed_live, &record)?;
                     if confirmed_live.best_solver == signer {
                         record_bond_loss(
-                            config,
+                            state,
                             swap_id,
                             BondLossReason::SettlementDeadlineReached,
                             anchor.number,
@@ -487,21 +503,25 @@ async fn reconcile_committed_terminal_state(config: &Config, swap_id: [u8; 32]) 
                     } else {
                         // The accepted replacement bid refunded this solver's
                         // preflight-approved bidder; no commitment remains.
-                        mark_expired(config, swap_id)?;
+                        mark_expired(state, swap_id)?;
                     }
                     Ok(true)
                 }
                 Err(_) => {
-                    reconcile_terminal_event(config, &contract, swap_id, &record, signer).await
+                    reconcile_terminal_event(config, state, &contract, swap_id, &record, signer)
+                        .await
                 }
             }
         }
-        Err(_) => reconcile_terminal_event(config, &contract, swap_id, &record, signer).await,
+        Err(_) => {
+            reconcile_terminal_event(config, state, &contract, swap_id, &record, signer).await
+        }
     }
 }
 
 async fn reconcile_terminal_event(
     config: &Config,
+    state: &StateStore,
     contract: &ChainjumpContract,
     swap_id: [u8; 32],
     record: &SwapRecord,
@@ -532,11 +552,12 @@ async fn reconcile_terminal_event(
         .last_bid_event(swap_id, from, event.block_number)
         .await?;
     let won_by_this_solver = final_bid.as_ref().is_some_and(|bid| bid.solver == signer);
+    consume_terminal_evm_nonce(state, contract, swap_id, record).await?;
 
     match event.outcome {
         SwapTerminalOutcome::Expired if won_by_this_solver => {
             record_bond_loss(
-                config,
+                state,
                 swap_id,
                 BondLossReason::SwapExpired,
                 event.block_number,
@@ -546,40 +567,102 @@ async fn reconcile_terminal_event(
             Ok(true)
         }
         SwapTerminalOutcome::Expired => {
-            mark_expired(config, swap_id)?;
+            mark_expired(state, swap_id)?;
             Ok(true)
         }
         SwapTerminalOutcome::Settled { txid } if won_by_this_solver => {
-            mark_settled_from_event(config, swap_id, txid, &event)
+            mark_settled_from_event(state, swap_id, txid, &event)
         }
         SwapTerminalOutcome::Settled { .. } => {
             // This solver had been outbid and its bond refunded before another
             // solver settled. `Expired` is the local no-more-work state.
-            mark_expired(config, swap_id)?;
+            mark_expired(state, swap_id)?;
             Ok(true)
         }
     }
 }
 
+/// Consume any persisted EVM transaction before releasing a terminal record.
+async fn consume_terminal_evm_nonce(
+    state: &StateStore,
+    contract: &ChainjumpContract,
+    swap_id: [u8; 32],
+    record: &SwapRecord,
+) -> Result<()> {
+    let (description, raw, expected_hash, settlement) =
+        if !record.bid_nonce_consumed && record.bid_raw_transaction.is_some() {
+            (
+                "bid",
+                record.bid_raw_transaction.as_deref(),
+                record.bid_transaction_hash.as_deref(),
+                false,
+            )
+        } else if !record.settlement_nonce_consumed && record.settlement_raw_transaction.is_some() {
+            (
+                "settlement",
+                record.settlement_raw_transaction.as_deref(),
+                record.settlement_transaction_hash.as_deref(),
+                true,
+            )
+        } else {
+            return Ok(());
+        };
+    let raw = raw.with_context(|| format!("unconsumed {description} omitted signed bytes"))?;
+    let irreversible = acquire_ethereum_operation().await;
+    let transaction = SignedTransaction::from_raw_hex(raw)?;
+    let transaction_hash = format!("{:#x}", transaction.hash);
+    ensure!(
+        expected_hash == Some(transaction_hash.as_str()),
+        "unconsumed {description} hash does not match its signed transaction"
+    );
+    eprintln!(
+        "swap {} is terminal with an unconsumed {description}; finalizing EVM nonce {} before releasing recovery",
+        format_swap_id(swap_id),
+        transaction.nonce
+    );
+    contract.broadcast(&transaction).await?;
+    drop(irreversible);
+    contract.wait_confirmed(transaction.hash).await?;
+    let mut store = open_state(state)?;
+    let current = store.state.record_mut(&format_swap_id(swap_id))?;
+    if settlement {
+        ensure!(
+            current.settlement_transaction_hash == record.settlement_transaction_hash,
+            "settlement transaction changed during nonce finalization"
+        );
+        current.settlement_nonce_consumed = true;
+    } else {
+        ensure!(
+            current.bid_transaction_hash == record.bid_transaction_hash,
+            "bid transaction changed during nonce finalization"
+        );
+        current.bid_nonce_consumed = true;
+    }
+    store.save()?;
+    Ok(())
+}
+
 fn mark_settled_from_event(
-    config: &Config,
+    state: &StateStore,
     swap_id: [u8; 32],
     txid: [u8; 32],
     event: &SwapTerminalEvent,
 ) -> Result<bool> {
-    let mut store = open_state(config)?;
+    let mut store = open_state(state)?;
     let key = format_swap_id(swap_id);
     let record = store.state.record_mut(&key)?;
     if record.phase == PaymentPhase::Settled {
         return Ok(true);
     }
+    let payment_txid = format_swap_id(txid);
+    let settlement_transaction_hash = format!("{:#x}", event.transaction_hash);
     // The normal crash-recovery case persisted these exact signed bytes before
     // broadcast. Anything else remains held for investigation rather than
     // manufacturing missing settlement state from an event alone.
     if record.phase != PaymentPhase::SettlementBroadcast
-        || record.payment_txid.as_deref() != Some(&format_swap_id(txid))
+        || record.payment_txid.as_deref() != Some(payment_txid.as_str())
         || record.settlement_transaction_hash.as_deref()
-            != Some(&format!("{:#x}", event.transaction_hash))
+            != Some(settlement_transaction_hash.as_str())
     {
         return Ok(false);
     }
@@ -589,7 +672,7 @@ fn mark_settled_from_event(
 }
 
 fn record_bond_loss(
-    config: &Config,
+    state: &StateStore,
     swap_id: [u8; 32],
     reason: BondLossReason,
     evidence_block_number: u64,
@@ -605,7 +688,7 @@ fn record_bond_loss(
         evidence_transaction_hash: evidence_transaction_hash.map(|hash| format!("{hash:#x}")),
         acknowledged_at_unix_seconds: None,
     };
-    let mut store = open_state(config)?;
+    let mut store = open_state(state)?;
     let record = store.state.record_mut(&key)?;
     ensure!(
         record.phase != PaymentPhase::Settled,
@@ -622,8 +705,8 @@ fn record_bond_loss(
     Ok(())
 }
 
-fn report_bond_loss_halt(config: &Config) -> Result<()> {
-    let store = open_state(config)?;
+fn report_bond_loss_halt(state: &StateStore) -> Result<()> {
+    let store = open_state(state)?;
     if let Some(loss) = store.state.unacknowledged_bond_losses().next() {
         eprintln!(
             "CRITICAL: new bidding remains halted pending acknowledgement of {} confirmed bond loss(es); first: {} ({:?} at EVM block {})",
@@ -636,21 +719,125 @@ fn report_bond_loss_halt(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn active_swap_ids(config: &Config) -> Result<Vec<[u8; 32]>> {
-    let store = open_state(config)?;
-    store
-        .state
+fn active_swap_ids(config: &Config, state: &StateStore) -> Result<Vec<[u8; 32]>> {
+    let store = open_state(state)?;
+    prioritized_active_swap_ids(&store.state, config.policy.maximum_concurrent_swaps)
+}
+
+fn prioritized_active_swap_ids(
+    state: &crate::state::SolverState,
+    maximum: usize,
+) -> Result<Vec<[u8; 32]>> {
+    let mut active = state
         .swaps
         .iter()
         .filter(|(_, record)| {
             !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+                || (!record.bid_nonce_consumed && record.bid_raw_transaction.is_some())
+                || (!record.settlement_nonce_consumed
+                    && record.settlement_raw_transaction.is_some())
         })
-        .map(|(key, _)| parse_state_swap_id(key))
+        .map(|(key, record)| {
+            let priority = if matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+            {
+                record.intent_deadline_timestamp.unwrap_or(0)
+            } else {
+                record
+                    .intent_deadline_timestamp
+                    .with_context(|| format!("committed swap {key} omitted its deadline"))?
+            };
+            Ok((priority, key))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    active.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+    // The configured limit bounds new exposure, not recovery. If an operator
+    // lowers it below the number of existing commitments, omitting even one
+    // worker can omit the owner of an interrupted wallet/prover operation and
+    // deadlock every selected swap behind it.
+    let committed = active
+        .iter()
+        .filter(|(_, key)| {
+            state
+                .swaps
+                .get(*key)
+                .is_some_and(|record| record.phase >= PaymentPhase::BidBroadcast)
+        })
+        .count();
+    active
+        .into_iter()
+        .take(maximum.max(committed))
+        .map(|(_, key)| parse_state_swap_id(key))
         .collect()
 }
 
-fn mark_expired(config: &Config, swap_id: [u8; 32]) -> Result<()> {
-    let mut store = open_state(config)?;
+/// Finish deterministic cleanup left between the durable terminal transition
+/// and a prior process exit. Records with an unconsumed EVM nonce are left for
+/// a recovery worker.
+fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
+    let finished = {
+        let store = open_state(state)?;
+        store
+            .state
+            .swaps
+            .iter()
+            .filter(|(_, record)| {
+                matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+                    && (record.bid_raw_transaction.is_none() || record.bid_nonce_consumed)
+                    && (record.settlement_raw_transaction.is_none()
+                        || record.settlement_nonce_consumed)
+            })
+            .map(|(swap_id, _)| parse_state_swap_id(swap_id))
+            .collect::<Result<Vec<_>>>()?
+    };
+    for swap_id in finished {
+        remove_finished_swap(config, state, swap_id)?;
+    }
+    Ok(())
+}
+
+async fn finalize_terminal_swap(
+    config: &Config,
+    clients: &ProcessClients,
+    state: &StateStore,
+    swap_id: [u8; 32],
+) -> Result<()> {
+    loop {
+        let record = {
+            let store = open_state(state)?;
+            store
+                .state
+                .record(&format_swap_id(swap_id))?
+                .cloned()
+                .context("terminal swap disappeared from durable state")?
+        };
+        ensure!(
+            matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired),
+            "terminal cleanup was requested for a nonterminal swap"
+        );
+        let has_unconsumed_nonce = (!record.bid_nonce_consumed
+            && record.bid_raw_transaction.is_some())
+            || (!record.settlement_nonce_consumed && record.settlement_raw_transaction.is_some());
+        if !has_unconsumed_nonce {
+            break;
+        }
+        consume_terminal_evm_nonce(state, &clients.ethereum, swap_id, &record).await?;
+    }
+    remove_finished_swap(config, state, swap_id)
+}
+
+fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
+    let artifacts = ArtifactPaths::new(config, swap_id);
+    if let Err(error) = artifacts.remove() {
+        eprintln!(
+            "warning: could not remove artifacts for completed swap {}: {error:#}",
+            format_swap_id(swap_id)
+        );
+    }
+    forget_terminal_swap(state, swap_id)
+}
+
+fn mark_expired(state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
+    let mut store = open_state(state)?;
     let key = format_swap_id(swap_id);
     let record = store.state.record_mut(&key)?;
     if !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired) {
@@ -660,17 +847,23 @@ fn mark_expired(config: &Config, swap_id: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
-fn ensure_bid_admission_open(config: &Config) -> Result<()> {
-    let store = open_state(config)?;
+fn ensure_bid_admission_open(state: &StateStore) -> Result<()> {
+    let store = open_state(state)?;
     store.state.ensure_new_bid_allowed()
 }
 
-fn arm_recovery_after_restart(config: &Config) -> Result<()> {
-    let mut store = open_state(config)?;
+fn arm_recovery_after_restart(state: &StateStore) -> Result<()> {
+    let mut store = open_state(state)?;
     let mut changed = false;
     for record in store.state.swaps.values_mut() {
-        if record.phase >= PaymentPhase::BidBroadcast
-            && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+        if (matches!(
+            record.phase,
+            PaymentPhase::BidBroadcast
+                | PaymentPhase::PaymentPreparing
+                | PaymentPhase::PaymentPrepared
+                | PaymentPhase::ProofSubmitting
+                | PaymentPhase::SettlementBroadcast
+        ) || record.proof_submission_pending)
             && !record.recovery_required
         {
             record.recovery_required = true;
@@ -683,10 +876,13 @@ fn arm_recovery_after_restart(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn set_recovery_required(config: &Config, swap_id: [u8; 32], required: bool) -> Result<()> {
-    let mut store = open_state(config)?;
+fn set_recovery_required(state: &StateStore, swap_id: [u8; 32], required: bool) -> Result<()> {
+    let mut store = open_state(state)?;
     let key = format_swap_id(swap_id);
-    let record = store.state.record_mut(&key)?;
+    let Some(record) = store.state.swaps.get_mut(&key) else {
+        // A completed worker may already have removed its terminal record.
+        return Ok(());
+    };
     let permitted = record.phase >= PaymentPhase::BidBroadcast
         && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired);
     let next = required && permitted;
@@ -697,25 +893,27 @@ fn set_recovery_required(config: &Config, swap_id: [u8; 32], required: bool) -> 
     Ok(())
 }
 
-fn open_state(config: &Config) -> Result<StateStore> {
-    StateStore::open(&config.storage.state_file, &config.state_domain())
+fn forget_terminal_swap(state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
+    let key = format_swap_id(swap_id);
+    let mut store = open_state(state)?;
+    let Some(record) = store.state.swaps.get(&key) else {
+        return Ok(());
+    };
+    ensure!(
+        matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired),
+        "refusing to remove a nonterminal swap"
+    );
+    ensure!(
+        (record.bid_raw_transaction.is_none() || record.bid_nonce_consumed)
+            && (record.settlement_raw_transaction.is_none() || record.settlement_nonce_consumed),
+        "refusing to remove a terminal swap with an unconsumed EVM nonce"
+    );
+    store.state.swaps.remove(&key);
+    store.save()
 }
 
-impl ArtifactPaths {
-    fn new(config: &Config, swap_id: [u8; 32]) -> Self {
-        let parent = config
-            .storage
-            .state_file
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let basename = hex::encode(swap_id);
-        Self {
-            witness: parent.join(format!("{basename}.witness")),
-            sdk_proof: parent.join(format!("{basename}.proof")),
-            evm_proof: parent.join(format!("{basename}.evm-proof.hex")),
-        }
-    }
+fn open_state(state: &StateStore) -> Result<StateSession<'_>> {
+    state.session()
 }
 
 const fn next_action(phase: PaymentPhase) -> NextAction {
@@ -752,15 +950,27 @@ fn parse_state_swap_id(value: &str) -> Result<[u8; 32]> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{ArtifactPaths, NextAction, intent_scan_range, next_action};
-    use crate::{Config, state::PaymentPhase};
+    use alloy::primitives::Address;
+
+    use super::{
+        ArtifactPaths, NextAction, format_swap_id, intent_scan_range, next_action,
+        prioritized_active_swap_ids,
+    };
+    use crate::{
+        Config,
+        state::{PaymentPhase, SharedStage, StateStore},
+    };
 
     fn config() -> Config {
         toml::from_str(include_str!("../config/example.toml")).unwrap()
     }
 
+    fn state_domain(config: &Config) -> crate::config::StateDomain {
+        config.state_domain_for_signer(Address::repeat_byte(0x44))
+    }
+
     #[test]
-    fn every_durable_phase_maps_to_one_automatic_action() {
+    fn every_phase_maps_to_one_automatic_action() {
         assert_eq!(
             next_action(PaymentPhase::Observed),
             NextAction::DetermineBid
@@ -815,40 +1025,77 @@ mod tests {
         let name = "ab".repeat(32);
         assert_eq!(
             paths.witness,
-            PathBuf::from(format!("state/{name}.witness"))
+            PathBuf::from(format!("state/solver-state.json.artifacts/{name}.witness"))
         );
         assert_eq!(
             paths.sdk_proof,
-            PathBuf::from(format!("state/{name}.proof"))
+            PathBuf::from(format!("state/solver-state.json.artifacts/{name}.proof"))
         );
         assert_eq!(
             paths.evm_proof,
-            PathBuf::from(format!("state/{name}.evm-proof.hex"))
+            PathBuf::from(format!(
+                "state/solver-state.json.artifacts/{name}.evm-proof.hex"
+            ))
         );
     }
 
     #[test]
-    fn discovery_starts_with_live_tail_then_advances_and_rescans() {
+    fn discovery_rescans_the_live_auction_tail() {
         let config = config();
+        assert_eq!(intent_scan_range(&config, 1_000, 60).unwrap(), (936, 1_000));
+    }
+
+    #[test]
+    fn worker_limit_prioritizes_committed_swaps_by_deadline() {
+        let config = config();
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+        let mut state = store.session().unwrap().state.clone();
+
+        let later = format_swap_id([0x02; 32]);
+        let record = state.record_mut(&later).unwrap();
+        record.phase = PaymentPhase::BidConfirmed;
+        record.intent_deadline_timestamp = Some(200);
+        let earlier = format_swap_id([0x03; 32]);
+        let record = state.record_mut(&earlier).unwrap();
+        record.phase = PaymentPhase::PaymentConfirmed;
+        record.intent_deadline_timestamp = Some(100);
+
         assert_eq!(
-            intent_scan_range(&config, 1_000, None).unwrap(),
-            (936, 1_000)
+            prioritized_active_swap_ids(&state, 2).unwrap(),
+            vec![[0x03; 32], [0x02; 32]]
         );
-        assert_eq!(
-            intent_scan_range(&config, 1_000, Some(900)).unwrap(),
-            (936, 1_000)
+    }
+
+    #[test]
+    fn lowered_worker_limit_never_omits_an_irreversible_stage_owner() {
+        let config = config();
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+        let mut state = store.session().unwrap().state.clone();
+
+        let earlier = format_swap_id([0x04; 32]);
+        let record = state.record_mut(&earlier).unwrap();
+        record.phase = PaymentPhase::Awarded;
+        record.intent_deadline_timestamp = Some(100);
+
+        let operation_owner = format_swap_id([0x05; 32]);
+        let record = state.record_mut(&operation_owner).unwrap();
+        record.phase = PaymentPhase::PaymentPrepared;
+        record.intent_deadline_timestamp = Some(200);
+        assert!(
+            state
+                .ensure_shared_stage_turn(&earlier, SharedStage::MoneroWallet)
+                .is_err()
         );
+        state
+            .ensure_shared_stage_turn(&operation_owner, SharedStage::MoneroWallet)
+            .unwrap();
         assert_eq!(
-            intent_scan_range(&config, 1_000, Some(950)).unwrap(),
-            (951, 1_000)
-        );
-        assert_eq!(
-            intent_scan_range(&config, 1_000, Some(1_000)).unwrap(),
-            (997, 1_000)
-        );
-        assert_eq!(
-            intent_scan_range(&config, 1_000, Some(1_001)).unwrap(),
-            (997, 1_000)
+            prioritized_active_swap_ids(&state, 1).unwrap(),
+            vec![[0x04; 32], [0x05; 32]]
         );
     }
 }

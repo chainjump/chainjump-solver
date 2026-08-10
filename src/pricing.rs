@@ -28,6 +28,7 @@ const ATOMIC_PER_XMR: u128 = 1_000_000_000_000;
 const KUCOIN_WEIGHT: u128 = 4;
 const KRAKEN_WEIGHT: u128 = 1;
 const TOTAL_WEIGHT: u128 = KUCOIN_WEIGHT + KRAKEN_WEIGHT;
+const MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT: u128 = 2;
 const TWAP_CANDLES: usize = 60;
 const TWAP_CANDLE_SECONDS: u64 = 60;
 const TWAP_WINDOW_SECONDS: u64 = TWAP_CANDLES as u64 * TWAP_CANDLE_SECONDS;
@@ -180,6 +181,12 @@ impl PriceOracle {
             kraken_eth_twap,
             kraken_xmr_twap,
         )?;
+        ensure_provider_ratios_agree(
+            kucoin_eth.bid_scaled,
+            kucoin_xmr.ask_scaled,
+            kraken.eth_bid_scaled,
+            kraken.xmr_ask_scaled,
+        )?;
 
         Ok(FiatQuote {
             kucoin_eth_usdt_bid: kucoin_eth.bid,
@@ -282,6 +289,12 @@ impl FiatQuote {
     }
 
     fn weighted_ratio(&self) -> Result<(U256, U256)> {
+        ensure_provider_ratios_agree(
+            self.kucoin_eth_bid_scaled,
+            self.kucoin_xmr_ask_scaled,
+            self.kraken_eth_bid_scaled,
+            self.kraken_xmr_ask_scaled,
+        )?;
         let kucoin = U256::from(self.kucoin_eth_bid_scaled)
             .checked_mul(U256::from(self.kraken_xmr_ask_scaled))
             .and_then(|value| value.checked_mul(U256::from(KUCOIN_WEIGHT)))
@@ -589,6 +602,42 @@ fn ensure_ratio_within_twap(
     Ok(())
 }
 
+/// Compare the two positive provider-local ETH/XMR ratios symmetrically and
+/// without rounding. Exactly 2% above the lower ratio is accepted.
+fn ensure_provider_ratios_agree(
+    kucoin_eth_bid: u128,
+    kucoin_xmr_ask: u128,
+    kraken_eth_bid: u128,
+    kraken_xmr_ask: u128,
+) -> Result<()> {
+    ensure!(
+        kucoin_eth_bid != 0 && kucoin_xmr_ask != 0 && kraken_eth_bid != 0 && kraken_xmr_ask != 0,
+        "provider ratio contains a zero price"
+    );
+    let kucoin_cross = U256::from(kucoin_eth_bid)
+        .checked_mul(U256::from(kraken_xmr_ask))
+        .context("KuCoin provider-ratio comparison overflows uint256")?;
+    let kraken_cross = U256::from(kraken_eth_bid)
+        .checked_mul(U256::from(kucoin_xmr_ask))
+        .context("Kraken provider-ratio comparison overflows uint256")?;
+    let (lower, higher) = if kucoin_cross <= kraken_cross {
+        (kucoin_cross, kraken_cross)
+    } else {
+        (kraken_cross, kucoin_cross)
+    };
+    let scaled_difference = (higher - lower)
+        .checked_mul(U256::from(100))
+        .context("provider-ratio divergence calculation overflows uint256")?;
+    let maximum_difference = lower
+        .checked_mul(U256::from(MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT))
+        .context("provider-ratio divergence limit overflows uint256")?;
+    ensure!(
+        scaled_difference <= maximum_difference,
+        "KuCoin and Kraken executable ETH/XMR ratios differ by more than 2%"
+    );
+    Ok(())
+}
+
 fn parse_json_price(value: &Value, market: &str) -> Result<u128> {
     parse_decimal_price(
         value
@@ -663,9 +712,9 @@ mod tests {
     use alloy::primitives::U256;
 
     use super::{
-        Candle, FiatQuote, ensure_ratio_within_twap, ensure_within_twap, one_hour_twap,
-        parse_decimal_price, parse_kraken_candles, parse_kraken_ticker, parse_kucoin_candles,
-        parse_kucoin_ticker,
+        Candle, FiatQuote, ensure_provider_ratios_agree, ensure_ratio_within_twap,
+        ensure_within_twap, one_hour_twap, parse_decimal_price, parse_kraken_candles,
+        parse_kraken_ticker, parse_kucoin_candles, parse_kucoin_ticker,
     };
     use crate::config::PricingConfig;
 
@@ -706,10 +755,10 @@ mod tests {
             19_797_000_000_000
         );
         assert_eq!(
-            quote("3000", "150", "1500", "150")
+            quote("3000", "150", "2970", "150")
                 .bid_xmr_atomic(&pricing(), one_eth)
                 .unwrap(),
-            17_817_000_000_000
+            19_757_400_000_000
         );
         assert_eq!(
             quote("3000", "150", "3000", "150")
@@ -728,6 +777,18 @@ mod tests {
                 .bid_xmr_atomic(&configured, one_eth)
                 .unwrap(),
             9_900_000_000_000
+        );
+    }
+
+    #[test]
+    fn provider_ratios_must_agree_within_two_percent() {
+        assert!(ensure_provider_ratios_agree(102, 100, 100, 100).is_ok());
+        assert!(ensure_provider_ratios_agree(100, 100, 102, 100).is_ok());
+        assert!(ensure_provider_ratios_agree(102_000_001, 100_000_000, 1, 1).is_err());
+        assert!(
+            quote("3000", "150", "1500", "150")
+                .bid_xmr_atomic(&pricing(), U256::from(1_000_000_000_000_000_000_u128))
+                .is_err()
         );
     }
 

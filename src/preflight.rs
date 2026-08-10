@@ -6,10 +6,12 @@ use num_bigint::BigUint;
 use serde::Serialize;
 
 use crate::{
+    MONERO_BLOCK_SECONDS,
+    clients::ProcessClients,
     config::{Config, format_xmr},
     ethereum::{ChainjumpContract, LiveSwap},
     monero::{AddressKind, validate_mainnet_address},
-    pricing::{FiatQuote, PriceOracle},
+    pricing::FiatQuote,
     rpc::{MoneroDaemon, MoneroWallet, WalletAddressValidation},
 };
 
@@ -41,8 +43,7 @@ pub struct PreflightReport {
     pub auction_end_timestamp: u64,
     pub deadline_timestamp: u64,
     pub settlement_window_seconds: u64,
-    pub monero_lowest_tip: u64,
-    pub monero_highest_tip: u64,
+    pub monero_tip: u64,
     pub minimum_payment_height: u64,
     pub network_difficulty: u128,
     pub required_difficulty: u128,
@@ -58,24 +59,13 @@ pub struct PreflightReport {
 /// compatibility check required before placing a bid.
 pub async fn preflight(
     config: &Config,
-    contract: &ChainjumpContract,
-    daemons: &[MoneroDaemon],
-    wallet: &MoneroWallet,
+    clients: &ProcessClients,
     swap_id: [u8; 32],
     proposed_bid: u64,
 ) -> Result<PreflightReport> {
     config.validate()?;
-    let fiat_quote = PriceOracle::new(&config.pricing)?.quote().await?;
-    preflight_with_quote(
-        config,
-        contract,
-        daemons,
-        wallet,
-        swap_id,
-        proposed_bid,
-        &fiat_quote,
-    )
-    .await
+    let fiat_quote = clients.prices.quote().await?;
+    preflight_with_quote(config, clients, swap_id, proposed_bid, &fiat_quote).await
 }
 
 /// Run preflight against the exact healthy snapshot which determined an
@@ -83,20 +73,25 @@ pub async fn preflight(
 /// amount while retaining a final freshness check immediately before signing.
 pub(crate) async fn preflight_with_quote(
     config: &Config,
-    contract: &ChainjumpContract,
-    daemons: &[MoneroDaemon],
-    wallet: &MoneroWallet,
+    clients: &ProcessClients,
     swap_id: [u8; 32],
     proposed_bid: u64,
     fiat_quote: &FiatQuote,
 ) -> Result<PreflightReport> {
     config.validate()?;
     fiat_quote.ensure_fresh()?;
+    let contract = &clients.ethereum;
+    let daemon = &clients.monero;
+    let remote_daemons = &clients.monero_relays;
+    let wallet = &clients.wallet;
+    let deployment = &clients.deployment;
     ensure!(
-        daemons.len() == config.monero.daemon_urls.len(),
-        "daemon client count does not match configuration"
+        config.policy.minimum_settlement_window_seconds
+            >= u64::from(deployment.minimum_settlement_window_seconds)
+            && config.policy.minimum_settlement_window_seconds
+                <= u64::from(deployment.maximum_settlement_window_seconds),
+        "solver minimum settlement window is outside the live contract bounds"
     );
-    let deployment = contract.verify_reviewed_deployment().await?;
     let swap = contract.live_swap(swap_id).await?;
     let clock = contract.latest_clock().await?;
     contract.ensure_fee_cap(&clock)?;
@@ -114,18 +109,18 @@ pub(crate) async fn preflight_with_quote(
     let wallet_validation = wallet.validate_address(&intent.recipient_address).await?;
     validate_wallet_recipient(intent.local_address_kind, &wallet_validation)?;
 
-    let (lowest_tip, highest_tip, network_difficulty) = daemon_tip_quorum(config, daemons).await?;
-    let (wallet_primary_address, wallet_height) =
-        ensure_wallet_ready(config, wallet, lowest_tip, highest_tip).await?;
+    let (monero_tip, network_difficulty) = trusted_daemon_state(daemon).await?;
+    ensure_remote_daemon_heights(config, monero_tip, remote_daemons).await?;
+    let (wallet_primary_address, wallet_height) = ensure_wallet_ready(wallet, monero_tip).await?;
     let strategy = validate_settlement_strategy(
         config,
         &swap,
         intent.settlement_window,
-        lowest_tip,
+        monero_tip,
         network_difficulty,
     )?;
 
-    let wallet_balance = wallet.balance(config.monero.account_index).await?;
+    let wallet_balance = wallet.balance().await?;
     let required_atomic = proposed_bid
         .checked_add(config.monero.fee_reserve_atomic()?)
         .context("wallet requirement overflows u64")?;
@@ -140,12 +135,10 @@ pub(crate) async fn preflight_with_quote(
         "required solver bond exceeds configured exposure cap"
     );
     let bidder = contract.signer_address()?;
-    if !config.policy.allow_contract_bidder {
-        ensure!(
-            contract.account_code(bidder).await?.is_empty(),
-            "bidder has contract code and is not approved for the fixed-gas refund policy"
-        );
-    }
+    ensure!(
+        contract.account_code(bidder).await?.is_empty(),
+        "configured bidder must be an EOA without contract code"
+    );
     let gas_reserve = U256::from(
         config
             .ethereum
@@ -191,8 +184,7 @@ pub(crate) async fn preflight_with_quote(
         auction_end_timestamp: intent.auction_end,
         deadline_timestamp: intent.deadline,
         settlement_window_seconds: strategy.settlement_window,
-        monero_lowest_tip: lowest_tip,
-        monero_highest_tip: highest_tip,
+        monero_tip,
         minimum_payment_height: swap.min_payment_height,
         network_difficulty,
         required_difficulty: swap.randomx_difficulty,
@@ -319,105 +311,74 @@ fn validate_live_terms(swap: &LiveSwap) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn daemon_tip_quorum(
-    config: &Config,
-    daemons: &[MoneroDaemon],
-) -> Result<(u64, u64, u128)> {
-    let mut set = tokio::task::JoinSet::new();
-    for (index, daemon) in daemons.iter().cloned().enumerate() {
-        set.spawn(async move { (index, daemon.info().await) });
-    }
-    let mut infos = vec![None; daemons.len()];
-    while let Some(result) = set.join_next().await {
-        if let Ok((index, Ok(info))) = result {
-            infos[index] = Some(info);
-        }
-    }
-    let tips: Vec<_> = infos
-        .iter()
-        .filter_map(|info| info.as_ref().map(|info| info.height - 1))
-        .collect();
-    ensure!(
-        tips.len() >= config.monero.minimum_daemon_responses,
-        "only {} synchronized mainnet Monero daemons responded; {} required",
-        tips.len(),
-        config.monero.minimum_daemon_responses
-    );
-    let lowest = *tips.iter().min().expect("nonempty tip responses");
-    let highest = *tips.iter().max().expect("nonempty tip responses");
-    ensure!(
-        highest - lowest <= config.monero.maximum_tip_skew_blocks,
-        "Monero daemon tips disagree by more than the configured bound"
-    );
-    ensure!(
-        infos[0].is_some(),
-        "the configured primary Monero daemon did not return a trusted synchronized tip"
-    );
-
-    // Every synchronized respondent must be able to vote on the same common
-    // height. This catches equal-height forks and also gives a quorum-backed
-    // difficulty value instead of trusting one endpoint's chain metadata.
-    let expected = daemons[0].header(lowest, false).await?;
+pub(crate) async fn trusted_daemon_state(daemon: &MoneroDaemon) -> Result<(u64, u128)> {
+    let info = daemon.info().await?;
+    let tip = info.height - 1;
+    let expected = daemon.header(tip, false).await?;
     ensure!(
         !expected.orphan_status,
-        "primary common-tip header is orphaned"
+        "trusted Monero daemon tip is orphaned"
     );
     ensure!(
         is_unprefixed_hash(&expected.hash),
-        "primary common-tip hash is malformed"
+        "trusted Monero daemon tip hash is malformed"
     );
-    let expected_difficulty = parse_wide_difficulty(&expected.wide_difficulty)?;
-    let mut matches = 0usize;
-    for (index, daemon) in daemons.iter().enumerate() {
-        if infos[index].is_none() {
-            continue;
-        }
-        let Ok(header) = daemon.header(lowest, false).await else {
-            continue;
-        };
-        let Ok(difficulty) = parse_wide_difficulty(&header.wide_difficulty) else {
-            continue;
-        };
-        if !header.orphan_status
-            && header.hash.eq_ignore_ascii_case(&expected.hash)
-            && difficulty == expected_difficulty
-        {
-            matches += 1;
-        }
-    }
     ensure!(
-        matches >= config.monero.minimum_daemon_responses,
-        "only {matches} Monero daemons agreed on common block {lowest} and its difficulty; {} required",
-        config.monero.minimum_daemon_responses
+        expected.height == tip && expected.hash.eq_ignore_ascii_case(&info.top_block_hash),
+        "trusted Monero daemon tip metadata is internally inconsistent"
     );
-    Ok((lowest, highest, expected_difficulty))
+    Ok((tip, parse_wide_difficulty(&expected.wide_difficulty)?))
 }
 
-/// Pin the live official wallet process to the configured account and require
-/// it to have refreshed through the quorum-backed daemon height.
-pub(crate) async fn ensure_wallet_ready(
+/// Use remote relay heights only as an admission-health signal. They never
+/// supply blocks, transactions, difficulty, or witness data. This function is
+/// called only while admitting a new bid, so a disagreement cannot interrupt
+/// recovery of an existing commitment.
+pub(crate) async fn ensure_remote_daemon_heights(
     config: &Config,
-    wallet: &MoneroWallet,
-    lowest_tip: u64,
-    highest_tip: u64,
-) -> Result<(String, u64)> {
-    let (address, height) = tokio::try_join!(
-        wallet.primary_address(config.monero.account_index),
-        wallet.height(),
-    )?;
+    trusted_tip: u64,
+    remote_daemons: &[MoneroDaemon],
+) -> Result<()> {
     ensure!(
-        address == config.monero.expected_primary_address,
-        "connected Monero wallet/account does not match expected_primary_address"
+        remote_daemons.len() == config.monero.rebroadcast_daemon_urls.len(),
+        "remote Monero daemon client count differs from configuration"
     );
-    let minimum_height = lowest_tip
-        .checked_add(1)
-        .context("quorum-backed Monero wallet height overflow")?;
-    let maximum_height = highest_tip
-        .checked_add(1)
-        .context("quorum-backed Monero wallet height overflow")?;
+    for (url, daemon) in config
+        .monero
+        .rebroadcast_daemon_urls
+        .iter()
+        .zip(remote_daemons)
+    {
+        let info = daemon.info().await.with_context(|| {
+            format!("new bidding halted: checking remote Monero daemon height at {url}")
+        })?;
+        let remote_tip = info.height - 1;
+        let skew = trusted_tip.abs_diff(remote_tip);
+        ensure!(
+            skew <= config.monero.maximum_tip_skew_blocks,
+            "new bidding halted: remote Monero daemon {url} tip {remote_tip} differs from trusted tip {trusted_tip} by {skew} blocks (maximum {})",
+            config.monero.maximum_tip_skew_blocks
+        );
+    }
+    Ok(())
+}
+
+/// Check account zero on the live official wallet against the trusted daemon.
+pub(crate) async fn ensure_wallet_ready(
+    wallet: &MoneroWallet,
+    trusted_tip: u64,
+) -> Result<(String, u64)> {
+    let (address, height) = tokio::try_join!(wallet.primary_address(), wallet.height(),)?;
     ensure!(
-        (minimum_height..=maximum_height).contains(&height),
-        "Monero wallet height {height} is outside the trusted daemon range {minimum_height}..={maximum_height}"
+        validate_mainnet_address(&address)? == AddressKind::Standard,
+        "wallet account zero primary address is not a standard mainnet address"
+    );
+    let expected_height = trusted_tip
+        .checked_add(1)
+        .context("trusted Monero wallet height overflow")?;
+    ensure!(
+        height == expected_height,
+        "Monero wallet height {height} differs from trusted daemon height {expected_height}"
     );
     Ok((address, height))
 }
@@ -452,10 +413,10 @@ pub(crate) fn ensure_minimum_payment_height_is_relayable(
 ) -> Result<u64> {
     let next_height = current_tip
         .checked_add(1)
-        .context("quorum-backed Monero tip height overflow")?;
+        .context("trusted Monero tip height overflow")?;
     ensure!(
         minimum_payment_height <= next_height,
-        "intent minimum payment height exceeds the next block after the quorum-backed Monero tip"
+        "intent minimum payment height exceeds the next block after the trusted Monero tip"
     );
     Ok(next_height)
 }
@@ -523,21 +484,22 @@ fn qualification_timing(
         network_difficulty.saturating_mul(config.policy.maximum_difficulty_multiplier);
     ensure!(
         required_difficulty <= maximum_difficulty,
-        "intent RandomX difficulty exceeds the configured {}x quorum-backed network difficulty limit",
+        "intent RandomX difficulty exceeds the configured {}x trusted-daemon network difficulty limit",
         config.policy.maximum_difficulty_multiplier
     );
     // The normal finality estimate is only a few slots, but admission must
     // tolerate the full configured wait before treating the award as final.
     let award_finality = config.ethereum.receipt_timeout_seconds;
-    let reserved = award_finality
-        .checked_add(config.policy.per_swap_processing_seconds)
-        .context("settlement timing reserve overflow")?;
+    let payment_start_reserve = award_finality
+        .checked_add(config.policy.minimum_seconds_before_payment)
+        .context("award and payment-start timing reserve overflow")?;
+    let reserved = config.concurrent_settlement_reserve_seconds()?;
     ensure!(
-        settlement_window >= reserved,
-        "settlement window does not cover configured finality and per-swap processing duration"
+        settlement_window >= reserved && settlement_window >= payment_start_reserve,
+        "settlement window does not cover configured concurrent finality, payment, proof, serialized EVM, and safety reserves"
     );
     let work_time = settlement_window - reserved;
-    let candidate_blocks = (1 + work_time / config.monero.expected_block_seconds)
+    let candidate_blocks = (1 + work_time / MONERO_BLOCK_SECONDS)
         .min((chainjump_protocol::MAX_BLOCK_LINKS + 1) as u64) as usize;
     let probability_ppm = if network_difficulty >= required_difficulty {
         1_000_000
@@ -866,25 +828,35 @@ mod tests {
     }
 
     #[test]
-    fn qualification_uses_the_fixed_per_swap_timeout() {
+    fn qualification_reserves_one_parallel_path_and_serialized_evm_confirmations() {
         let mut config = config();
         config.policy.minimum_qualification_probability_ppm = 1;
         let timing = qualification_timing(&config, 7_200, 1, 1).unwrap();
-        assert_eq!(timing.candidate_blocks, 36);
+        assert_eq!(timing.candidate_blocks, 33);
     }
 
     #[test]
-    fn fixed_swap_timeout_is_in_addition_to_award_finality() {
+    fn derived_concurrent_reserve_is_required() {
         let mut config = config();
-        config.policy.per_swap_processing_seconds = 8_000;
-        let award_finality = config.ethereum.receipt_timeout_seconds;
-        let minimum = award_finality + config.policy.per_swap_processing_seconds;
+        config.policy.minimum_settlement_window_seconds = 1;
+        let minimum = config.concurrent_settlement_reserve_seconds().unwrap();
         assert!(qualification_timing(&config, minimum - 1, 1, 1).is_err());
         assert!(qualification_timing(&config, minimum, 1, 1).is_ok());
     }
 
     #[test]
-    fn minimum_height_may_equal_the_next_height_after_the_quorum_tip() {
+    fn payment_start_reserve_is_in_addition_to_award_finality() {
+        let mut config = config();
+        config.policy.minimum_settlement_window_seconds = 1;
+        config.policy.minimum_seconds_before_payment = 8_000;
+        let minimum =
+            config.ethereum.receipt_timeout_seconds + config.policy.minimum_seconds_before_payment;
+        assert!(qualification_timing(&config, minimum - 1, 1, 1).is_err());
+        assert!(qualification_timing(&config, minimum, 1, 1).is_ok());
+    }
+
+    #[test]
+    fn minimum_height_may_equal_the_next_height_after_the_trusted_tip() {
         let config = config();
         validate_minimum_payment_height(&config, 100, 101).unwrap();
         validate_minimum_payment_height(&config, 100, 81).unwrap();

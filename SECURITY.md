@@ -8,80 +8,119 @@ canonical-chain validation.
 Do not deploy with real funds until every gate in
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) is independently signed off. In
 particular, historical gateway evidence for another vkey does not validate the current guest.
+The supported trust and operating boundaries are defined in
+[docs/ASSUMPTIONS.md](docs/ASSUMPTIONS.md). They are part of the security model, not optional
+deployment suggestions.
 
 ## Irreversible actions
 
-The state file is an operational safety boundary. Keep it on durable local storage, back it up, and
-never run two independently configured instances for the same bidder/deployment. An adjacent
-lifetime lock rejects a second autonomous runner and state-mutating diagnostic processes sharing
-the file. Separate short cross-process locks serialize Monero payment calls and paid prover-request
-calls, while state locks serialize durable updates and signer nonce allocation.
+The state file is an operational safety boundary. Keep it on durable local storage and back it up.
+The deployment model is one solver process on one machine. That process shares one in-memory state
+repository and atomically replaces the file after validated transitions. Process-local async gates
+serialize the irreversible wallet, ambiguous prover-submission, and EVM boundaries across worker
+tasks. Chain confirmation, qualifying-PoW, and known-proof-request waits remain concurrent.
+
+State and task growth are bounded. `maximum_concurrent_swaps` caps new nonterminal intent
+admission; capacity overflow is discarded before a bid is signed. Existing commitments are never
+abandoned and always receive workers, even if lowering the configured limit temporarily requires
+more workers than that new value. Completed records are removed only after their EVM nonces are
+canonically consumed; bond-loss evidence is retained separately. Saves refuse to replace the last
+recoverable state if the result would exceed 16 MiB. EVM nonce allocation has its own durable
+high-water mark, so terminal cleanup cannot permit nonce reuse.
+
+Autonomous witness and proof files live in a state-specific directory. Terminal cleanup removes
+only the exact three paths derived for that swap, and startup repeats cleanup interrupted by a
+process exit. Each artifact is completed and synced at an owner-only exact `.partial` path before an
+atomic replacement at its final path; retry removes only that exact stale partial. There is no
+general garbage collector and unknown files are never removed. Reaching the configured MiB
+threshold disables fresh bids while committed proof/settlement recovery continues.
 
 - EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
   identical raw envelope. State validation recovers the signer and rejects a wrong chain,
-  contract, swap/payment calldata binding, hash, duplicate nonce, or nonce gap. The first raw
-  transaction may start at the dedicated account's live pending nonce; later unexplained external
-  nonce advances stop signing.
+  contract, swap/payment calldata binding, hash, duplicate nonce, or nonce gap. A new state domain
+  initializes once from provider-agreed confirmed account state; later transactions use the
+  durable local nonce sequence without treating provider mempools as consensus. Before an
+  unconfirmed bid can become terminal, its exact persisted transaction must obtain a canonical
+  receipt; a revert is acceptable only for consuming that otherwise-abandoned nonce.
 - Auction finality is bound to the exact number and hash of an auction-closed canonical block. Its
   configured confirmation depth and live award are rechecked immediately before Monero relay, so a
   deep EVM reorganization fails before the irreversible payment.
 - Integrity-critical Ethereum reads, simulations, canonical block hashes, and confirmed receipts
-  must agree between the primary and every configured independent secondary provider. Only pending
-  nonce selection is constrained by every provider: the first transaction requires exact pending
-  nonce agreement and later providers may not exceed the next contiguous durable nonce. The same
+  must agree between the primary and every configured independent secondary provider. The same
   persisted raw transaction is offered to every provider; at least one must accept or already know
-  its exact local hash. Confirmation depth uses the lowest agreed provider height, while deadline
+  its exact local hash. Every provider is therefore required to be a private, MEV-protected
+  submission service which withholds initial and repeated raw transactions from the public mempool
+  and from any unprotected delivery path until inclusion. One public endpoint would invalidate this
+  protection.
+  Confirmation depth uses the lowest agreed provider height, while deadline
   and fee decisions use the greatest observed timestamp and base fee within the configured skew
-  bound.
+  bound. The dedicated EOA must not be used outside the solver; external nonce use is unsupported.
 - The wallet call is preceded by `payment_preparing`. Because it uses `do_not_relay = true`, the
   official wallet does not commit or broadcast the temporary transaction and does not mark its
   selected outputs spent. If the response is lost, the runner revalidates every live boundary and
   safely constructs a replacement. After a response is durably stored, relay and propagation use
   only those exact bytes.
-- The prover call is preceded by `proof_submitting`, which records the dedicated requester nonce
-  and start time. If the response is lost, the runner searches exact-parameter requester history,
-  adopts a match automatically, and refuses to resubmit after an unexplained nonce advance. A
-  request ID already in state is resumed directly.
+- Every prover attempt records its fixed requester nonce, start, deadline, and fee limits before a
+  single paid RPC. If the response is lost, the runner recovers every matching request by exact
+  stdin URI and transaction nonce. It polls all candidates and accepts only the first proof whose
+  exact public values and Groth16 proof verify locally. Attempts are durable and capped at three.
 - Intent discovery requires exact `IntentCreated` log agreement across all configured Ethereum
   providers. Bid calculation weights KuCoin's provider-local ETH-USDT/XMR-USDT executable ratio at
   80% and Kraken's ETH-USD/XMR-USD ratio at 20%, using exact integer arithmetic. Both providers must
   return a complete 60-minute OHLC4 TWAP. Every used bid/ask must remain within 10% of its own TWAP,
-  and each provider-local ETH/XMR ratio must remain within 10% of the ratio implied by those TWAPs.
-  Pricing is an off-chain pre-bid input, not part of the settlement proof.
+  each provider-local ETH/XMR ratio must remain within 10% of the ratio implied by those TWAPs, and
+  the two live provider-local ratios must be no more than 2% apart using the lower ratio as the
+  denominator. Pricing is an off-chain pre-bid input, not part of the settlement proof. When worker
+  capacity is full, additional intents are intentionally ignored as a safe loss of opportunity.
 
 Before a new bid, the runner also checks the exact SP1 requester key, reviewed ELF/vkey, program
-registration, live request quote/caps, and enough requester balance for the configured maximum cost
-of every outstanding swap which can still need a proof. The slow live prover read runs immediately
-before the state lock; aggregate reservation and signing admission run inside it so committed
-recovery is not blocked on the prover. Deadline admission pessimistically gives every unresolved
+registration, live request quote/caps, and enough requester balance for three configured
+maximum-cost attempts for every outstanding swap which can still need a proof. The slow live prover
+read runs before the
+short irreversible-operation gate; the balance is refreshed inside that async gate and aggregate
+reservation is revalidated before persistence, without holding the state mutex across an await.
+Deadline admission pessimistically gives every unresolved
 swap one complete configurable processing slot and checks the cumulative slots in deadline order.
-That duration can reject a bid but is never consulted to stop progress after commitment. It pins
-the signer, wallet/account,
-requester, confirmation depth, proof-request parameters, and reviewed artifacts into a durable
-trust-domain digest. A different key, open wallet, or recovery-critical configuration cannot be
-silently adopted by an existing state file.
+That admission duration can reject a bid but is never consulted to stop progress after commitment.
+The state file directly records Ethereum mainnet, the contract, and the EVM address derived from the
+signing key. The account-zero wallet and SP1 requester are derived or queried at use time rather than
+duplicated in configuration. The operating model therefore requires the same wallet, requester key,
+release, and configuration until every active swap is terminal.
 
-The pricing circuit breaker applies only while a swap is `observed`. It may safely refuse discovery,
-pricing, preflight, or a new bid before any raw bid is signed. It must never gate recovery from
+The pricing circuit breaker applies only to a transient discovered candidate. It may safely refuse
+discovery, pricing, preflight, or a new bid before any raw bid is signed. It must never gate recovery from
 `bid_broadcast` or any later phase. At that point a bid may already be public and awarded, so award
 resolution, payment, witness construction, proof submission/recovery, and settlement remain live
-even during a total pricing outage.
+even during a total pricing outage, subject to the independent live award, height, and pre-payment
+deadline checks.
 
 Any error after `bid_broadcast` sets a durable recovery hold. The hold disables new bids globally,
-does not stop committed workers, is re-armed after a restart, and clears automatically when recovery
-makes progress. State corruption/trust-domain mismatch and worker panic are process-fatal because
-continuing around either would make internal invariants unknowable. Ordinary dependency failure is
-not process-fatal after commitment: the runner retries it because stopping proof or settlement can
-lose XMR and bond.
+does not stop committed workers, and clears automatically when recovery makes progress. Restart
+adds a hold only for a phase interrupted inside an ambiguous wallet, prover-submission, or EVM
+operation; an ordinary confirmation, qualifying-PoW, or known-proof wait does not become unhealthy
+merely because the machine restarted. State corruption/trust-domain mismatch and worker panic are
+process-fatal because continuing around either would make internal invariants unknowable. Ordinary
+dependency failure is not process-fatal after commitment: the runner retries it because stopping
+proof or settlement can lose XMR and bond.
 
-Estimated timing reserves prevent new exposure but never prevent payment, proof
-generation/recovery, or settlement after a bid is signed. Those actions continue until the actual
-immutable intent deadline. This deliberately prefers an attempt with diminishing success
-probability over guaranteeing loss by stopping committed work.
+Fulfilled SP1 artifacts are untrusted input. The solver bypasses the SDK's unbounded download path:
+status lookup, streamed download, and deserialization share a ten-second deadline, both input and
+bincode decoding are capped at 8 MiB, and only Groth16 artifacts proceed to exact-public-values and
+local cryptographic verification.
 
-Replacement relayed transactions are intentionally not automated. Resolve a stuck EVM nonce
-deliberately; changing fee fields changes the signed transaction hash and must be recorded as an
-audited recovery.
+Estimated processing and proof reserves prevent new exposure but do not stop committed recovery.
+The separate `minimum_seconds_before_payment` cutoff stops preparation and the first relay attempt
+when too little time remains; the default is 600 seconds, with equality accepted. This deliberately
+risks the bond instead of also risking XMR on a payment unlikely to settle. The solver durably marks
+relay as possibly started before the wallet call. That marker bypasses the cutoff on recovery
+because a lost response may conceal a broadcast; only the actual deadline then gates
+exact-transaction relay reconciliation. After relay, payment confirmation, proof
+generation/recovery, and settlement also continue until the actual immutable intent deadline.
+
+For a canonically terminal auction, the solver automatically rebroadcasts an unconfirmed exact raw
+bid until it receives a canonical receipt, accepting a revert solely to consume the nonce. Fee-bumped
+replacement transactions are intentionally not automated: changing fee fields changes the signed
+transaction hash and requires an audited recovery.
 
 ## Secrets and RPC isolation
 
@@ -92,40 +131,68 @@ every remote Ethereum, Monero daemon, rebroadcast, and prover endpoint must use 
 and Digest challenges are supported without placing credentials in URLs. Integrity providers must
 use distinct hosts; two paths or API keys on one provider host do not count as independence.
 
+HTTPS alone does not provide transaction privacy after an RPC receives the bytes. The operator must
+separately approve every configured Ethereum provider's private, MEV-protected
+`eth_sendRawTransaction` behavior and verify that it has no public-mempool fallback. This property is
+an adopted service assumption and cannot be validated from configuration syntax.
+
 The prover requester key must be dedicated to this solver and state file. Automatic interrupted
 submission recovery treats its nonce and filtered request history as one serialized request domain;
-using the same key elsewhere invalidates that assumption. The solver allows only one unresolved paid
-request in that domain at a time, brackets paid creation/adoption with a cross-process lock, and
-excludes request IDs already assigned to another local swap when reconciling history. Before each
-new bid, local admission accounting reserves the configured worst-case request cost for every
-committed swap through `proof_ready`, plus a dedicated requester-balance cushion of at least one more
-maximum-cost request. SP1 does not lock these future reservations, so external use of the requester
-balance can still invalidate the guarantee.
+using the same key elsewhere invalidates that assumption. Only one paid response may be unresolved
+in that domain at a time, while known candidate IDs and different swaps are polled concurrently.
+IDs assigned to another local swap are excluded when reconciling history.
+
+The solver does not call SP1 SDK 6.3.1's retrying high-level request method. It uses the SDK's exact
+protobuf and signing format to send one request with the already-durable nonce, base fee, per-PGU
+cap, auction parameters, stdin URI, and expected-public-values hash. All history matches are stored;
+an invalid fulfilled candidate is durably rejected without blocking another duplicate. A new
+attempt is allowed only after no known or accepted-but-unindexed request can produce a timely proof,
+and the append-only attempt history is capped at three. Before each new bid, local admission
+accounting reserves three configured worst-case request costs for every committed swap through
+`proof_ready`, plus a requester-balance cushion of at least one more maximum-cost request. SP1 does
+not lock these future reservations, so external use of the requester balance can still invalidate
+the guarantee.
 
 `monero-wallet-rpc` can spend the wallet. Bind it to loopback, use authentication, firewall it, and
-run it as a dedicated OS account. The primary daemon must be locally trusted, fully synchronized,
-mainnet, and not using an untrusted bootstrap response. Independent endpoints reduce accidental or
-single-endpoint equivocation risk but are not a consensus proof.
+run it as a dedicated OS account. The configured trusted daemon must be fully synchronized,
+mainnet, and not using an untrusted bootstrap response. It is the sole source of Monero chain,
+transaction, block, and difficulty data. Relay daemons are not consensus or integrity providers.
+Their heights are checked only before new bids; any unavailable or excessively skewed relay can
+deny new admission, but cannot change trusted data or interrupt committed recovery.
 
-The private witness is sent to the remote prover and may be retained there. It contains the payment
-transaction representation, payment proof tuple, block paths/blobs, and RandomX key. It does not
-contain the Monero transaction secret key. Settlement publishes the txid and links the EVM swap to
-the Monero payment.
+The complete witness may be submitted as public stdin to the open Succinct prover network and may be
+retained by network participants. This disclosure is solver policy: the Chainjump protocol and
+settlement contract verify the proof and public values but cannot enforce how a solver transports or
+restricts its witness. A solver may instead select private stdin or restrict eligible provers without
+changing protocol validity. The witness contains the payment transaction representation, payment
+proof tuple, block paths/blobs, and RandomX key; it does not contain the Monero transaction secret
+key. Settlement publishes the txid and links the EVM swap to the Monero payment.
 
-The raw payment transaction is sent to one configured propagation-only Monero node if it remains
-unconfirmed for two quorum-observed blocks. That node learns the same transaction already sent to
-the wallet's daemon. Its URL is persisted before transmission and it never participates in tip,
-block, difficulty, or transaction-data quorum decisions.
+The raw payment transaction is sent to every configured propagation-only Monero node if it remains
+unconfirmed for two trusted-daemon blocks. Those nodes learn the same transaction already sent to
+the wallet's daemon. Apart from their admission-only height signals, they never supply trusted tip,
+block, difficulty, or transaction data.
 
 Payment begins as soon as the auction-closed EVM award reaches configured finality. The minimum
 payment-time reserve nevertheless budgets three later Monero blocks: two to reach the fallback
 threshold if the initial relay stalls and one more for inclusion after repropagation. It imposes no
-three-block delay before payment. EVM submission time must cover configured
-confirmation depth, and EVM submission plus the safety margin must cover the receipt timeout.
-Configuration cannot weaken the model below three Ethereum confirmations, 12-second Ethereum slots,
-120-second Monero blocks, a two-hour settlement window, a 99.9% qualification probability, one
-Monero block of safety margin, or set a zero difficulty multiplier, trusted-daemon skew above three
-blocks, or payment polling above 60 seconds. There is no solver-imposed upper bound on the
+three-block delay before payment. EVM submission time must cover the configured confirmation depth
+and receipt timeout.
+
+Repropagation is permitted only while the provider-agreed EVM timestamp remains strictly before the
+immutable settlement deadline. The solver checks once before rebroadcast processing and again at
+each outbound Monero relay boundary, so an expired stalled payment is not made live after settlement
+has become impossible.
+
+The code fixes Ethereum timing at 12-second mainnet slots and Monero timing at the 120-second target
+interval. The configurable minimum settlement window must cover one concurrent award/payment/proof
+path, one common safety margin, and one serialized EVM confirmation budget per configured swap.
+Configuration cannot weaken the model below three Ethereum confirmations, a 99.9% qualification
+probability, one Monero block of safety margin, or set a zero difficulty multiplier, remote-daemon
+skew above three blocks, a zero pre-payment deadline cutoff, or payment polling above 60 seconds.
+The full award
+receipt timeout plus that cutoff must fit within the deployment's maximum settlement window. There
+is no solver-imposed upper bound on the
 operator-selected difficulty multiplier; probability, link-count, and deadline feasibility checks
 still apply independently.
 
@@ -138,12 +205,12 @@ bid:
 - canonical SP1 gateway address;
 - reviewed parent program vkey;
 - SP1 v6.1.0 Groth16 route selector;
-- exact configured bond, auction duration, and settlement-window bounds; and
+- nonzero and internally consistent live bond, auction-duration, and settlement-window getters; and
 - the reviewed minimum refund-gas behavior.
 
-It also asks the official wallet for `get_address` and `get_height`: the configured account's index
-zero address must exactly match `expected_primary_address`, and the wallet height must lie within
-the synchronized trusted-daemon range before bid, preparation, or relay.
+It also asks the official wallet for `get_address` and `get_height`: account zero must expose a valid
+mainnet standard primary address, and the wallet height must equal the synchronized trusted-daemon
+height before bid, preparation, or relay.
 
 The configured runtime hash must come from the post-deployment verification record because Solidity
 immutables alter runtime bytes. If the protocol source, guest ELF, vkey, compiler, verifier route,
@@ -162,7 +229,7 @@ RandomX; no host-provided PoW result enters the witness.
 The solver intentionally uses one distinct Monero transaction per swap. It creates one requested
 destination; ordinary wallet change is permitted. It requires one-block inclusion, matching wallet
 and daemon height, no observed double spend, and the signed height floor before witness generation.
-Preflight accepts a height floor through `common_tip + 1`, the earliest possible height for the new
+Preflight accepts a height floor through `trusted_tip + 1`, the earliest possible height for the new
 payment, and rejects anything higher. Payment preparation and relay repeat the same rejection and
 never wait for a later floor. Wallet history must later report exactly the awarded single
 destination and amount.
@@ -180,4 +247,5 @@ treated as a reviewed host/protocol dependency change, not a blind lockfile refr
 
 Report vulnerabilities privately to the maintainers of the deployment you intend to use. Include
 the solver revision, protocol revision, chain/contract address, non-secret logs, and a minimal
-reproduction. Never attach keys, wallet metadata, private witnesses, or funded prover credentials.
+reproduction. Never attach keys, wallet metadata, witness artifacts, or funded prover credentials;
+the solver's approved prover-network disclosure policy does not authorize unrelated publication.

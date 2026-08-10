@@ -4,6 +4,7 @@
 use std::{
     fmt::Debug,
     str::FromStr as _,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,12 +24,12 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::{sync::Mutex, time::sleep};
 use url::Url;
 
 use crate::{
-    CHAINJUMP_PROGRAM_VKEY, ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
-    config::{EthereumConfig, read_secret_file},
+    CHAINJUMP_PROGRAM_VKEY, ETHEREUM_CHAIN_ID, ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
+    config::EthereumConfig,
 };
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -174,6 +175,7 @@ pub struct ConfirmedReceipt {
     pub transaction_hash: B256,
     pub block_number: u64,
     pub block_hash: B256,
+    pub succeeded: bool,
 }
 
 /// One canonical intent-discovery event. Full intent terms are always read
@@ -215,6 +217,7 @@ pub struct BestBidChanged {
 struct EthereumRpc {
     client: Client,
     url: Url,
+    request_lock: Arc<Mutex<()>>,
 }
 
 impl EthereumRpc {
@@ -226,6 +229,7 @@ impl EthereumRpc {
                 .build()
                 .context("building Ethereum RPC client")?,
             url,
+            request_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -234,6 +238,7 @@ impl EthereumRpc {
         method: &str,
         params: Value,
     ) -> Result<T> {
+        let _request = self.request_lock.lock().await;
         let response = self
             .client
             .post(self.url.clone())
@@ -278,9 +283,8 @@ impl EthereumRpc {
 /// Client bound to one configured chain and contract. The signer is loaded from
 /// an owner-only file and never sent to an RPC endpoint.
 pub struct ChainjumpContract {
-    /// Every configured RPC constrains pending-nonce selection and is offered
-    /// identical, already-signed transaction bytes. Every entry, including
-    /// the first, must agree on integrity-critical reads.
+    /// Every configured RPC must agree on integrity-critical reads and is
+    /// offered identical, already-signed transaction bytes.
     rpcs: Vec<EthereumRpc>,
     maximum_provider_block_skew: u64,
     chain_id: u64,
@@ -292,10 +296,6 @@ pub struct ChainjumpContract {
     max_priority_fee_per_gas: u128,
     confirmations: u64,
     receipt_timeout: Duration,
-    expected_bond_bps: u32,
-    expected_auction_seconds: u32,
-    expected_minimum_settlement_window_seconds: u32,
-    expected_maximum_settlement_window_seconds: u32,
 }
 
 impl ChainjumpContract {
@@ -321,9 +321,8 @@ impl ChainjumpContract {
                     .with_context(|| format!("checking Ethereum provider {index}"))?,
             )?;
             ensure!(
-                chain_id == config.chain_id,
-                "Ethereum provider {index} is on chain {chain_id}, expected {}",
-                config.chain_id
+                chain_id == ETHEREUM_CHAIN_ID,
+                "Ethereum provider {index} is on chain {chain_id}, expected {ETHEREUM_CHAIN_ID}"
             );
             let code: String = rpc
                 .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
@@ -340,23 +339,14 @@ impl ChainjumpContract {
             );
         }
         let signer = if load_signer {
-            let key = read_secret_file(&config.signer_key_file)?;
-            let signer =
-                PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")?;
-            let expected = Address::from_str(&config.expected_signer_address)
-                .context("parsing expected Ethereum signer address")?;
-            ensure!(
-                signer.address() == expected,
-                "Ethereum signer key does not match expected_signer_address"
-            );
-            Some(signer)
+            Some(config.load_signer()?)
         } else {
             None
         };
         Ok(Self {
             rpcs,
             maximum_provider_block_skew: config.maximum_provider_block_skew,
-            chain_id: config.chain_id,
+            chain_id: ETHEREUM_CHAIN_ID,
             address,
             signer,
             bid_gas_limit: config.bid_gas_limit,
@@ -365,12 +355,6 @@ impl ChainjumpContract {
             max_priority_fee_per_gas: config.max_priority_fee_per_gas_wei,
             confirmations: config.confirmations,
             receipt_timeout: Duration::from_secs(config.receipt_timeout_seconds),
-            expected_bond_bps: config.expected_bond_bps,
-            expected_auction_seconds: config.expected_auction_seconds,
-            expected_minimum_settlement_window_seconds: config
-                .expected_minimum_settlement_window_seconds,
-            expected_maximum_settlement_window_seconds: config
-                .expected_maximum_settlement_window_seconds,
         })
     }
 
@@ -748,19 +732,14 @@ impl ChainjumpContract {
         );
         ensure!(deployment.bond_bps != 0, "contract has a zero bond rate");
         ensure!(
-            deployment.bond_bps == self.expected_bond_bps,
-            "contract bond rate differs from reviewed configuration"
+            deployment.auction_seconds != 0,
+            "contract has a zero auction duration"
         );
         ensure!(
-            deployment.auction_seconds == self.expected_auction_seconds,
-            "contract auction duration differs from reviewed configuration"
-        );
-        ensure!(
-            deployment.minimum_settlement_window_seconds
-                == self.expected_minimum_settlement_window_seconds
-                && deployment.maximum_settlement_window_seconds
-                    == self.expected_maximum_settlement_window_seconds,
-            "contract settlement window bounds differ from reviewed configuration"
+            deployment.minimum_settlement_window_seconds != 0
+                && deployment.minimum_settlement_window_seconds
+                    <= deployment.maximum_settlement_window_seconds,
+            "contract settlement window bounds are invalid"
         );
         ensure!(
             deployment.minimum_gas_before_refund >= U256::from(100_000),
@@ -811,14 +790,14 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         bid_xmr_amount: u64,
         bond: U256,
-        durable_next_nonce: Option<u64>,
+        local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         let calldata = IEthXmrIntentSwap::placeBidCall {
             swapId: B256::from(swap_id),
             bidXmrAmount: bid_xmr_amount,
         }
         .abi_encode();
-        self.sign_contract_call(calldata, bond, self.bid_gas_limit, durable_next_nonce)
+        self.sign_contract_call(calldata, bond, self.bid_gas_limit, local_next_nonce)
             .await
     }
 
@@ -829,7 +808,7 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         txid: [u8; 32],
         proof: Vec<u8>,
-        durable_next_nonce: Option<u64>,
+        local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         ensure!(
             proof.starts_with(&SP1_GROTH16_SELECTOR),
@@ -845,7 +824,7 @@ impl ChainjumpContract {
             calldata,
             U256::ZERO,
             self.settle_gas_limit,
-            durable_next_nonce,
+            local_next_nonce,
         )
         .await
     }
@@ -855,7 +834,7 @@ impl ChainjumpContract {
         calldata: Vec<u8>,
         value: U256,
         gas_limit: u64,
-        durable_next_nonce: Option<u64>,
+        local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         let signer = self
             .signer
@@ -871,22 +850,25 @@ impl ChainjumpContract {
         )
         .await
         .context("pre-broadcast eth_call simulation failed")?;
-        let nonce_texts = self
-            .request_all::<String>(
-                "eth_getTransactionCount",
-                json!([format!("{:#x}", signer.address()), "pending"]),
-            )
-            .await?;
-        let provider_nonces = nonce_texts
-            .iter()
-            .enumerate()
-            .map(|(index, nonce)| {
-                parse_quantity_u64(nonce).with_context(|| {
-                    format!("parsing pending nonce from Ethereum provider {index}")
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let nonce = select_signing_nonce(&provider_nonces, durable_next_nonce)?;
+        // The dedicated signer is never used outside this solver. Once the
+        // first transaction has been persisted, the durable local sequence is
+        // authoritative; provider mempools are allowed to differ. A new state
+        // domain initializes once from confirmed state at the common block.
+        let nonce = match local_next_nonce {
+            Some(nonce) => nonce,
+            None => {
+                let nonce: String = self
+                    .request_consensus(
+                        "eth_getTransactionCount",
+                        json!([
+                            format!("{:#x}", signer.address()),
+                            format!("0x{:x}", clock.number)
+                        ]),
+                    )
+                    .await?;
+                parse_quantity_u64(&nonce).context("parsing confirmed Ethereum signer nonce")?
+            }
+        };
         let transaction = TxEip1559 {
             chain_id: self.chain_id,
             nonce,
@@ -954,6 +936,10 @@ impl ChainjumpContract {
     }
 
     pub async fn wait_confirmed(&self, transaction_hash: B256) -> Result<ConfirmedReceipt> {
+        self.wait_finalized_receipt(transaction_hash).await
+    }
+
+    async fn wait_finalized_receipt(&self, transaction_hash: B256) -> Result<ConfirmedReceipt> {
         let started = Instant::now();
         loop {
             ensure!(
@@ -979,7 +965,7 @@ impl ChainjumpContract {
                     "Ethereum providers disagree on the transaction receipt"
                 );
                 let status = parse_quantity_u64(&receipt.status)?;
-                ensure!(status == 1, "EVM transaction reverted");
+                ensure!(status <= 1, "EVM receipt has an invalid status");
                 let block_number = parse_quantity_u64(&receipt.block_number)?;
                 let block_hash =
                     B256::from_str(&receipt.block_hash).context("parsing receipt block hash")?;
@@ -1003,6 +989,7 @@ impl ChainjumpContract {
                         transaction_hash,
                         block_number,
                         block_hash,
+                        succeeded: status == 1,
                     });
                 }
             }
@@ -1050,33 +1037,6 @@ impl ChainjumpContract {
     {
         let output = self.call(call.abi_encode(), None, None).await?;
         C::abi_decode_returns(&output).context("decoding immutable getter")
-    }
-}
-
-fn select_signing_nonce(provider_nonces: &[u64], durable_next_nonce: Option<u64>) -> Result<u64> {
-    let first = *provider_nonces
-        .first()
-        .context("Ethereum provider set returned no pending nonce")?;
-    match durable_next_nonce {
-        Some(nonce) => {
-            if let Some(reported) = provider_nonces
-                .iter()
-                .copied()
-                .find(|reported| *reported > nonce)
-            {
-                bail!(
-                    "Ethereum provider reports unexplained pending nonce {reported} above durable local nonce {nonce}"
-                );
-            }
-            Ok(nonce)
-        }
-        None => {
-            ensure!(
-                provider_nonces.iter().all(|nonce| *nonce == first),
-                "Ethereum providers disagree on the signer's initial pending nonce"
-            );
-            Ok(first)
-        }
     }
 }
 
@@ -1473,15 +1433,6 @@ mod tests {
     }
 
     #[test]
-    fn every_provider_constrains_nonce_selection() {
-        assert_eq!(select_signing_nonce(&[7, 7], None).unwrap(), 7);
-        assert!(select_signing_nonce(&[7, 8], None).is_err());
-        assert_eq!(select_signing_nonce(&[7, 8], Some(8)).unwrap(), 8);
-        assert!(select_signing_nonce(&[7, 9], Some(8)).is_err());
-        assert!(select_signing_nonce(&[], None).is_err());
-    }
-
-    #[test]
     fn quantities_are_canonical_and_bounded() {
         assert_eq!(parse_quantity_u64("0x0").unwrap(), 0);
         assert_eq!(parse_quantity_u64("0xff").unwrap(), 255);
@@ -1644,6 +1595,41 @@ mod tests {
         let receipt = contract.wait_confirmed(transaction_hash).await.unwrap();
         assert_eq!(receipt.block_number, 10);
         assert_eq!(receipt.block_hash, receipt_block_hash);
+        assert!(receipt.succeeded);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmed_receipt_reports_a_revert() {
+        let transaction_hash = B256::repeat_byte(0x12);
+        let receipt_block_hash = B256::repeat_byte(0x23);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({
+                    "transactionHash": format!("{transaction_hash:#x}"),
+                    "blockNumber": "0xa",
+                    "blockHash": format!("{receipt_block_hash:#x}"),
+                    "status": "0x0"
+                }),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(11, B256::repeat_byte(0x34)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, receipt_block_hash),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+        let receipt = contract.wait_confirmed(transaction_hash).await.unwrap();
+        assert_eq!(receipt.block_number, 10);
+        assert_eq!(receipt.block_hash, receipt_block_hash);
+        assert!(!receipt.succeeded);
         server.join().unwrap();
     }
 
@@ -1912,10 +1898,6 @@ mod tests {
             max_priority_fee_per_gas: 3_000_000_000,
             confirmations,
             receipt_timeout: Duration::from_secs(2),
-            expected_bond_bps: 1_000,
-            expected_auction_seconds: 60,
-            expected_minimum_settlement_window_seconds: 600,
-            expected_maximum_settlement_window_seconds: 7_200,
         }
     }
 

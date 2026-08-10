@@ -2,6 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod artifacts;
+pub mod clients;
+mod operation;
+#[cfg(feature = "network-prover")]
+mod proof_network;
+
 pub mod config;
 pub mod ethereum;
 pub mod monero;
@@ -16,20 +22,32 @@ pub mod prover;
 #[cfg(feature = "network-prover")]
 pub mod runner;
 
+pub use clients::ProcessClients;
 pub use config::Config;
 pub use ethereum::{ChainjumpContract, LiveSwap};
 pub use monero::{PreparedWitness, WitnessBuilder};
 pub use preflight::{PreflightReport, preflight};
 pub use state::{BondLoss, BondLossReason, PaymentPhase, SolverState, StateStore, SwapRecord};
 
-/// Absolute lower bound for the configurable post-auction settlement window.
-pub const MINIMUM_SAFE_SETTLEMENT_WINDOW_SECONDS: u64 = 2 * 60 * 60;
-/// Quorum-observed blocks waited before sending the stored Monero transaction
-/// to its deterministic propagation-only daemon.
+/// Ethereum mainnet slot duration used for conservative timing budgets.
+pub const ETHEREUM_BLOCK_SECONDS: u64 = 12;
+/// Monero mainnet target block interval used for conservative timing budgets.
+pub const MONERO_BLOCK_SECONDS: u64 = 120;
+/// Trusted-daemon blocks waited before sending the stored Monero transaction
+/// to the configured propagation-only relay daemons.
 pub const PAYMENT_REBROADCAST_DELAY_BLOCKS: u64 = 2;
 /// Worst-case Monero blocks reserved after relay: the full rebroadcast delay
 /// plus one further block in which the repropagated transaction can be mined.
 pub const PAYMENT_PROPAGATION_RESERVE_BLOCKS: u64 = PAYMENT_REBROADCAST_DELAY_BLOCKS + 1;
+/// Maximum number of paid SP1 submissions permitted for one committed swap.
+/// Each attempt is durable before its single fixed-nonce RPC is sent.
+pub const MAX_PROOF_REQUEST_ATTEMPTS: usize = 3;
+/// The only EVM chain supported by this release.
+pub const ETHEREUM_CHAIN_ID: u64 = 1;
+/// Fixed execution-cycle ceiling for this guest release.
+pub const CHAINJUMP_CYCLE_LIMIT: u64 = 6_500_000_000;
+/// Fixed prover-gas ceiling for this guest release.
+pub const CHAINJUMP_PGU_LIMIT: u64 = 8_000_000_000;
 /// Reviewed Chainjump protocol source consumed by this solver.
 pub const CHAINJUMP_PROTOCOL_REVISION: &str = "3f32ebc2cb946c0d6ebef1dc587a6c88ad3769d1";
 /// SHA-256 of the reviewed release guest ELF.

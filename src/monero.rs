@@ -1,21 +1,26 @@
 //! Canonical Monero host parsing and Chainjump witness construction.
 
-use std::{
-    fs::{self, OpenOptions},
-    io::Write as _,
-    path::Path,
-};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use chainjump_protocol::{
     KeySelector, MAX_BLOCK_LINKS, OutProofV2, PublicValues, Statement, Witness, verify_with_hasher,
 };
-use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity as _};
+use curve25519_dalek::{
+    constants::ED25519_BASEPOINT_POINT,
+    edwards::{CompressedEdwardsY, EdwardsPoint},
+    scalar::Scalar,
+    traits::IsIdentity as _,
+};
 use num_bigint::BigUint;
 use sha2::{Digest as _, Sha256};
 use tiny_keccak::{Hasher as _, Keccak};
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::rpc::{DaemonBlock, DaemonTransaction, MoneroDaemon, MoneroWallet};
+use crate::{
+    artifacts::write_private_atomic,
+    rpc::{DaemonBlock, DaemonTransaction, MoneroDaemon},
+};
 
 const HASH_BYTES: usize = 32;
 const MAINNET_STANDARD_PREFIX: u8 = 18;
@@ -46,89 +51,38 @@ pub struct PreparedWitness {
     pub work_block_hash: [u8; 32],
 }
 
+/// The linked block window is not complete yet and no currently available
+/// block satisfies the intent's PoW threshold. This is normal scheduler
+/// backpressure, not a recovery failure.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "no qualifying Monero PoW block is available through height {current_tip}; waiting through height {maximum_height}"
+)]
+pub(crate) struct QualifyingWorkPending {
+    current_tip: u64,
+    maximum_height: u64,
+}
+
 impl PreparedWitness {
     pub fn sha256(&self) -> [u8; 32] {
         Sha256::digest(&self.encoded).into()
     }
 
-    /// Write owner-only witness data. Existing identical data is accepted;
-    /// different data is never overwritten.
-    pub fn write_new_or_verify(&self, path: &Path) -> Result<()> {
-        reject_sensitive_symlink(path)?;
-        if path.exists() {
-            let metadata = fs::metadata(path)?;
-            ensure!(metadata.is_file(), "witness path is not a regular file");
-            ensure_owner_only(path, &metadata)?;
-            let existing = fs::read(path)
-                .with_context(|| format!("reading existing witness {}", path.display()))?;
-            ensure!(
-                existing == self.encoded,
-                "refusing to overwrite a different witness at {}",
-                path.display()
-            );
-            return Ok(());
-        }
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating witness directory {}", parent.display()))?;
-        }
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(path)
-            .with_context(|| format!("creating witness {}", path.display()))?;
-        file.write_all(&self.encoded)
-            .with_context(|| format!("writing witness {}", path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing witness {}", path.display()))?;
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::File::open(parent)
-                .with_context(|| format!("opening witness directory {}", parent.display()))?
-                .sync_all()
-                .with_context(|| format!("syncing witness directory {}", parent.display()))?;
-        }
-        Ok(())
+    /// Atomically write owner-only witness data.
+    pub fn write_atomic(&self, path: &Path) -> Result<()> {
+        write_private_atomic(path, &self.encoded, "witness")
     }
 }
 
-/// Builds witnesses from a fully synced primary daemon, independent daemon
-/// identity votes, and the solver's wallet RPC.
+/// Builds witnesses from one fully synced trusted daemon and a payment proof
+/// which was persisted before the transaction was relayed.
 pub struct WitnessBuilder<'a> {
-    daemons: &'a [MoneroDaemon],
-    wallet: &'a MoneroWallet,
-    minimum_daemon_responses: usize,
+    daemon: &'a MoneroDaemon,
 }
 
 impl<'a> WitnessBuilder<'a> {
-    pub fn new(
-        daemons: &'a [MoneroDaemon],
-        wallet: &'a MoneroWallet,
-        minimum_daemon_responses: usize,
-    ) -> Result<Self> {
-        ensure!(
-            !daemons.is_empty(),
-            "at least one Monero daemon is required"
-        );
-        ensure!(
-            minimum_daemon_responses >= 2 && minimum_daemon_responses <= daemons.len(),
-            "invalid Monero daemon quorum"
-        );
-        Ok(Self {
-            daemons,
-            wallet,
-            minimum_daemon_responses,
-        })
+    pub const fn new(daemon: &'a MoneroDaemon) -> Self {
+        Self { daemon }
     }
 
     /// Build the earliest currently available qualifying linked history. This
@@ -137,6 +91,7 @@ impl<'a> WitnessBuilder<'a> {
         &self,
         statement: Statement,
         expected_txid: [u8; 32],
+        proof_text: &str,
     ) -> Result<PreparedWitness> {
         validate_mainnet_address(std::str::from_utf8(&statement.recipient_address)?)?;
         let txid_hex = hex::encode(expected_txid);
@@ -159,21 +114,18 @@ impl<'a> WitnessBuilder<'a> {
         );
         let payment_height = payment_tx.block_height;
 
-        let primary = &self.daemons[0];
-        let trusted_tips = self.trusted_daemon_tips().await?;
-        let tip = trusted_tips[0].context("primary daemon trust state is missing")?;
+        let tip = self.daemon.info().await?.height - 1;
         ensure!(
             payment_height <= tip,
             "payment block is above the daemon tip"
         );
-        let last_height = payment_height
-            .saturating_add(MAX_BLOCK_LINKS as u64)
-            .min(tip);
+        let maximum_work_height = payment_height.saturating_add(MAX_BLOCK_LINKS as u64);
+        let last_height = maximum_work_height.min(tip);
 
         let mut blocks: Vec<DaemonBlock> = Vec::new();
         let mut work_index = None;
         for height in payment_height..=last_height {
-            let block = primary.block(height, true).await?;
+            let block = self.daemon.block(height, true).await?;
             validate_block_header(&block)?;
             if let Some(previous) = blocks.last() {
                 ensure!(
@@ -196,25 +148,26 @@ impl<'a> WitnessBuilder<'a> {
                 break;
             }
         }
-        let work_index = work_index.context(
-            "no currently available block within MAX_BLOCK_LINKS meets the intent difficulty",
-        )?;
+        let work_index = match work_index {
+            Some(work_index) => work_index,
+            None if last_height < maximum_work_height => {
+                return Err(QualifyingWorkPending {
+                    current_tip: tip,
+                    maximum_height: maximum_work_height,
+                }
+                .into());
+            }
+            None => bail!(
+                "no Monero block within the complete MAX_BLOCK_LINKS window meets the intent difficulty"
+            ),
+        };
         blocks.truncate(work_index + 1);
         let work_height = blocks[work_index].height;
 
-        self.confirm_block_quorum(payment_height, &blocks[0], &trusted_tips)
-            .await?;
-        if work_height != payment_height {
-            self.confirm_block_quorum(work_height, &blocks[work_index], &trusted_tips)
-                .await?;
-        }
-
         let seed_height = randomx_seed_height(work_height);
-        let seed_header = primary.header(seed_height, false).await?;
+        let seed_header = self.daemon.header(seed_height, false).await?;
         ensure!(!seed_header.orphan_status, "RandomX seed block is orphaned");
         let randomx_key = decode_hash(&seed_header.hash, "RandomX seed block hash")?;
-        self.confirm_header_hash_quorum(seed_height, &seed_header.hash, None, &trusted_tips)
-            .await?;
 
         let payment_block = &blocks[0];
         let payment_position = payment_block
@@ -225,7 +178,8 @@ impl<'a> WitnessBuilder<'a> {
         let payment_transaction_index = u64::try_from(payment_position + 1)
             .context("payment transaction index does not fit u64")?;
 
-        let miner_tx = primary
+        let miner_tx = self
+            .daemon
             .transactions(std::slice::from_ref(&payment_block.miner_tx_hash), false)
             .await?
             .into_iter()
@@ -281,13 +235,7 @@ impl<'a> WitnessBuilder<'a> {
             "daemon returned the wrong payment transaction"
         );
 
-        let address = std::str::from_utf8(&statement.recipient_address)?;
-        let message = payment_proof_message(statement.swap_id);
-        let proof_text = self
-            .wallet
-            .transaction_proof(&txid_hex, address, &message)
-            .await?;
-        let proof_tuples = decode_out_proof(&proof_text, additional_count)?;
+        let proof_tuples = decode_out_proof(proof_text, additional_count)?;
 
         let payment_block_hash = decode_hash(&payment_block.block_hash, "payment block hash")?;
         let work_block_hash = decode_hash(&blocks[work_index].block_hash, "work block hash")?;
@@ -349,83 +297,27 @@ impl<'a> WitnessBuilder<'a> {
     }
 
     async fn payment_transaction(&self, txid: &str) -> Result<DaemonTransaction> {
-        self.daemons[0]
+        self.daemon
             .transactions(&[txid.to_owned()], true)
             .await?
             .into_iter()
             .next()
             .context("daemon omitted payment transaction")
     }
-
-    async fn trusted_daemon_tips(&self) -> Result<Vec<Option<u64>>> {
-        let mut tips = Vec::with_capacity(self.daemons.len());
-        for daemon in self.daemons {
-            tips.push(daemon.info().await.ok().map(|info| info.height - 1));
-        }
-        let responses = tips.iter().filter(|tip| tip.is_some()).count();
-        ensure!(
-            responses >= self.minimum_daemon_responses,
-            "only {responses} trusted synchronized mainnet Monero daemons responded; {} required",
-            self.minimum_daemon_responses
-        );
-        ensure!(
-            tips[0].is_some(),
-            "primary Monero daemon is not trusted and synchronized"
-        );
-        Ok(tips)
-    }
-
-    async fn confirm_block_quorum(
-        &self,
-        height: u64,
-        expected: &DaemonBlock,
-        trusted_tips: &[Option<u64>],
-    ) -> Result<()> {
-        self.confirm_header_hash_quorum(
-            height,
-            &expected.block_hash,
-            expected.pow_hash.as_deref(),
-            trusted_tips,
-        )
-        .await
-    }
-
-    async fn confirm_header_hash_quorum(
-        &self,
-        height: u64,
-        expected_hash: &str,
-        expected_pow_hash: Option<&str>,
-        trusted_tips: &[Option<u64>],
-    ) -> Result<()> {
-        let mut matches = 0usize;
-        for (daemon, tip) in self.daemons.iter().zip(trusted_tips) {
-            if tip.is_none_or(|tip| tip < height) {
-                continue;
-            }
-            let Ok(header) = daemon.header(height, expected_pow_hash.is_some()).await else {
-                continue;
-            };
-            if header.orphan_status || !header.hash.eq_ignore_ascii_case(expected_hash) {
-                continue;
-            }
-            if expected_pow_hash
-                .is_some_and(|expected| !header.pow_hash.eq_ignore_ascii_case(expected))
-            {
-                continue;
-            }
-            matches += 1;
-        }
-        ensure!(
-            matches >= self.minimum_daemon_responses,
-            "only {matches} Monero daemons agreed on block {height}; {} required",
-            self.minimum_daemon_responses
-        );
-        Ok(())
-    }
 }
 
 /// Validate the exact address domain accepted by the fixed guest.
 pub fn validate_mainnet_address(address: &str) -> Result<AddressKind> {
+    Ok(decode_mainnet_address(address)?.kind)
+}
+
+struct DecodedAddress {
+    kind: AddressKind,
+    spend: EdwardsPoint,
+    view: EdwardsPoint,
+}
+
+fn decode_mainnet_address(address: &str) -> Result<DecodedAddress> {
     ensure!(
         address.len() == 95 && address.is_ascii(),
         "address must be exactly 95 ASCII bytes"
@@ -449,27 +341,203 @@ pub fn validate_mainnet_address(address: &str) -> Result<AddressKind> {
         MAINNET_SUBADDRESS_PREFIX => AddressKind::Subaddress,
         prefix => bail!("unsupported Monero network/address prefix {prefix}"),
     };
-    for key in [&decoded[1..33], &decoded[33..65]] {
+    let decode_point = |key: &[u8], description: &str| -> Result<EdwardsPoint> {
         let compressed: [u8; 32] = key.try_into().expect("fixed key slice");
         let point = CompressedEdwardsY(compressed)
             .decompress()
-            .context("address contains an invalid Edwards point")?;
+            .with_context(|| format!("address contains an invalid {description} point"))?;
         ensure!(
             point.compress().to_bytes() == compressed,
-            "noncanonical address point"
+            "noncanonical address {description} point"
         );
         ensure!(
             point.is_torsion_free(),
-            "address point is not in the prime-order subgroup"
+            "address {description} point is not in the prime-order subgroup"
         );
-        ensure!(!point.is_identity(), "address point is the identity");
-    }
-    Ok(kind)
+        ensure!(
+            !point.is_identity(),
+            "address {description} point is the identity"
+        );
+        Ok(point)
+    };
+    Ok(DecodedAddress {
+        kind,
+        spend: decode_point(&decoded[1..33], "spend")?,
+        view: decode_point(&decoded[33..65], "view")?,
+    })
 }
 
-/// Exact message passed to Monero `get_tx_proof`.
+/// Exact message committed by Monero transaction proofs.
 pub fn payment_proof_message(swap_id: [u8; 32]) -> String {
     format!("ETH-XMR-SWAP/1:{}", hex::encode(swap_id))
+}
+
+/// Construct the exact OutProofV2 while the wallet-returned transaction keys
+/// are still available. The caller persists the result before allowing relay,
+/// so later recovery never depends on the wallet's in-memory tx-key cache.
+pub fn create_payment_out_proof(
+    encoded_transaction: &str,
+    transaction_keys: &str,
+    address: &str,
+    swap_id: [u8; 32],
+    expected_txid: [u8; 32],
+) -> Result<String> {
+    let parts = split_transaction_parts(encoded_transaction, "full transaction")?;
+    ensure!(
+        !parts.prunable.is_empty(),
+        "full transaction omitted RingCT prunable data"
+    );
+    ensure!(
+        pruned_transaction_id(&parts.prefix, &parts.base, cn_fast_hash(&parts.prunable))
+            == expected_txid,
+        "payment transaction keys belong to raw bytes with a different txid"
+    );
+
+    let address = decode_mainnet_address(address)?;
+    let mut key_bytes =
+        Zeroizing::new(hex::decode(transaction_keys).context("decoding payment transaction keys")?);
+    let expected_key_count = parts
+        .additional_keys
+        .len()
+        .checked_add(1)
+        .context("payment transaction key count overflow")?;
+    let expected_key_bytes = expected_key_count
+        .checked_mul(32)
+        .context("payment transaction key size overflow")?;
+    ensure!(
+        key_bytes.len() == expected_key_bytes,
+        "wallet transaction key count does not match the raw transaction"
+    );
+
+    let message = payment_proof_message(swap_id);
+    let mut prefix_data = Vec::with_capacity(32 + message.len());
+    prefix_data.extend_from_slice(&expected_txid);
+    prefix_data.extend_from_slice(message.as_bytes());
+    let message_hash = cn_fast_hash(&prefix_data);
+    let separator = cn_fast_hash(b"TXPROOF_V2");
+    let proof_base = match address.kind {
+        AddressKind::Standard => ED25519_BASEPOINT_POINT,
+        AddressKind::Subaddress => address.spend,
+    };
+    let mut proof_text = String::from(OUT_PROOF_HEADER);
+
+    for encoded_key in key_bytes.chunks_exact_mut(32) {
+        let mut key_array: [u8; 32] = encoded_key.try_into().expect("exact key chunk");
+        let decoded_secret = Option::<Scalar>::from(Scalar::from_canonical_bytes(key_array));
+        key_array.zeroize();
+        encoded_key.zeroize();
+        let secret = Zeroizing::new(
+            decoded_secret.context("wallet returned a noncanonical payment transaction key")?,
+        );
+        ensure!(
+            *secret != Scalar::ZERO,
+            "wallet returned a zero payment transaction key"
+        );
+
+        let transaction_public_key = proof_base * *secret;
+        let shared = address.view * *secret;
+        let mut wide_nonce = [0u8; 64];
+        getrandom::fill(&mut wide_nonce)
+            .map_err(|error| anyhow::anyhow!("obtaining OutProofV2 nonce randomness: {error}"))?;
+        let nonce = Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide_nonce));
+        wide_nonce.zeroize();
+        ensure!(*nonce != Scalar::ZERO, "generated a zero OutProofV2 nonce");
+        let x = proof_base * *nonce;
+        let y = address.view * *nonce;
+        let spend = match address.kind {
+            AddressKind::Standard => [0u8; 32],
+            AddressKind::Subaddress => address.spend.compress().to_bytes(),
+        };
+        let mut challenge = Vec::with_capacity(256);
+        for field in [
+            message_hash,
+            shared.compress().to_bytes(),
+            x.compress().to_bytes(),
+            y.compress().to_bytes(),
+            separator,
+            transaction_public_key.compress().to_bytes(),
+            address.view.compress().to_bytes(),
+            spend,
+        ] {
+            challenge.extend_from_slice(&field);
+        }
+        let c = Scalar::from_bytes_mod_order(cn_fast_hash(&challenge));
+        let r = *nonce - c * *secret;
+        let mut signature = Vec::with_capacity(64);
+        signature.extend_from_slice(&c.to_bytes());
+        signature.extend_from_slice(&r.to_bytes());
+        proof_text.push_str(&encode_monero_base58(&shared.compress().to_bytes()));
+        proof_text.push_str(&encode_monero_base58(&signature));
+    }
+    let proof_tuples = decode_out_proof(&proof_text, parts.additional_keys.len())?;
+    let public_keys =
+        std::iter::once(parts.primary_key).chain(parts.additional_keys.iter().copied());
+    ensure!(
+        proof_tuples
+            .iter()
+            .zip(public_keys)
+            .any(|(proof, public_key)| verify_out_proof_tuple(
+                proof,
+                &address,
+                public_key,
+                message_hash,
+                separator,
+            )),
+        "wallet transaction keys do not produce a valid proof for any transaction public key"
+    );
+    Ok(proof_text)
+}
+
+fn verify_out_proof_tuple(
+    proof: &OutProofV2,
+    address: &DecodedAddress,
+    transaction_key: [u8; 32],
+    message_hash: [u8; 32],
+    separator: [u8; 32],
+) -> bool {
+    let decode_point = |encoded: [u8; 32]| {
+        CompressedEdwardsY(encoded).decompress().filter(|point| {
+            point.compress().to_bytes() == encoded
+                && point.is_torsion_free()
+                && !point.is_identity()
+        })
+    };
+    let Some(transaction_key) = decode_point(transaction_key) else {
+        return false;
+    };
+    let Some(shared) = decode_point(proof.shared_secret) else {
+        return false;
+    };
+    let Some(c) = Option::<Scalar>::from(Scalar::from_canonical_bytes(proof.c)) else {
+        return false;
+    };
+    let Some(r) = Option::<Scalar>::from(Scalar::from_canonical_bytes(proof.r)) else {
+        return false;
+    };
+    let proof_base = match address.kind {
+        AddressKind::Standard => ED25519_BASEPOINT_POINT,
+        AddressKind::Subaddress => address.spend,
+    };
+    let x = transaction_key * c + proof_base * r;
+    let y = shared * c + address.view * r;
+    let spend = match address.kind {
+        AddressKind::Standard => [0u8; 32],
+        AddressKind::Subaddress => address.spend.compress().to_bytes(),
+    };
+    let mut challenge = Vec::with_capacity(256);
+    for field in [
+        message_hash,
+        proof.shared_secret,
+        x.compress().to_bytes(),
+        y.compress().to_bytes(),
+        separator,
+        transaction_key.compress().to_bytes(),
+        address.view.compress().to_bytes(),
+        spend,
+    ] {
+        challenge.extend_from_slice(&field);
+    }
+    Scalar::from_bytes_mod_order(cn_fast_hash(&challenge)) == c
 }
 
 /// Decode the wallet's textual OutProofV2 envelope into guest tuple fields.
@@ -514,13 +582,14 @@ pub fn split_pruned_transaction(encoded_hex: &str) -> Result<(Vec<u8>, Vec<u8>, 
         base,
         prunable,
         output_count,
-        additional_count,
+        additional_keys,
+        ..
     } = split_transaction_parts(encoded_hex, "pruned transaction")?;
     ensure!(
         prunable.is_empty(),
         "pruned transaction contains trailing data"
     );
-    Ok((prefix, base, output_count, additional_count))
+    Ok((prefix, base, output_count, additional_keys.len()))
 }
 
 /// Derive the consensus transaction ID from exact full v2 transaction bytes.
@@ -539,12 +608,24 @@ pub fn transaction_blob_id(encoded_hex: &str) -> Result<[u8; 32]> {
     ))
 }
 
+/// Return the fee committed by the full transaction's RingCT base.
+pub fn transaction_blob_fee(encoded_hex: &str) -> Result<u64> {
+    let parts = split_transaction_parts(encoded_hex, "full transaction")?;
+    ensure!(
+        !parts.prunable.is_empty(),
+        "full transaction omitted RingCT prunable data"
+    );
+    Ok(parts.fee)
+}
+
 struct TransactionParts {
     prefix: Vec<u8>,
     base: Vec<u8>,
     prunable: Vec<u8>,
     output_count: usize,
-    additional_count: usize,
+    fee: u64,
+    primary_key: [u8; 32],
+    additional_keys: Vec<[u8; 32]>,
 }
 
 fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<TransactionParts> {
@@ -581,14 +662,14 @@ fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<Trans
     let extra_length = reader.count(MAX_EXTRA)?;
     let extra = reader.take(extra_length)?;
     let prefix_end = reader.position;
-    let additional_count = parse_extra(extra, output_count)?;
+    let extra_keys = parse_extra(extra, output_count)?;
 
     let base_start = reader.position;
     ensure!(
         reader.varint()? == 6,
         "RingCT type is not BulletproofPlus (6)"
     );
-    reader.varint()?;
+    let fee = reader.varint()?;
     reader.take(
         output_count
             .checked_mul(8)
@@ -605,13 +686,20 @@ fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<Trans
         base: bytes[base_start..base_end].to_vec(),
         prunable: bytes[base_end..].to_vec(),
         output_count,
-        additional_count,
+        fee,
+        primary_key: extra_keys.primary,
+        additional_keys: extra_keys.additional,
     })
 }
 
-fn parse_extra(extra: &[u8], output_count: usize) -> Result<usize> {
+struct TransactionExtraKeys {
+    primary: [u8; 32],
+    additional: Vec<[u8; 32]>,
+}
+
+fn parse_extra(extra: &[u8], output_count: usize) -> Result<TransactionExtraKeys> {
     let mut reader = Cursor::new(extra);
-    let mut primary = false;
+    let mut primary = None;
     let mut additional = None;
     while !reader.finished() {
         match reader.byte()? {
@@ -624,9 +712,13 @@ fn parse_extra(extra: &[u8], output_count: usize) -> Result<usize> {
                 );
             }
             0x01 => {
-                ensure!(!primary, "duplicate primary transaction key");
-                reader.take(32)?;
-                primary = true;
+                ensure!(primary.is_none(), "duplicate primary transaction key");
+                primary = Some(
+                    reader
+                        .take(32)?
+                        .try_into()
+                        .expect("exact primary transaction key"),
+                );
             }
             0x02 => {
                 let length = reader.count(255)?;
@@ -650,12 +742,17 @@ fn parse_extra(extra: &[u8], output_count: usize) -> Result<usize> {
                     count == output_count,
                     "additional transaction key count mismatch"
                 );
-                reader.take(
+                let encoded = reader.take(
                     count
                         .checked_mul(32)
                         .context("additional key size overflow")?,
                 )?;
-                additional = Some(count);
+                additional = Some(
+                    encoded
+                        .chunks_exact(32)
+                        .map(|key| key.try_into().expect("exact additional transaction key"))
+                        .collect(),
+                );
             }
             0xde => {
                 let length = reader.count(MAX_EXTRA)?;
@@ -664,8 +761,10 @@ fn parse_extra(extra: &[u8], output_count: usize) -> Result<usize> {
             tag => bail!("unsupported transaction extra tag 0x{tag:02x}"),
         }
     }
-    ensure!(primary, "primary transaction key is missing");
-    Ok(additional.unwrap_or(0))
+    Ok(TransactionExtraKeys {
+        primary: primary.context("primary transaction key is missing")?,
+        additional: additional.unwrap_or_default(),
+    })
 }
 
 pub fn randomx_seed_height(height: u64) -> u64 {
@@ -845,34 +944,6 @@ fn decode_hash(value: &str, description: &str) -> Result<[u8; 32]> {
 fn decode_hex_nonempty(value: &str, description: &str) -> Result<Vec<u8>> {
     ensure!(!value.is_empty(), "{description} is empty");
     hex::decode(value).with_context(|| format!("decoding {description}"))
-}
-
-fn reject_sensitive_symlink(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "refusing symlink for sensitive output: {}",
-                path.display()
-            );
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
-    }
-}
-
-fn ensure_owner_only(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "sensitive output is accessible by group or others: {}",
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 fn decode_base58_block(encoded: &[u8], output: &mut [u8]) -> Result<()> {
@@ -1188,26 +1259,17 @@ mod tests {
     #[tokio::test]
     async fn witness_builder_matches_pinned_payment_and_mocked_blockchain() {
         let fixture = Arc::new(network_fixture());
-        let (primary_url, primary_server) = serve_requests(7, {
+        let (daemon_url, daemon_server) = serve_requests(5, {
             let fixture = Arc::clone(&fixture);
             move |request| primary_response(request, &fixture)
         });
-        let (secondary_url, secondary_server) = serve_requests(3, {
-            let fixture = Arc::clone(&fixture);
-            move |request| header_response(request, &fixture)
-        });
-        let (wallet_url, wallet_server) = serve_requests(1, {
-            let fixture = Arc::clone(&fixture);
-            move |request| wallet_response(request, &fixture)
-        });
-        let daemons = [
-            MoneroDaemon::new(primary_url).unwrap(),
-            MoneroDaemon::new(secondary_url).unwrap(),
-        ];
-        let wallet = MoneroWallet::new(wallet_url, None).unwrap();
-        let prepared = WitnessBuilder::new(&daemons, &wallet, 2)
-            .unwrap()
-            .build(fixture.statement.clone(), fixture.payment_txid)
+        let daemon = MoneroDaemon::new(daemon_url).unwrap();
+        let prepared = WitnessBuilder::new(&daemon)
+            .build(
+                fixture.statement.clone(),
+                fixture.payment_txid,
+                &fixture.proof_text,
+            )
             .await
             .unwrap();
 
@@ -1226,9 +1288,7 @@ mod tests {
         .unwrap();
         assert_eq!(verified, prepared.public_values);
 
-        primary_server.join().unwrap();
-        secondary_server.join().unwrap();
-        wallet_server.join().unwrap();
+        daemon_server.join().unwrap();
     }
 
     struct NetworkFixture {
@@ -1416,41 +1476,6 @@ mod tests {
             }
             path => panic!("unexpected primary path {path}"),
         }
-    }
-
-    fn header_response(request: &str, fixture: &NetworkFixture) -> String {
-        let (path, body) = request_parts(request);
-        if path == "/get_info" {
-            return json!({
-                "height": fixture.payment_height + 1,
-                "top_block_hash": hex::encode(fixture.block_hash),
-                "busy_syncing": false,
-                "synchronized": true,
-                "mainnet": true,
-                "status": "OK",
-                "untrusted": false
-            })
-            .to_string();
-        }
-        assert_eq!(path, "/json_rpc");
-        assert_eq!(body["method"], "get_block_header_by_height");
-        json_rpc_result(&body, header_for_height(fixture, &body))
-    }
-
-    fn wallet_response(request: &str, fixture: &NetworkFixture) -> String {
-        let (path, body) = request_parts(request);
-        assert_eq!(path, "/json_rpc");
-        assert_eq!(body["method"], "get_tx_proof");
-        assert_eq!(body["params"]["txid"], fixture.payment_txid_hex);
-        assert_eq!(
-            body["params"]["address"],
-            std::str::from_utf8(&fixture.statement.recipient_address).unwrap()
-        );
-        assert_eq!(
-            body["params"]["message"],
-            payment_proof_message(fixture.statement.swap_id)
-        );
-        json_rpc_result(&body, json!({"signature": fixture.proof_text}))
     }
 
     fn header_for_height(fixture: &NetworkFixture, body: &Value) -> Value {

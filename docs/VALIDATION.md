@@ -1,8 +1,41 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-06 UTC. It is engineering
-evidence, not an independent audit and not a mainnet authorization. No Monero/Ethereum write and no
-SP1 proof generation or request occurred.
+This record covers offline and read-only validation performed through 2026-08-07 UTC. It is
+engineering evidence, not an independent audit and not a mainnet authorization. No
+Monero/Ethereum write and no SP1 proof generation or request occurred.
+
+## Current worktree static validation
+
+The solver simplification and subsequent restart/concurrency/artifact changes have not been
+test-run, per the review request. No test target was invoked. The following static checks passed
+for the current worktree:
+
+- `cargo fmt --all -- --check` in both the solver and sibling protocol worktrees
+- `git diff --check` in both worktrees
+- `cargo check --no-default-features --bin chainjump-solver --locked`
+- `cargo check --bins --locked`, including the default SP1-enabled solver and prover binaries
+- `cargo clippy --bins -- -D warnings -A clippy::needless-borrow`
+- `cargo clippy --no-default-features --bins -- -D warnings -A clippy::needless-borrow`
+
+The existing dependency cache in `target/` was preserved. The default-feature check emitted only the
+recorded future-incompatibility warning for `proc-macro-error2`; it did not emit a solver warning.
+
+Before release, the current worktree still needs tests which hard-kill every artifact write, resume
+multiple active swaps after restart, leave one swap waiting for qualifying Monero PoW while later
+swaps use each shared resource, poll multiple durable proof request IDs concurrently, and verify
+that only ambiguous-operation phases re-arm the recovery hold. Proof-specific coverage must also
+hard-kill each fixed-nonce submission boundary, recover multiple matching request IDs, reject an
+invalid fulfilled duplicate without blocking a valid one, enforce the durable three-attempt cap,
+prove that a definitively unsubmitted precommit does not consume that cap, enforce bounded proof
+download/deserialization against slow and oversized bodies, and prove that a replacement is never
+submitted while an existing attempt remains timely. Discovery coverage must also expire a no-bid
+candidate after repeated pricing/preflight failures and prove its transient worker releases capacity
+after the live contract record has been deleted.
+
+## Preceding validation baseline
+
+The detailed results below predate the simplification and current fixes. They must not be read as
+test validation of the current worktree.
 
 The recorded toolchains are Rust/Cargo 1.97.1 and Foundry 1.7.1 commit
 `4072e48705af9d93e3c0f6e29e93b5e9a40caed8`; Solidity is pinned to 0.8.35 with the Prague EVM,
@@ -11,32 +44,40 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 ## Solver
 
 - `cargo fmt --all -- --check`: passed.
-- `cargo test --release --locked --all-targets`: 110 library tests, 1 CLI test, and 1 integration
+- `cargo test --release --locked --all-targets`: 121 library tests, 1 CLI test, and 1 integration
   test passed, including strict configuration/state tests, exact operator-facing XMR parsing,
   configurable bid-formula arithmetic, whole-PROVE proof-unit conversions, fixed Monero vectors,
   Base58/varint/property regressions, and a complete
-  mocked wallet/two-daemon witness build, exact official-wallet preparation and daemon propagation
+  mocked wallet/trusted-daemon witness build, exact official-wallet preparation and daemon propagation
   requests, raw-transaction/txid binding, canonical Ethereum receipt/reorg mocks, and the Rust
   public-values fixture shared with Solidity. Recovery tests permit automatic reconstruction only
   from the unrelayed `payment_preparing` phase and require raw transaction state before relay;
-  propagation tests cover deterministic node choice, the exact two-block threshold, and the
-  additional inclusion block reserved by timing policy.
+  propagation checks cover the exact two-block threshold and the additional inclusion block
+  reserved by timing policy.
   The production preflight policy path rejects malformed and valid-checksum wrong-network addresses,
   wallet/address-domain disagreement, unsupported or uneconomic amounts, stale heights, any height
-  above the quorum-backed common Monero tip plus one, settlement windows below the configured
-  (at least 7,200-second) floor, difficulty above the configurable nonzero multiplier (which has no
+  above the trusted Monero tip plus one, settlement windows below the configured or
+  concurrency-derived floor, difficulty above the configurable nonzero multiplier (which has no
   solver-imposed upper bound), and additional infeasible timing/probability combinations.
-  Configuration additionally enforces three Ethereum confirmations,
-  non-optimistic 12/120-second Ethereum/Monero timing, at most three blocks of Monero tip skew,
+  The configurable pre-payment deadline reserve is included in admission timing and enforced before
+  wallet preparation and relay; regressions accept the exact 600-second example boundary, reject
+  one second less before the first relay attempt, recover a durably ambiguous relay against only the
+  actual deadline, and retain actual-deadline-only behavior after payment relay.
+  Configuration additionally enforces three Ethereum confirmations, hardcoded conservative
+  12/120-second Ethereum/Monero timing, at most three blocks of remote-daemon tip skew,
   60-second payment polling, and a 99.9% qualification floor. Ethereum mocks also require
-  secondary-provider agreement, every-provider pending-nonce constraints, exact-hash recovery,
-  broadcast fallback through a secondary, and the conservative lowest provider height for
+  secondary-provider agreement, canonical success/revert nonce-consumption recovery for terminal bids,
+  exact-hash recovery, broadcast fallback through a secondary, and the conservative lowest provider height for
   finality. Autonomous-runner regressions cover exact 80%
   KuCoin / 20% Kraken provider-ratio arithmetic, complete one-hour candle TWAPs, the exact 10%
-  deviation boundary, provider-agreed intent-log decoding, durable scan state, aggregate multi-swap
-  XMR/ETH/prover reservations plus the dedicated PROVE cushion, fixed per-swap deadline slots,
-  earliest-deadline shared-stage ordering, local EVM nonce recovery, and rejection of a second
-  runner. The
+  deviation boundary, provider-agreed intent-log decoding, aggregate multi-swap
+  XMR/ETH/prover reservations plus the dedicated PROVE cushion, the parallel-path plus
+  serialized-EVM timing reserve,
+  earliest-deadline shared-stage ordering, bounded nonterminal state/task admission,
+  committed-work scheduling, recovery of every commitment after the worker limit is
+  lowered below the commitment count, terminal nonce recovery, strict schema rejection,
+  oversized-save preservation, deterministic managed-artifact paths, exact terminal cleanup, and
+  fail-closed artifact admission. The
   persisted auction-closure block hash must
   remain canonical at the configured depth; mocks reject receipt disagreement and deep
   reorganizations. Configuration regressions reject remote cleartext Ethereum, Monero daemon/wallet,
@@ -47,21 +88,20 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   unchanged nonce and visibility grace period. Hardening regressions additionally require distinct
   integrity-provider hosts, authenticated loopback wallet policy, official wallet identity/height
   reads, trust-domain identity changes, signed EVM chain/signer/calldata/hash binding, contiguous
-  nonces, phase-valid durable recovery holds, cross-process wallet/prover operation exclusion,
+  nonces, phase-valid durable recovery holds, await-free process-state mutex scopes,
+  resource-scoped async operation serialization,
   single unresolved wallet preparation, terminal-state torn-transaction rejection, strict
   terminal/final-bid event evidence, and a
   restart-persistent bond-loss latch that rejects every fresh bid until explicit acknowledgement.
-  Bond-loss regressions cover version-seven migration, exact and idempotent acknowledgement,
-  evidence preservation, multiple outstanding losses, runner-lock exclusion, and CLI parsing.
-  Earlier migrations preserve and reject a mismatched version-six trust domain. The TWAP fixture
-  uses 60 equal-value candles,
+  Bond-loss regressions cover exact and idempotent acknowledgement, evidence preservation, multiple
+  outstanding losses and CLI parsing. The TWAP fixture uses 60 equal-value candles,
   confirming repeated low-volume prices are accepted while duplicate timestamps and missing minutes
   are rejected.
 - `cargo check --release --locked` and
   `cargo check --release --all-targets --no-default-features --locked`: passed for both the normal
   end-to-end solver and the core-only diagnostic build without invoking a network.
-- `cargo test --release --locked --lib --no-default-features`: 103 core tests passed after the final
-  fixed-slot and full award-wait reserve simplification.
+- `cargo test --release --locked --lib --no-default-features`: 112 core tests passed in the preceding
+  baseline.
 - The default SP1 client ELF/vkey and interrupted-request recovery tests passed without a network
   call.
 - `cargo clippy --release --all-targets --all-features --locked -- -D warnings`: passed.

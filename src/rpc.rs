@@ -2,6 +2,7 @@
 
 use std::{
     convert::TryFrom as _,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -10,6 +11,7 @@ use http_auth::{PasswordClient, PasswordParams};
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -35,6 +37,7 @@ pub struct HttpJsonClient {
     client: Client,
     base_url: Url,
     credentials: Option<RpcCredentials>,
+    request_lock: Arc<Mutex<()>>,
 }
 
 impl HttpJsonClient {
@@ -48,10 +51,12 @@ impl HttpJsonClient {
             client,
             base_url,
             credentials,
+            request_lock: Arc::new(Mutex::new(())),
         })
     }
 
     async fn post<T: DeserializeOwned>(&self, endpoint: &Url, body: &[u8]) -> Result<T> {
+        let _request = self.request_lock.lock().await;
         let response = self
             .client
             .post(endpoint.clone())
@@ -387,14 +392,13 @@ impl MoneroWallet {
             .await
     }
 
-    /// Return and strictly validate address index zero for the configured
-    /// account. This is used to pin the live wallet process to durable state.
-    pub async fn primary_address(&self, account_index: u32) -> Result<String> {
+    /// Return and strictly validate the primary address of account zero.
+    pub async fn primary_address(&self) -> Result<String> {
         let result: WalletAddresses = self
             .http
             .json_rpc(
                 "get_address",
-                json!({"account_index": account_index, "address_index": [0]}),
+                json!({"account_index": 0, "address_index": [0]}),
             )
             .await?;
         ensure!(
@@ -416,17 +420,15 @@ impl MoneroWallet {
         Ok(result.height)
     }
 
-    pub async fn balance(&self, account_index: u32) -> Result<WalletBalance> {
+    pub async fn balance(&self) -> Result<WalletBalance> {
         self.http
-            .json_rpc(
-                "get_balance",
-                json!({"account_index": account_index, "strict": true}),
-            )
+            .json_rpc("get_balance", json!({"account_index": 0, "strict": true}))
             .await
     }
 
-    /// Create and sign exactly one unrelayed transaction. The response's tx
-    /// secret key is intentionally not represented in `PreparedTransfer`.
+    /// Create and sign exactly one unrelayed transaction. The returned secret
+    /// keys are used immediately to construct durable recovery proof material
+    /// before the transaction can be relayed.
     pub async fn prepare_transfer(
         &self,
         request: &TransferRequest<'_>,
@@ -440,12 +442,11 @@ impl MoneroWallet {
                         "amount": request.amount,
                         "address": request.address,
                     }],
-                    "account_index": request.account_index,
-                    "subaddr_indices": request.subaddress_indices,
+                    "account_index": 0,
                     "priority": request.priority,
                     "ring_size": 16,
                     "unlock_time": 0,
-                    "get_tx_key": false,
+                    "get_tx_key": true,
                     "get_tx_hex": true,
                     "get_tx_metadata": true,
                     "do_not_relay": true,
@@ -463,6 +464,10 @@ impl MoneroWallet {
         ensure!(
             is_hex_blob(&transfer.tx_blob),
             "wallet omitted or malformed raw transaction"
+        );
+        ensure!(
+            is_hex_blob(&transfer.tx_key) && transfer.tx_key.len().is_multiple_of(64),
+            "wallet omitted or returned malformed payment transaction keys"
         );
         ensure!(
             transfer.amount == request.amount,
@@ -483,39 +488,37 @@ impl MoneroWallet {
         Ok(result.tx_hash)
     }
 
-    pub async fn transaction_proof(
+    /// Verify a supplied transaction proof against the transaction fetched by
+    /// the wallet's daemon. This does not use wallet history or cached tx keys.
+    pub async fn check_transaction_proof(
         &self,
         txid: &str,
         address: &str,
         message: &str,
-    ) -> Result<String> {
-        let result: TransactionProof = self
+        signature: &str,
+    ) -> Result<CheckedTransactionProof> {
+        let result: CheckTransactionProof = self
             .http
             .json_rpc(
-                "get_tx_proof",
-                json!({"txid": txid, "address": address, "message": message}),
+                "check_tx_proof",
+                json!({
+                    "txid": txid,
+                    "address": address,
+                    "message": message,
+                    "signature": signature,
+                }),
             )
             .await?;
+        ensure!(result.good, "wallet rejected the durable payment proof");
         ensure!(
-            result.signature.starts_with("OutProofV2"),
-            "wallet did not return OutProofV2"
+            !result.in_pool || result.confirmations == 0,
+            "wallet returned confirmations for a pooled payment"
         );
-        Ok(result.signature)
-    }
-
-    pub async fn transfer_by_txid(&self, txid: &str, account_index: u32) -> Result<WalletTransfer> {
-        let result: GetTransferResult = self
-            .http
-            .json_rpc(
-                "get_transfer_by_txid",
-                json!({"txid": txid, "account_index": account_index}),
-            )
-            .await?;
-        ensure!(
-            result.transfer.txid.eq_ignore_ascii_case(txid),
-            "wallet returned wrong transfer"
-        );
-        Ok(result.transfer)
+        Ok(CheckedTransactionProof {
+            received: result.received,
+            in_pool: result.in_pool,
+            confirmations: result.confirmations,
+        })
     }
 }
 
@@ -631,8 +634,6 @@ struct WalletHeight {
 pub struct TransferRequest<'a> {
     pub address: &'a str,
     pub amount: u64,
-    pub account_index: u32,
-    pub subaddress_indices: &'a [u32],
     pub priority: u32,
 }
 
@@ -641,32 +642,16 @@ pub struct PreparedTransfer {
     pub amount: u64,
     pub fee: u64,
     pub tx_hash: String,
+    pub tx_key: Zeroizing<String>,
     pub tx_metadata: String,
     pub tx_blob: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct WalletTransfer {
-    pub txid: String,
-    pub height: u64,
+#[derive(Clone, Debug)]
+pub struct CheckedTransactionProof {
+    pub received: u64,
+    pub in_pool: bool,
     pub confirmations: u64,
-    pub amount: u64,
-    pub fee: u64,
-    pub unlock_time: u64,
-    #[serde(default)]
-    pub double_spend_seen: bool,
-    #[serde(default)]
-    pub locked: bool,
-    #[serde(default)]
-    pub destinations: Vec<WalletDestination>,
-    #[serde(rename = "type")]
-    pub transfer_type: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct WalletDestination {
-    pub address: String,
-    pub amount: u64,
 }
 
 #[derive(Deserialize)]
@@ -749,13 +734,11 @@ struct RelayTransfer {
 }
 
 #[derive(Deserialize)]
-struct TransactionProof {
-    signature: String,
-}
-
-#[derive(Deserialize)]
-struct GetTransferResult {
-    transfer: WalletTransfer,
+struct CheckTransactionProof {
+    good: bool,
+    received: u64,
+    in_pool: bool,
+    confirmations: u64,
 }
 
 fn endpoint(base: &Url, method_path: &str) -> Result<Url> {
@@ -900,6 +883,7 @@ mod tests {
             let body: Value =
                 serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(body["method"], "transfer");
+            assert_eq!(body["params"]["get_tx_key"], true);
             assert_eq!(body["params"]["get_tx_hex"], true);
             assert_eq!(body["params"]["get_tx_metadata"], true);
             assert_eq!(body["params"]["do_not_relay"], true);
@@ -910,6 +894,7 @@ mod tests {
                     "amount": 42,
                     "fee": 3,
                     "tx_hash": "11".repeat(32),
+                    "tx_key": "22".repeat(32),
                     "tx_metadata": "aabb",
                     "tx_blob": "ccdd"
                 }
@@ -921,8 +906,6 @@ mod tests {
             .prepare_transfer(&TransferRequest {
                 address: &"4".repeat(95),
                 amount: 42,
-                account_index: 0,
-                subaddress_indices: &[],
                 priority: 1,
             })
             .await
@@ -957,7 +940,7 @@ mod tests {
             .to_string()
         });
         let wallet = MoneroWallet::new(url, None).unwrap();
-        assert_eq!(wallet.primary_address(0).await.unwrap(), "4".repeat(95));
+        assert_eq!(wallet.primary_address().await.unwrap(), "4".repeat(95));
         server.join().unwrap();
 
         let (url, server) = serve_once(|request| {

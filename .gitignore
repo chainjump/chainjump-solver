@@ -9,4 +9,5 @@
 *.secret
 *.proof
 *.witness
+*.evm-proof.hex
 *.request-id

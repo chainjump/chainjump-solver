@@ -5,9 +5,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use chainjump_solver::{
-    Config,
+    Config, MAX_PROOF_REQUEST_ATTEMPTS, ProcessClients,
     prover::{account, adopt_request, format_prove, format_prove_per_billion_pgu, resume, submit},
-    state::SolverInstanceGuard,
+    state::StateStore,
     workflow::parse_bytes32,
 };
 
@@ -24,7 +24,7 @@ struct Cli {
 enum Command {
     /// Query requester balance and the configured fail-closed cost cap.
     Account,
-    /// Submit one paid Groth16 request and wait for its proof.
+    /// Start bounded Groth16 proof generation and wait for a valid proof.
     Submit {
         swap_id: String,
         #[arg(long)]
@@ -32,7 +32,7 @@ enum Command {
         #[arg(long)]
         evm_proof: PathBuf,
     },
-    /// Resume a previously recorded request without creating a new one.
+    /// Resume proof generation; may use a remaining bounded attempt.
     Resume {
         swap_id: String,
         #[arg(long)]
@@ -48,12 +48,10 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
-    let _manual_lifecycle = (!matches!(&cli.command, Command::Account))
-        .then(|| SolverInstanceGuard::acquire(&config.storage.state_file))
-        .transpose()?;
     match cli.command {
         Command::Account => {
-            let quote = account(&config).await?;
+            let clients = ProcessClients::new(&config).await?;
+            let quote = account(&config, &clients).await?;
             println!("requester: {}", quote.requester);
             println!("balance (PROVE): {}", format_prove(quote.balance_wei));
             println!(
@@ -75,9 +73,10 @@ async fn main() -> Result<()> {
                 format_prove(quote.maximum_cost_wei)
             );
             println!(
-                "per-swap reservation cap (PROVE): {}",
+                "per-attempt request cap (PROVE): {}",
                 quote.maximum_total_cost_cap_prove
             );
+            println!("maximum attempts per swap: {MAX_PROOF_REQUEST_ATTEMPTS}");
             println!(
                 "admission cushion (PROVE): {}",
                 quote.requester_balance_cushion_prove
@@ -88,8 +87,11 @@ async fn main() -> Result<()> {
             sdk_proof,
             evm_proof,
         } => {
+            let clients = ProcessClients::new(&config).await?;
+            let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let request = submit(&config, swap_id, &sdk_proof, &evm_proof).await?;
+            let request =
+                submit(&config, &clients, &state, swap_id, &sdk_proof, &evm_proof).await?;
             println!("request ID: {request:#x}");
             println!("local verification: passed");
         }
@@ -98,8 +100,11 @@ async fn main() -> Result<()> {
             sdk_proof,
             evm_proof,
         } => {
+            let clients = ProcessClients::new(&config).await?;
+            let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let request = resume(&config, swap_id, &sdk_proof, &evm_proof).await?;
+            let request =
+                resume(&config, &clients, &state, swap_id, &sdk_proof, &evm_proof).await?;
             println!("request ID: {request:#x}");
             println!("local verification: passed");
         }
@@ -107,12 +112,17 @@ async fn main() -> Result<()> {
             swap_id,
             request_id,
         } => {
+            let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             let request_id = B256::from_str(&request_id)?;
-            adopt_request(&config, swap_id, request_id)?;
+            adopt_request(&state, swap_id, request_id)?;
             println!("request ID adopted: {request_id:#x}");
             println!("new paid request submitted: no");
         }
     }
     Ok(())
+}
+
+fn open_state(config: &Config) -> Result<StateStore> {
+    StateStore::open(&config.storage.state_file, &config.state_domain()?)
 }

@@ -1,28 +1,27 @@
-//! Locked, atomically replaced solver state.
+//! Process-owned, atomically replaced solver state.
 //!
-//! Money-moving and paid remote actions are bracketed by durable state. A
-//! process keeps the state lock while performing them, preventing concurrent
-//! solver instances from duplicating work. An interrupted unrelayed Monero
-//! preparation is intentionally retryable because the wallet has not committed
-//! or broadcast the lost transaction.
+//! The solver loads one state snapshot at startup and shares it between its
+//! worker tasks. Mutations are serialized in-process and persisted before an
+//! irreversible network action. An interrupted unrelayed Monero preparation is
+//! intentionally retryable because the wallet has not committed or broadcast
+//! the lost transaction.
 
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write as _,
     path::{Path, PathBuf},
     str::FromStr as _,
+    sync::{Mutex, MutexGuard},
 };
 
 use alloy::primitives::Address;
 use anyhow::{Context, Result, bail, ensure};
-use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::{config::StateDomain, ethereum::SignedTransaction};
+use crate::{MAX_PROOF_REQUEST_ATTEMPTS, config::StateDomain, ethereum::SignedTransaction};
 
-const STATE_VERSION: u32 = 8;
-const PREVIOUS_STATE_VERSIONS: [u32; 4] = [4, 5, 6, 7];
+const MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Canonical evidence that this solver's winning bond became unrecoverable.
 /// This is separate from the temporary recovery hold. Evidence is never
@@ -36,7 +35,6 @@ pub struct BondLoss {
     pub evidence_block_number: u64,
     pub evidence_block_hash: String,
     pub evidence_transaction_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledged_at_unix_seconds: Option<u64>,
 }
 
@@ -147,21 +145,48 @@ pub(crate) struct SharedStagePending {
     ahead: String,
 }
 
+/// One durable authorization to make exactly one paid SP1 request RPC.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofSubmissionAttempt {
+    pub requester_nonce: u64,
+    pub started_at: u64,
+    pub deadline: u64,
+    pub base_fee_wei: u64,
+    pub maximum_price_per_pgu_wei: u64,
+    /// False only when requester history and the unchanged next nonce show
+    /// that this precommitted call did not create a request. Such a record does
+    /// not consume the paid-request quota and is replaced by the next durable
+    /// precommit.
+    pub may_have_request: bool,
+    /// True only when the one-shot RPC returned its request ID directly.
+    pub response_received: bool,
+}
+
+/// One SP1 request created by a durable submission attempt.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofRequestCandidate {
+    pub request_id: String,
+    pub requester_nonce: u64,
+    pub created_at: u64,
+    pub deadline: u64,
+    /// Set only after the downloaded proof fails deterministic local checks.
+    pub locally_rejected: bool,
+}
+
 /// Durable state associated with one deployment-local swap ID.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwapRecord {
     pub phase: PaymentPhase,
-    /// A committed phase encountered an error. While any record carries this
-    /// flag, new bids are disabled but recovery workers continue automatically.
-    #[serde(default)]
+    /// A committed phase encountered an error or was interrupted inside an
+    /// ambiguous irreversible operation. While any record carries this flag,
+    /// new bids are disabled but recovery workers continue automatically.
     pub recovery_required: bool,
-    #[serde(default)]
+    /// Optional discovery origin retained only to bound terminal event scans.
+    /// Uncommitted observed intents are never written to state.
     pub intent_created_block_number: Option<u64>,
-    #[serde(default)]
-    pub intent_created_block_hash: Option<String>,
-    #[serde(default)]
-    pub intent_created_timestamp: Option<u64>,
     pub bid_xmr_amount: Option<u64>,
     pub intent_recipient_address: Option<String>,
     pub intent_eth_principal_wei: Option<String>,
@@ -171,6 +196,9 @@ pub struct SwapRecord {
     pub intent_deadline_timestamp: Option<u64>,
     pub bid_transaction_hash: Option<String>,
     pub bid_raw_transaction: Option<String>,
+    /// A canonical receipt proved that the bid transaction consumed its EVM
+    /// nonce. The receipt may be reverted only during terminal nonce cleanup.
+    pub bid_nonce_consumed: bool,
     /// Canonical block first observed with `timestamp >= auction_end`.
     pub award_anchor_block_number: Option<u64>,
     pub award_anchor_block_hash: Option<String>,
@@ -180,27 +208,39 @@ pub struct SwapRecord {
     /// file is required to be owner-only.
     pub payment_tx_metadata: Option<String>,
     /// Exact signed transaction bytes returned by official `monero-wallet-rpc`.
-    /// They are retained solely for idempotent propagation to a second daemon.
+    /// They are retained solely for idempotent propagation to remote relays.
     pub payment_tx_blob: Option<String>,
-    /// Quorum-backed tip recorded before the first relay attempt.
+    /// Exact OutProofV2 derived from the wallet-returned transaction keys and
+    /// persisted before relay. Recovery must not depend on the wallet cache.
+    pub payment_out_proof: Option<String>,
+    /// Trusted-daemon tip recorded before the first relay attempt.
     pub payment_relay_tip: Option<u64>,
-    /// Deterministically selected propagation-only node and the quorum tip at
-    /// which that node accepted the exact transaction bytes.
+    /// First propagation-only node to clearly accept the exact transaction,
+    /// and the trusted tip at which the complete relay set was attempted.
     pub payment_rebroadcast_daemon: Option<String>,
     pub payment_rebroadcast_tip: Option<u64>,
     pub payment_height: Option<u64>,
     pub witness_path: Option<PathBuf>,
     pub witness_sha256: Option<String>,
-    /// Requester nonce and local timestamp captured immediately before a paid
-    /// proof request. They allow automatic discovery or safe resubmission when
-    /// the request response is interrupted.
-    pub proof_submission_requester_nonce: Option<u64>,
-    pub proof_submission_started_at: Option<u64>,
+    /// Stable artifact URI shared by every proof attempt for this witness.
+    pub proof_stdin_uri: Option<String>,
+    /// Every authorized paid request call. The list is append-only and capped.
+    pub proof_submission_attempts: Vec<ProofSubmissionAttempt>,
+    /// True only while the latest one-shot response may have been lost. No
+    /// other swap may allocate the dedicated requester nonce until resolved.
+    pub proof_submission_pending: bool,
+    /// Every matching request returned directly or recovered from SP1 history.
+    pub proof_request_candidates: Vec<ProofRequestCandidate>,
+    /// The candidate whose proof passed exact-public-values and local proof
+    /// verification. It is absent until proof artifacts are durable.
     pub proof_request_id: Option<String>,
     pub sdk_proof_path: Option<PathBuf>,
     pub evm_proof_path: Option<PathBuf>,
     pub settlement_transaction_hash: Option<String>,
     pub settlement_raw_transaction: Option<String>,
+    /// A canonical receipt proved that the latest settlement attempt consumed
+    /// its EVM nonce, whether it succeeded or reverted.
+    pub settlement_nonce_consumed: bool,
 }
 
 impl Default for SwapRecord {
@@ -209,8 +249,6 @@ impl Default for SwapRecord {
             phase: PaymentPhase::Observed,
             recovery_required: false,
             intent_created_block_number: None,
-            intent_created_block_hash: None,
-            intent_created_timestamp: None,
             bid_xmr_amount: None,
             intent_recipient_address: None,
             intent_eth_principal_wei: None,
@@ -220,25 +258,30 @@ impl Default for SwapRecord {
             intent_deadline_timestamp: None,
             bid_transaction_hash: None,
             bid_raw_transaction: None,
+            bid_nonce_consumed: false,
             award_anchor_block_number: None,
             award_anchor_block_hash: None,
             award_confirmation_block: None,
             payment_txid: None,
             payment_tx_metadata: None,
             payment_tx_blob: None,
+            payment_out_proof: None,
             payment_relay_tip: None,
             payment_rebroadcast_daemon: None,
             payment_rebroadcast_tip: None,
             payment_height: None,
             witness_path: None,
             witness_sha256: None,
-            proof_submission_requester_nonce: None,
-            proof_submission_started_at: None,
+            proof_stdin_uri: None,
+            proof_submission_attempts: Vec::new(),
+            proof_submission_pending: false,
+            proof_request_candidates: Vec::new(),
             proof_request_id: None,
             sdk_proof_path: None,
             evm_proof_path: None,
             settlement_transaction_hash: None,
             settlement_raw_transaction: None,
+            settlement_nonce_consumed: false,
         }
     }
 }
@@ -260,14 +303,9 @@ impl SwapRecord {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.intent_created_block_number.is_none() == self.intent_created_block_hash.is_none()
-                && self.intent_created_block_hash.is_none()
-                    == self.intent_created_timestamp.is_none(),
-            "intent discovery metadata is incomplete"
+            self.intent_created_block_number != Some(0),
+            "intent creation block cannot be zero"
         );
-        if let Some(hash) = &self.intent_created_block_hash {
-            ensure!(is_hash(hash), "intent creation block hash is malformed");
-        }
 
         // Validate every optional durable group before allowing a terminal
         // phase to return early. Terminal records still participate in nonce,
@@ -277,6 +315,19 @@ impl SwapRecord {
             self.bid_transaction_hash.is_none() == self.bid_raw_transaction.is_none(),
             "signed bid transaction state is incomplete"
         );
+        ensure!(
+            !self.bid_nonce_consumed || self.bid_raw_transaction.is_some(),
+            "bid nonce is marked consumed without a signed transaction"
+        );
+        if self.phase > PaymentPhase::BidBroadcast
+            && self.phase != PaymentPhase::Expired
+            && self.bid_raw_transaction.is_some()
+        {
+            ensure!(
+                self.bid_nonce_consumed,
+                "a post-broadcast or terminal bid has no durable nonce-consumption evidence"
+            );
+        }
         if let Some(hash) = &self.bid_transaction_hash {
             ensure!(is_hash(hash), "bid transaction hash is malformed");
         }
@@ -295,7 +346,8 @@ impl SwapRecord {
         let payment_absent = self.payment_txid.is_none();
         ensure!(
             payment_absent == self.payment_tx_metadata.is_none()
-                && payment_absent == self.payment_tx_blob.is_none(),
+                && payment_absent == self.payment_tx_blob.is_none()
+                && payment_absent == self.payment_out_proof.is_none(),
             "prepared payment transaction state is incomplete"
         );
         if let Some(txid) = &self.payment_txid {
@@ -312,6 +364,9 @@ impl SwapRecord {
                 is_unprefixed_hex_bytes(blob),
                 "payment raw transaction is malformed"
             );
+        }
+        if let Some(proof) = &self.payment_out_proof {
+            ensure!(is_out_proof_v2(proof), "payment OutProofV2 is malformed");
         }
         ensure!(
             self.payment_relay_tip.is_none() || self.payment_txid.is_some(),
@@ -353,16 +408,73 @@ impl SwapRecord {
             );
         }
         ensure!(
-            self.proof_submission_requester_nonce.is_none()
-                == self.proof_submission_started_at.is_none(),
-            "proof submission recovery marker is incomplete"
+            self.proof_submission_attempts.len() <= MAX_PROOF_REQUEST_ATTEMPTS,
+            "proof submission attempt limit exceeded"
         );
         ensure!(
-            self.proof_request_id.is_none() || self.proof_submission_requester_nonce.is_some(),
-            "proof request ID has no submission recovery marker"
+            self.proof_submission_attempts.is_empty() || self.proof_stdin_uri.is_some(),
+            "proof submission has no stdin artifact URI"
         );
+        if let Some(stdin_uri) = &self.proof_stdin_uri {
+            ensure!(!stdin_uri.is_empty(), "proof stdin artifact URI is empty");
+        }
+        for attempt in &self.proof_submission_attempts {
+            ensure!(
+                attempt.started_at != 0 && attempt.deadline > attempt.started_at,
+                "proof submission attempt timing is malformed"
+            );
+            ensure!(
+                attempt.maximum_price_per_pgu_wei != 0,
+                "proof submission attempt price cap is zero"
+            );
+            ensure!(
+                !attempt.response_received || attempt.may_have_request,
+                "proof attempt received a response but is marked unsubmitted"
+            );
+        }
+        ensure!(
+            !self.proof_submission_pending
+                || self
+                    .proof_submission_attempts
+                    .last()
+                    .is_some_and(|attempt| {
+                        attempt.may_have_request && !attempt.response_received
+                    }),
+            "pending proof submission has no unresolved durable attempt"
+        );
+        let mut candidate_ids = HashSet::new();
+        for candidate in &self.proof_request_candidates {
+            ensure!(
+                is_hash(&candidate.request_id),
+                "proof request candidate ID is malformed"
+            );
+            ensure!(
+                candidate_ids.insert(candidate.request_id.to_ascii_lowercase()),
+                "proof request candidate ID is duplicated"
+            );
+            ensure!(
+                candidate.created_at != 0 && candidate.deadline > candidate.created_at,
+                "proof request candidate timing is malformed"
+            );
+            ensure!(
+                self.proof_submission_attempts.iter().any(|attempt| {
+                    attempt.may_have_request
+                        && attempt.requester_nonce == candidate.requester_nonce
+                        && attempt.deadline == candidate.deadline
+                        && candidate.created_at >= attempt.started_at.saturating_sub(5)
+                }),
+                "proof request candidate has no matching durable attempt"
+            );
+        }
         if let Some(request_id) = &self.proof_request_id {
             ensure!(is_hash(request_id), "proof request ID is malformed");
+            ensure!(
+                self.proof_request_candidates.iter().any(|candidate| {
+                    !candidate.locally_rejected
+                        && candidate.request_id.eq_ignore_ascii_case(request_id)
+                }),
+                "verified proof request is absent from candidate history"
+            );
         }
         ensure!(
             self.sdk_proof_path.is_none() == self.evm_proof_path.is_none(),
@@ -377,6 +489,10 @@ impl SwapRecord {
             "signed settlement transaction state is incomplete"
         );
         ensure!(
+            !self.settlement_nonce_consumed || self.settlement_raw_transaction.is_some(),
+            "settlement nonce is marked consumed without a signed transaction"
+        );
+        ensure!(
             self.settlement_transaction_hash.is_none()
                 || (self.evm_proof_path.is_some() && self.payment_txid.is_some()),
             "settlement transaction has no proof/payment binding"
@@ -388,6 +504,12 @@ impl SwapRecord {
             ensure!(
                 is_hex_bytes(raw),
                 "signed settlement transaction is malformed"
+            );
+        }
+        if self.phase == PaymentPhase::Settled {
+            ensure!(
+                self.settlement_nonce_consumed,
+                "settled swap has no durable settlement nonce receipt"
             );
         }
         if self.phase == PaymentPhase::Expired {
@@ -472,6 +594,12 @@ impl SwapRecord {
                     .is_some_and(is_unprefixed_hex_bytes),
                 "payment raw transaction is missing or malformed"
             );
+            ensure!(
+                self.payment_out_proof
+                    .as_deref()
+                    .is_some_and(is_out_proof_v2),
+                "payment OutProofV2 is missing or malformed"
+            );
         }
         if self.phase >= PaymentPhase::PaymentRelayed {
             ensure!(
@@ -496,20 +624,21 @@ impl SwapRecord {
         }
         if self.phase >= PaymentPhase::ProofSubmitting {
             ensure!(
-                self.proof_submission_requester_nonce.is_some()
-                    && self
-                        .proof_submission_started_at
-                        .is_some_and(|started_at| started_at != 0),
-                "proof submission recovery marker is missing"
+                self.proof_stdin_uri.is_some() && !self.proof_submission_attempts.is_empty(),
+                "proof submission history is missing"
             );
         }
         if self.phase >= PaymentPhase::ProofRequested {
             ensure!(
-                self.proof_request_id.as_deref().is_some_and(is_hash),
-                "proof request ID is missing or malformed"
+                !self.proof_request_candidates.is_empty(),
+                "proof request candidate history is missing"
             );
         }
         if self.phase >= PaymentPhase::ProofReady {
+            ensure!(
+                self.proof_request_id.as_deref().is_some_and(is_hash),
+                "verified proof request ID is missing or malformed"
+            );
             ensure!(self.sdk_proof_path.is_some(), "SDK proof path is missing");
             ensure!(self.evm_proof_path.is_some(), "EVM proof path is missing");
         }
@@ -531,20 +660,18 @@ impl SwapRecord {
     }
 }
 
-/// Versioned state bound to exactly one EVM deployment.
+/// Durable state bound to exactly one EVM deployment.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolverState {
-    version: u32,
     chain_id: u64,
     contract_address: String,
     ethereum_signer_address: String,
-    trust_domain_sha256: String,
-    #[serde(default)]
-    pub last_scanned_intent_block: Option<u64>,
+    /// First EVM nonce not yet allocated by this state domain. It remains
+    /// durable after completed swap records are removed.
+    next_evm_nonce: Option<u64>,
     /// Every unacknowledged loss rejects new bids across process restarts.
     /// Acknowledgement is monotonic and preserves the original evidence.
-    #[serde(default)]
     bond_losses: BTreeMap<String, BondLoss>,
     pub swaps: BTreeMap<String, SwapRecord>,
 }
@@ -552,12 +679,10 @@ pub struct SolverState {
 impl SolverState {
     fn new(domain: &StateDomain) -> Self {
         Self {
-            version: STATE_VERSION,
             chain_id: domain.chain_id,
             contract_address: domain.contract_address.clone(),
             ethereum_signer_address: domain.ethereum_signer_address.clone(),
-            trust_domain_sha256: domain.trust_domain_sha256.clone(),
-            last_scanned_intent_block: None,
+            next_evm_nonce: None,
             bond_losses: BTreeMap::new(),
             swaps: BTreeMap::new(),
         }
@@ -565,9 +690,10 @@ impl SolverState {
 
     /// Select the only swap allowed to enter a shared irreversible stage.
     /// An interrupted operation is always resumed first; otherwise work is
-    /// earliest-settlement-deadline first with the swap ID as a stable tie
-    /// breaker. Ethereum transactions already signed to durable state are
-    /// additionally ordered by nonce.
+    /// earliest-settlement-deadline first among swaps ready for that same
+    /// resource. A swap merely waiting for chain data or a proof never blocks
+    /// an unrelated resource operation. Ethereum transactions already signed
+    /// to durable state are additionally ordered by nonce.
     pub(crate) fn ensure_shared_stage_turn(&self, swap_id: &str, stage: SharedStage) -> Result<()> {
         let selected = match stage {
             SharedStage::MoneroWallet => self
@@ -577,29 +703,17 @@ impl SolverState {
                         PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared
                     )
                 })?
-                .or(self.earliest_outstanding_obligation()?),
+                .or(self.earliest_deadline_swap(|record| record.phase == PaymentPhase::Awarded)?),
             SharedStage::Prover => self
+                .earliest_deadline_swap(|record| record.proof_submission_pending)?
+                .or(self
+                    .earliest_deadline_swap(|record| record.phase == PaymentPhase::WitnessBuilt)?),
+            SharedStage::EthereumSigner => self.lowest_pending_evm_nonce_swap()?.or(self
                 .earliest_deadline_swap(|record| {
-                    matches!(
-                        record.phase,
-                        PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
-                    )
-                })?
-                .or(self.earliest_outstanding_obligation()?),
-            SharedStage::EthereumSigner => {
-                let phase = self
-                    .swaps
-                    .get(swap_id)
-                    .map_or(PaymentPhase::Observed, |record| record.phase);
-                self.lowest_pending_evm_nonce_swap()?
-                    .or(if phase == PaymentPhase::ProofReady {
-                        self.earliest_outstanding_obligation()?
-                    } else {
-                        self.earliest_deadline_swap(|record| {
-                            record.phase == PaymentPhase::ProofReady
-                        })?
-                    })
-            }
+                    record.phase == PaymentPhase::ProofReady
+                        || (record.phase == PaymentPhase::SettlementBroadcast
+                            && record.settlement_nonce_consumed)
+                })?),
         };
         if let Some(ahead) = selected
             && ahead != swap_id
@@ -633,19 +747,16 @@ impl SolverState {
         Ok(earliest.map(|(_, swap_id)| swap_id.to_owned()))
     }
 
-    fn earliest_outstanding_obligation(&self) -> Result<Option<String>> {
-        self.earliest_deadline_swap(|record| {
-            record.phase >= PaymentPhase::BidBroadcast
-                && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
-        })
-    }
-
     fn lowest_pending_evm_nonce_swap(&self) -> Result<Option<String>> {
         let mut lowest: Option<(u64, &str)> = None;
         for (swap_id, record) in &self.swaps {
             let raw = match record.phase {
-                PaymentPhase::BidBroadcast => record.bid_raw_transaction.as_deref(),
-                PaymentPhase::SettlementBroadcast => record.settlement_raw_transaction.as_deref(),
+                PaymentPhase::BidBroadcast if !record.bid_nonce_consumed => {
+                    record.bid_raw_transaction.as_deref()
+                }
+                PaymentPhase::SettlementBroadcast if !record.settlement_nonce_consumed => {
+                    record.settlement_raw_transaction.as_deref()
+                }
                 _ => None,
             };
             let Some(raw) = raw else {
@@ -664,10 +775,6 @@ impl SolverState {
 
     fn validate(&self, domain: &StateDomain) -> Result<()> {
         ensure!(
-            self.version == STATE_VERSION,
-            "unsupported state schema version"
-        );
-        ensure!(
             self.chain_id == domain.chain_id,
             "state belongs to a different EVM chain"
         );
@@ -684,12 +791,8 @@ impl SolverState {
             "state belongs to a different Ethereum signer"
         );
         ensure!(
-            self.trust_domain_sha256 == domain.trust_domain_sha256,
-            "state trust domain differs from the reviewed signer, wallet, prover, or program configuration"
-        );
-        ensure!(
-            is_hash_without_prefix(&self.trust_domain_sha256),
-            "state trust-domain digest is malformed"
+            self.next_evm_nonce != Some(0),
+            "durable EVM nonce high-water mark cannot be zero"
         );
         for (swap_id, loss) in &self.bond_losses {
             loss.validate()?;
@@ -697,20 +800,18 @@ impl SolverState {
                 swap_id == &loss.swap_id,
                 "bond-loss map key differs from its evidence swap ID"
             );
-            let record = self
-                .swaps
-                .get(&loss.swap_id)
-                .context("bond-loss halt refers to a swap absent from state")?;
-            ensure!(
-                record.phase == PaymentPhase::Expired,
-                "bond-loss halt requires a terminal expired swap record"
-            );
-            ensure!(
-                record.bid_xmr_amount.is_some()
-                    && record.bid_transaction_hash.is_some()
-                    && record.bid_raw_transaction.is_some(),
-                "bond-loss halt refers to a swap without a durable bid commitment"
-            );
+            if let Some(record) = self.swaps.get(&loss.swap_id) {
+                ensure!(
+                    record.phase == PaymentPhase::Expired,
+                    "retained bond-loss swap record must be terminal expired"
+                );
+                ensure!(
+                    record.bid_xmr_amount.is_some()
+                        && record.bid_transaction_hash.is_some()
+                        && record.bid_raw_transaction.is_some(),
+                    "retained bond-loss swap record omits its durable bid commitment"
+                );
+            }
         }
         let contract = Address::from_str(&self.contract_address)
             .context("parsing state settlement contract")?;
@@ -719,13 +820,17 @@ impl SolverState {
         let mut payment_txids = HashSet::new();
         let mut proof_requests = HashSet::new();
         let mut evm_nonces = HashSet::new();
-        let mut unresolved_proof_swap = None;
+        let mut ambiguous_proof_submission = None;
         let mut unresolved_payment_swap = None;
         for (swap_id, record) in &self.swaps {
             ensure!(is_hash(swap_id), "malformed swap ID in state: {swap_id}");
             ensure!(
                 swap_id == &swap_id.to_ascii_lowercase(),
                 "swap IDs in state must use canonical lowercase hex"
+            );
+            ensure!(
+                record.phase != PaymentPhase::Observed,
+                "uncommitted observed intents must not be persisted"
             );
             record
                 .validate()
@@ -780,15 +885,12 @@ impl SolverState {
                     );
                 }
             }
-            if matches!(
-                record.phase,
-                PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
-            ) {
+            if record.proof_submission_pending {
                 ensure!(
-                    unresolved_proof_swap.is_none(),
-                    "multiple swaps have unresolved requests in one prover domain"
+                    ambiguous_proof_submission.is_none(),
+                    "multiple swaps have ambiguous submissions in one prover domain"
                 );
-                unresolved_proof_swap = Some(swap_id);
+                ambiguous_proof_submission = Some(swap_id);
             }
             if matches!(
                 record.phase,
@@ -806,24 +908,17 @@ impl SolverState {
                     "payment txid is assigned to multiple swaps"
                 );
             }
-            if let Some(request_id) = &record.proof_request_id {
+            for candidate in &record.proof_request_candidates {
                 ensure!(
-                    proof_requests.insert(request_id.to_ascii_lowercase()),
+                    proof_requests.insert(candidate.request_id.to_ascii_lowercase()),
                     "proof request ID is assigned to multiple swaps"
                 );
             }
         }
-        if let (Some(first), Some(last)) = (
-            evm_nonces.iter().min().copied(),
-            evm_nonces.iter().max().copied(),
-        ) {
-            let expected = last
-                .checked_sub(first)
-                .and_then(|span| span.checked_add(1))
-                .context("durable EVM nonce range overflow")?;
+        if let Some(last) = evm_nonces.iter().max().copied() {
             ensure!(
-                usize::try_from(expected).ok() == Some(evm_nonces.len()),
-                "durable EVM transaction nonces contain an unexplained gap"
+                self.next_evm_nonce.is_some_and(|next| next > last),
+                "durable EVM nonce high-water mark does not cover every retained transaction"
             );
         }
         Ok(())
@@ -843,6 +938,71 @@ impl SolverState {
             "swap ID must be a 0x-prefixed 32-byte hex value"
         );
         Ok(self.swaps.get(&swap_id.to_ascii_lowercase()))
+    }
+
+    pub(crate) const fn next_evm_nonce(&self) -> Option<u64> {
+        self.next_evm_nonce
+    }
+
+    pub(crate) fn nonterminal_swap_count(&self) -> usize {
+        self.swaps
+            .values()
+            .filter(|record| !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired))
+            .count()
+    }
+
+    fn synchronize_next_evm_nonce(&mut self) -> Result<()> {
+        let mut nonces = Vec::new();
+        for record in self.swaps.values() {
+            for raw in [
+                record.bid_raw_transaction.as_deref(),
+                record.settlement_raw_transaction.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                nonces.push(SignedTransaction::from_raw_hex(raw)?.nonce);
+            }
+        }
+        nonces.sort_unstable();
+        ensure!(
+            nonces.windows(2).all(|pair| pair[0] != pair[1]),
+            "an EVM nonce is assigned to multiple durable transactions"
+        );
+        if nonces.is_empty() {
+            return Ok(());
+        }
+
+        let first_new_index = match self.next_evm_nonce {
+            Some(next) => nonces.partition_point(|nonce| *nonce < next),
+            None => 0,
+        };
+        let new_nonces = &nonces[first_new_index..];
+        if new_nonces.is_empty() {
+            return Ok(());
+        }
+        if let Some(next) = self.next_evm_nonce {
+            ensure!(
+                new_nonces[0] == next,
+                "durable EVM transaction nonces advance past the recorded high-water mark"
+            );
+        }
+        ensure!(
+            new_nonces
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1])),
+            "new durable EVM transaction nonces contain an unexplained gap"
+        );
+        self.next_evm_nonce = new_nonces
+            .last()
+            .copied()
+            .context("durable EVM nonce set unexpectedly became empty")?
+            .checked_add(1);
+        ensure!(
+            self.next_evm_nonce.is_some(),
+            "durable EVM nonce high-water mark overflow"
+        );
+        Ok(())
     }
 
     pub fn recovery_required(&self) -> bool {
@@ -892,12 +1052,10 @@ impl SolverState {
                         | PaymentPhase::PaymentPreparing
                         | PaymentPhase::PaymentPrepared
                         | PaymentPhase::ProofSubmitting
-                        | PaymentPhase::ProofRequested
-                        | PaymentPhase::ProofReady
                         | PaymentPhase::SettlementBroadcast
                 )
             }),
-            "new bids are disabled while an irreversible shared-stage operation is pending"
+            "new bids are disabled while an ambiguous shared-resource operation is pending"
         );
         Ok(())
     }
@@ -953,209 +1111,131 @@ impl SolverState {
         loss.validate()?;
         Ok(loss)
     }
-
-    pub fn observe_intent(
-        &mut self,
-        swap_id: &str,
-        block_number: u64,
-        block_hash: &str,
-        timestamp: u64,
-    ) -> Result<()> {
-        ensure!(
-            is_hash(block_hash),
-            "intent creation block hash is malformed"
-        );
-        let record = self.record_mut(swap_id)?;
-        let discovery_missing = record.intent_created_block_number.is_none()
-            && record.intent_created_block_hash.is_none()
-            && record.intent_created_timestamp.is_none();
-        if record.phase == PaymentPhase::Observed || discovery_missing {
-            // An unconfirmed creation log can be replaced by a reorganization.
-            // No value has been committed while the record is only observed.
-            record.intent_created_block_number = Some(block_number);
-            record.intent_created_block_hash = Some(block_hash.to_ascii_lowercase());
-            record.intent_created_timestamp = Some(timestamp);
-        }
-        // Once a bid is committed, its live-term snapshot and canonical award
-        // anchor—not the informational creation-log location—govern recovery.
-        // Retain the first location without letting a pre-award reorg wedge the
-        // overlapping discovery scan.
-        record.validate()
-    }
 }
 
-/// An exclusively locked state file. The lock remains held until this value is
-/// dropped.
+/// The process-owned durable state repository.
 pub struct StateStore {
     path: PathBuf,
-    _lock: File,
     domain: StateDomain,
-    pub state: SolverState,
+    state: Mutex<SolverState>,
 }
 
-/// Lifetime guard for the autonomous coordinator. Per-operation state locks
-/// remain short, while this distinct lock prevents a second coordinator from
-/// running the same wallet/signer domain concurrently.
-pub struct SolverInstanceGuard {
-    _lock: File,
-}
-
-/// Short-lived cross-process guard for official-wallet calls which can create
-/// or relay a payment. Durable phase validation prevents cross-swap overlap;
-/// this lock also prevents duplicate same-swap calls before either response is
-/// available to record.
-pub(crate) struct WalletOperationGuard {
-    _lock: File,
-}
-
-/// Short-lived cross-process guard around creation or adoption of one paid
-/// prover request. It protects the dedicated requester nonce from diagnostic
-/// commands running beside automatic recovery.
-#[cfg(feature = "network-prover")]
-pub(crate) struct ProverOperationGuard {
-    _lock: File,
-}
-
-impl SolverInstanceGuard {
-    pub fn acquire(state_path: &Path) -> Result<Self> {
-        let parent = parent_directory(state_path);
-        create_private_directory(parent)?;
-        let mut name = state_path
-            .file_name()
-            .map_or_else(|| "solver-state".into(), std::ffi::OsString::from);
-        name.push(".instance.lock");
-        let path = state_path.with_file_name(name);
-        reject_symlink(&path)?;
-        let lock = open_private(&path)?;
-        FileExt::try_lock(&lock).map_err(|_| {
-            anyhow::anyhow!("another autonomous solver instance is already running")
-        })?;
-        Ok(Self { _lock: lock })
-    }
-}
-
-impl WalletOperationGuard {
-    pub(crate) fn acquire(state_path: &Path) -> Result<Self> {
-        Ok(Self {
-            _lock: acquire_adjacent_guard(
-                state_path,
-                ".wallet-operation.lock",
-                "another Monero payment operation is already running",
-            )?,
-        })
-    }
-}
-
-#[cfg(feature = "network-prover")]
-impl ProverOperationGuard {
-    pub(crate) fn acquire(state_path: &Path) -> Result<Self> {
-        Ok(Self {
-            _lock: acquire_adjacent_guard(
-                state_path,
-                ".prover-operation.lock",
-                "another prover request operation is already running",
-            )?,
-        })
-    }
-}
-
-fn acquire_adjacent_guard(state_path: &Path, suffix: &str, busy: &str) -> Result<File> {
-    let parent = parent_directory(state_path);
-    create_private_directory(parent)?;
-    let mut name = state_path
-        .file_name()
-        .map_or_else(|| "solver-state".into(), std::ffi::OsString::from);
-    name.push(suffix);
-    let path = state_path.with_file_name(name);
-    reject_symlink(&path)?;
-    let lock = open_private(&path)?;
-    FileExt::try_lock(&lock).map_err(|_| anyhow::anyhow!(busy.to_owned()))?;
-    Ok(lock)
+/// A short, synchronous state access guard.
+///
+/// Callers must drop this value before awaiting network I/O.
+pub(crate) struct StateSession<'a> {
+    store: &'a StateStore,
+    pub(crate) state: MutexGuard<'a, SolverState>,
+    original: SolverState,
 }
 
 impl StateStore {
-    /// Open or initialize state and hold an exclusive adjacent lock file.
+    /// Load or initialize the one state snapshot owned by this process.
     pub fn open(path: &Path, domain: &StateDomain) -> Result<Self> {
         let parent = parent_directory(path);
-        create_private_directory(parent)?;
-        reject_symlink(path)?;
-        let lock_path = lock_path(path);
-        reject_symlink(&lock_path)?;
-        let lock = open_private(&lock_path)?;
-        FileExt::lock(&lock)
-            .with_context(|| format!("locking solver state {}", lock_path.display()))?;
+        prepare_state_directory(parent)?;
+        ensure_not_symlink(path)?;
 
-        let state = if path.exists() {
+        let mut state = if path.exists() {
             let metadata = fs::metadata(path)
                 .with_context(|| format!("reading state metadata {}", path.display()))?;
             ensure!(metadata.is_file(), "state path is not a regular file");
             ensure_private_permissions(path, &metadata)?;
+            ensure!(
+                metadata.len() <= MAX_STATE_FILE_BYTES as u64,
+                "solver state file exceeds the 16 MiB limit"
+            );
             let encoded = fs::read(path)
                 .with_context(|| format!("reading solver state {}", path.display()))?;
-            ensure!(
-                encoded.len() <= 16 * 1024 * 1024,
-                "solver state file is too large"
-            );
-            let mut encoded: serde_json::Value = serde_json::from_slice(&encoded)
-                .with_context(|| format!("decoding solver state {}", path.display()))?;
-            let version = encoded
-                .get("version")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            if version.is_some_and(|version| PREVIOUS_STATE_VERSIONS.contains(&version)) {
-                encoded["version"] = serde_json::Value::from(STATE_VERSION);
-                if encoded.get("ethereum_signer_address").is_none() {
-                    encoded["ethereum_signer_address"] =
-                        serde_json::Value::from(domain.ethereum_signer_address.clone());
-                }
-                if encoded.get("trust_domain_sha256").is_none() {
-                    encoded["trust_domain_sha256"] =
-                        serde_json::Value::from(domain.trust_domain_sha256.clone());
-                }
-            }
-            serde_json::from_value::<SolverState>(encoded)
-                .with_context(|| format!("decoding solver state {}", path.display()))?
+            decode_state(&encoded, path)?
         } else {
             SolverState::new(domain)
         };
+        state.synchronize_next_evm_nonce()?;
         state.validate(domain)?;
         Ok(Self {
             path: path.to_path_buf(),
-            _lock: lock,
             domain: domain.clone(),
-            state,
+            state: Mutex::new(state),
         })
     }
 
-    /// Validate, fsync, and atomically replace the state file.
-    pub fn save(&self) -> Result<()> {
-        self.state.validate(&self.domain)?;
-        let parent = parent_directory(&self.path);
-        let encoded = serde_json::to_vec_pretty(&self.state).context("encoding solver state")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)
-            .with_context(|| format!("creating temporary state in {}", parent.display()))?;
-        set_private_permissions(temporary.as_file())?;
-        temporary
-            .write_all(&encoded)
-            .context("writing temporary solver state")?;
-        temporary
-            .flush()
-            .context("flushing temporary solver state")?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("syncing temporary solver state")?;
-        reject_symlink(&self.path)?;
-        temporary
-            .persist(&self.path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("replacing solver state {}", self.path.display()))?;
-        File::open(parent)
-            .with_context(|| format!("opening state directory {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing state directory {}", parent.display()))?;
+    pub(crate) fn session(&self) -> Result<StateSession<'_>> {
+        let state = self.lock()?;
+        let original = state.clone();
+        Ok(StateSession {
+            store: self,
+            state,
+            original,
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, SolverState>> {
+        self.state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("solver state mutex is poisoned"))
+    }
+}
+
+impl StateSession<'_> {
+    /// Validate, fsync, and atomically replace the durable snapshot.
+    pub fn save(&mut self) -> Result<()> {
+        let mut next = self.state.clone();
+        let result = (|| {
+            next.synchronize_next_evm_nonce()?;
+            next.validate(&self.store.domain)?;
+            persist_state(&self.store.path, &next)
+        })();
+        if let Err(error) = result {
+            *self.state = self.original.clone();
+            return Err(error);
+        }
+        *self.state = next;
+        self.original = self.state.clone();
         Ok(())
     }
+}
+
+impl Drop for StateSession<'_> {
+    fn drop(&mut self) {
+        // Unsaved edits must never leak into the process-owned snapshot.
+        *self.state = self.original.clone();
+    }
+}
+
+fn decode_state(encoded: &[u8], path: &Path) -> Result<SolverState> {
+    serde_json::from_slice(encoded)
+        .with_context(|| format!("decoding solver state {}", path.display()))
+}
+
+fn persist_state(path: &Path, state: &SolverState) -> Result<()> {
+    let encoded = serde_json::to_vec_pretty(state).context("encoding solver state")?;
+    ensure!(
+        encoded.len() <= MAX_STATE_FILE_BYTES,
+        "solver state exceeds the 16 MiB durable limit"
+    );
+    let parent = parent_directory(path);
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("creating temporary state in {}", parent.display()))?;
+    set_private_permissions(temporary.as_file())?;
+    temporary
+        .write_all(&encoded)
+        .context("writing temporary solver state")?;
+    temporary
+        .flush()
+        .context("flushing temporary solver state")?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("syncing temporary solver state")?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("replacing solver state {}", path.display()))?;
+    File::open(parent)
+        .with_context(|| format!("opening state directory {}", parent.display()))?
+        .sync_all()
+        .with_context(|| format!("syncing state directory {}", parent.display()))
 }
 
 fn parent_directory(path: &Path) -> &Path {
@@ -1164,30 +1244,7 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn lock_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map_or_else(|| "solver-state".into(), std::ffi::OsString::from);
-    name.push(".lock");
-    path.with_file_name(name)
-}
-
-fn open_private(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    set_private_permissions(&file)?;
-    Ok(file)
-}
-
-fn create_private_directory(path: &Path) -> Result<()> {
+fn prepare_state_directory(path: &Path) -> Result<()> {
     fs::create_dir_all(path)
         .with_context(|| format!("creating state directory {}", path.display()))?;
     let link_metadata = fs::symlink_metadata(path)
@@ -1204,26 +1261,19 @@ fn create_private_directory(path: &Path) -> Result<()> {
         "state parent is not a directory: {}",
         path.display()
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("restricting state directory {}", path.display()))?;
-        }
-    }
     Ok(())
 }
 
-fn reject_symlink(path: &Path) -> Result<()> {
+fn ensure_not_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!(
-                "refusing symlink for sensitive state path: {}",
+        Ok(metadata) => {
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "state path must not be a symlink: {}",
                 path.display()
-            )
+            );
+            Ok(())
         }
-        Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
     }
@@ -1281,6 +1331,19 @@ fn is_unprefixed_hex_bytes(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn is_out_proof_v2(value: &str) -> bool {
+    const HEADER: &str = "OutProofV2";
+    const TUPLE_CHARS: usize = 132;
+    const MAX_TUPLES: usize = 16_385;
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    value.strip_prefix(HEADER).is_some_and(|body| {
+        !body.is_empty()
+            && body.len().is_multiple_of(TUPLE_CHARS)
+            && body.len() / TUPLE_CHARS <= MAX_TUPLES
+            && body.bytes().all(|byte| ALPHABET.contains(&byte))
+    })
+}
+
 fn is_canonical_nonzero_decimal(value: &str) -> bool {
     !value.is_empty()
         && value != "0"
@@ -1290,11 +1353,9 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "network-prover")]
-    use super::ProverOperationGuard;
     use super::{
-        BondLoss, BondLossReason, PaymentPhase, SharedStage, SharedStagePending,
-        SolverInstanceGuard, SolverState, StateStore, SwapRecord, WalletOperationGuard,
+        BondLoss, BondLossReason, MAX_STATE_FILE_BYTES, PaymentPhase, ProofRequestCandidate,
+        ProofSubmissionAttempt, SharedStage, SharedStagePending, SolverState, SwapRecord,
         parent_directory,
     };
     use crate::config::StateDomain;
@@ -1312,6 +1373,33 @@ mod tests {
     const OTHER_SWAP: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const TX: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+    fn out_proof() -> String {
+        format!("OutProofV2{}", "1".repeat(132))
+    }
+
+    /// Test fixture preserving the old direct-state ergonomics while the real
+    /// repository owns its state behind a process-local mutex.
+    struct StateStore {
+        repository: super::StateStore,
+        state: SolverState,
+    }
+
+    impl StateStore {
+        fn open(path: &Path, domain: &StateDomain) -> anyhow::Result<Self> {
+            let repository = super::StateStore::open(path, domain)?;
+            let state = repository.session()?.state.clone();
+            Ok(Self { repository, state })
+        }
+
+        fn save(&mut self) -> anyhow::Result<()> {
+            let mut session = self.repository.session()?;
+            *session.state = self.state.clone();
+            session.save()?;
+            self.state = session.state.clone();
+            Ok(())
+        }
+    }
+
     fn signer() -> PrivateKeySigner {
         format!("0x{}", "01".repeat(32)).parse().unwrap()
     }
@@ -1321,7 +1409,6 @@ mod tests {
             chain_id: 1,
             contract_address: CONTRACT.to_owned(),
             ethereum_signer_address: format!("{:#x}", signer().address()),
-            trust_domain_sha256: "dd".repeat(32),
         }
     }
 
@@ -1369,10 +1456,11 @@ mod tests {
         record.intent_deadline_timestamp = Some(20);
         record.bid_transaction_hash = Some(hash);
         record.bid_raw_transaction = Some(raw);
+        record.bid_nonce_consumed = true;
     }
 
     #[test]
-    fn shared_stages_use_deadlines_but_resume_in_flight_work_first() {
+    fn shared_stages_order_only_ready_work_and_resume_in_flight_work_first() {
         let mut state = SolverState::new(&domain());
         let earlier = state.record_mut(SWAP).unwrap();
         earlier.phase = PaymentPhase::Awarded;
@@ -1398,15 +1486,11 @@ mod tests {
             .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
             .unwrap();
 
-        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::BidConfirmed;
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::PaymentConfirmed;
         state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::Awarded;
-        assert!(
-            state
-                .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
-                .unwrap_err()
-                .downcast_ref::<SharedStagePending>()
-                .is_some()
-        );
+        state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
+            .unwrap();
 
         state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::WitnessBuilt;
         state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::WitnessBuilt;
@@ -1420,6 +1504,11 @@ mod tests {
                 .downcast_ref::<SharedStagePending>()
                 .is_some()
         );
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::ProofRequested;
+        state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::Prover)
+            .unwrap();
     }
 
     #[test]
@@ -1428,10 +1517,12 @@ mod tests {
         let later_nonce = state.record_mut(SWAP).unwrap();
         populate_bid_for(later_nonce, SWAP, 42, 8);
         later_nonce.phase = PaymentPhase::BidBroadcast;
+        later_nonce.bid_nonce_consumed = false;
         later_nonce.intent_deadline_timestamp = Some(100);
         let earlier_nonce = state.record_mut(OTHER_SWAP).unwrap();
         populate_bid_for(earlier_nonce, OTHER_SWAP, 43, 7);
         earlier_nonce.phase = PaymentPhase::BidBroadcast;
+        earlier_nonce.bid_nonce_consumed = false;
         earlier_nonce.intent_deadline_timestamp = Some(200);
 
         state
@@ -1445,137 +1536,86 @@ mod tests {
                 .is_some()
         );
 
-        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::ProofReady;
-        state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::ProofReady;
+        let later_nonce = state.swaps.get_mut(SWAP).unwrap();
+        later_nonce.phase = PaymentPhase::ProofReady;
+        later_nonce.bid_nonce_consumed = true;
+        let earlier_nonce = state.swaps.get_mut(OTHER_SWAP).unwrap();
+        earlier_nonce.phase = PaymentPhase::ProofReady;
+        earlier_nonce.bid_nonce_consumed = true;
         state
             .ensure_shared_stage_turn(SWAP, SharedStage::EthereumSigner)
+            .unwrap();
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::PaymentConfirmed;
+        state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::EthereumSigner)
             .unwrap();
     }
 
     #[test]
-    fn fresh_bids_pause_only_while_a_shared_operation_is_irreversible() {
+    fn fresh_bids_pause_only_for_a_recovery_or_loss_halt() {
         let mut state = SolverState::new(&domain());
         let record = state.record_mut(SWAP).unwrap();
         record.phase = PaymentPhase::WitnessBuilt;
         assert!(state.ensure_new_bid_allowed().is_ok());
 
         state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::ProofRequested;
+        assert!(state.ensure_new_bid_allowed().is_ok());
+
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::PaymentPrepared;
         assert!(state.ensure_new_bid_allowed().is_err());
 
-        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::PaymentRelayed;
+        state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::ProofRequested;
+        state.swaps.get_mut(SWAP).unwrap().recovery_required = true;
+        assert!(state.ensure_new_bid_allowed().is_err());
+        state.swaps.get_mut(SWAP).unwrap().recovery_required = false;
         assert!(state.ensure_new_bid_allowed().is_ok());
     }
 
     #[test]
-    fn discovery_metadata_and_runner_lock_are_durable() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("solver.json");
-        {
-            let mut store = StateStore::open(&path, &domain()).unwrap();
-            store.state.observe_intent(SWAP, 100, TX, 1_000).unwrap();
-            store.state.last_scanned_intent_block = Some(100);
-            store.save().unwrap();
-        }
-        let store = StateStore::open(&path, &domain()).unwrap();
-        let record = store.state.record(SWAP).unwrap().unwrap();
-        assert_eq!(record.intent_created_block_number, Some(100));
-        assert_eq!(record.intent_created_block_hash.as_deref(), Some(TX));
-        assert_eq!(record.intent_created_timestamp, Some(1_000));
-        assert_eq!(store.state.last_scanned_intent_block, Some(100));
-        drop(store);
+    fn settled_records_require_complete_proof_metadata() {
+        let mut record = SwapRecord::default();
+        populate_bid(&mut record, 0);
+        record.phase = PaymentPhase::Settled;
+        record.award_anchor_block_number = Some(10);
+        record.award_anchor_block_hash = Some(TX.into());
+        record.award_confirmation_block = Some(12);
+        record.payment_txid = Some(TX.into());
+        record.payment_tx_metadata = Some("00".into());
+        record.payment_tx_blob = Some("00".into());
+        record.payment_out_proof = Some(out_proof());
+        record.payment_relay_tip = Some(1);
+        record.payment_height = Some(2);
+        record.proof_stdin_uri = Some("stdins/test".into());
+        record
+            .proof_submission_attempts
+            .push(ProofSubmissionAttempt {
+                requester_nonce: 1,
+                started_at: 1,
+                deadline: 2,
+                base_fee_wei: 0,
+                maximum_price_per_pgu_wei: 1,
+                may_have_request: true,
+                response_received: true,
+            });
+        record.proof_request_candidates.push(ProofRequestCandidate {
+            request_id: TX.into(),
+            requester_nonce: 1,
+            created_at: 1,
+            deadline: 2,
+            locally_rejected: false,
+        });
+        record.proof_request_id = Some(TX.into());
+        record.settlement_transaction_hash = Some(TX.into());
+        record.settlement_raw_transaction = Some("0x01".into());
+        record.settlement_nonce_consumed = true;
 
-        let guard = SolverInstanceGuard::acquire(&path).unwrap();
-        assert!(SolverInstanceGuard::acquire(&path).is_err());
-        drop(guard);
-        SolverInstanceGuard::acquire(&path).unwrap();
-    }
-
-    #[test]
-    fn version_four_state_is_migrated_without_losing_swaps() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("solver.json");
-        {
-            let mut store = StateStore::open(&path, &domain()).unwrap();
-            store.state.record_mut(SWAP).unwrap();
-            store.save().unwrap();
-        }
-        let mut encoded: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        encoded["version"] = serde_json::Value::from(4);
-        encoded
-            .as_object_mut()
-            .unwrap()
-            .remove("ethereum_signer_address");
-        encoded
-            .as_object_mut()
-            .unwrap()
-            .remove("trust_domain_sha256");
-        encoded
-            .as_object_mut()
-            .unwrap()
-            .remove("last_scanned_intent_block");
-        encoded.as_object_mut().unwrap().remove("bond_losses");
-        let record = encoded["swaps"][SWAP].as_object_mut().unwrap();
-        record.remove("intent_created_block_number");
-        record.remove("intent_created_block_hash");
-        record.remove("intent_created_timestamp");
-        record.remove("recovery_required");
-        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
-
-        let store = StateStore::open(&path, &domain()).unwrap();
-        assert_eq!(store.state.version, 8);
-        assert!(store.state.record(SWAP).unwrap().is_some());
-    }
-
-    #[test]
-    fn version_six_migration_preserves_and_rejects_a_wrong_trust_domain() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("solver.json");
-        StateStore::open(&path, &domain()).unwrap().save().unwrap();
-        let mut encoded: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        encoded["version"] = serde_json::Value::from(6);
-        encoded["trust_domain_sha256"] = serde_json::Value::from("ee".repeat(32));
-        encoded.as_object_mut().unwrap().remove("bond_losses");
-        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
-        assert!(StateStore::open(&path, &domain()).is_err());
-    }
-
-    #[test]
-    fn version_seven_loss_migrates_as_unacknowledged() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("solver.json");
-        {
-            let mut store = StateStore::open(&path, &domain()).unwrap();
-            let record = store.state.record_mut(SWAP).unwrap();
-            populate_bid(record, 0);
-            record.phase = PaymentPhase::Expired;
-            store
-                .state
-                .record_bond_loss(BondLoss {
-                    swap_id: SWAP.into(),
-                    reason: BondLossReason::SettlementDeadlineReached,
-                    evidence_block_number: 20,
-                    evidence_block_hash: TX.into(),
-                    evidence_transaction_hash: None,
-                    acknowledged_at_unix_seconds: None,
-                })
-                .unwrap();
-            store.save().unwrap();
-        }
-        let mut encoded: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        encoded["version"] = serde_json::Value::from(7);
-        encoded["bond_losses"][SWAP]
-            .as_object_mut()
-            .unwrap()
-            .remove("acknowledged_at_unix_seconds");
-        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
-
-        let store = StateStore::open(&path, &domain()).unwrap();
-        assert_eq!(store.state.version, 8);
-        assert_eq!(store.state.unacknowledged_bond_loss_count(), 1);
-        assert!(store.state.ensure_new_bid_allowed().is_err());
+        assert!(record.validate().is_err());
+        record.witness_path = Some("swap.witness".into());
+        record.witness_sha256 = Some("cc".repeat(32));
+        record.sdk_proof_path = Some("swap.proof".into());
+        record.evm_proof_path = Some("swap.evm-proof.hex".into());
+        record.validate().unwrap();
     }
 
     #[test]
@@ -1647,6 +1687,7 @@ mod tests {
 
         let record = store.state.record_mut(SWAP).unwrap();
         record.payment_tx_blob = Some("ccdd".into());
+        record.payment_out_proof = Some(out_proof());
         store.save().unwrap();
         store.state.record_mut(SWAP).unwrap().phase = PaymentPhase::PaymentRelayed;
         assert!(store.save().is_err());
@@ -1675,6 +1716,7 @@ mod tests {
         assert!(record.payment_txid.is_none());
         assert!(record.payment_tx_metadata.is_none());
         assert!(record.payment_tx_blob.is_none());
+        assert!(record.payment_out_proof.is_none());
     }
 
     #[test]
@@ -1694,24 +1736,6 @@ mod tests {
     }
 
     #[test]
-    fn operation_guards_reject_overlapping_wallet_and_prover_calls() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("solver.json");
-        let wallet = WalletOperationGuard::acquire(&path).unwrap();
-        assert!(WalletOperationGuard::acquire(&path).is_err());
-        drop(wallet);
-        WalletOperationGuard::acquire(&path).unwrap();
-
-        #[cfg(feature = "network-prover")]
-        {
-            let prover = ProverOperationGuard::acquire(&path).unwrap();
-            assert!(ProverOperationGuard::acquire(&path).is_err());
-            drop(prover);
-            ProverOperationGuard::acquire(&path).unwrap();
-        }
-    }
-
-    #[test]
     fn expired_records_cannot_hide_torn_transactions() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
@@ -1720,6 +1744,18 @@ mod tests {
         record.phase = PaymentPhase::Expired;
         record.bid_transaction_hash = Some(TX.into());
         assert!(store.save().is_err());
+    }
+
+    #[test]
+    fn expired_bid_records_can_retain_a_nonce_for_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        let record = store.state.record_mut(SWAP).unwrap();
+        populate_bid(record, 0);
+        record.bid_nonce_consumed = false;
+        record.phase = PaymentPhase::Expired;
+        store.save().unwrap();
     }
 
     #[test]
@@ -1885,6 +1921,23 @@ mod tests {
         store.state.acknowledge_bond_loss(OTHER_SWAP, 101).unwrap();
         assert_eq!(store.state.unacknowledged_bond_loss_count(), 0);
         assert!(store.state.ensure_new_bid_allowed().is_ok());
+    }
+
+    #[test]
+    fn oversized_save_preserves_the_last_recoverable_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        store.save().unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let record = store.state.record_mut(SWAP).unwrap();
+        record.intent_recipient_address = Some("x".repeat(MAX_STATE_FILE_BYTES));
+        let error = store.save().unwrap_err();
+        assert!(error.to_string().contains("16 MiB durable limit"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(store);
+        StateStore::open(&path, &domain()).unwrap();
     }
 
     #[test]

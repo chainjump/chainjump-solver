@@ -1,0 +1,82 @@
+# Solver operating assumptions
+
+This document is the design contract for the solver. The implementation should solve this operating
+model directly and should not add distributed, multi-tenant, or adversarial-local-host machinery
+unless the model is deliberately changed. If an assumption is false, stop the solver and change the
+design rather than adding a hidden fallback.
+
+These assumptions simplify deployment and coordination. They do not remove the requirement to
+recover safely from a process or machine being killed at any instruction or RPC-response boundary.
+
+## Adopted operating model
+
+| Assumption | Simplification it permits |
+| --- | --- |
+| One person owns and operates the solver. | There is no RBAC, approval workflow, multi-user API, tenant isolation, or defense against the owner. Configuration changes and incident acknowledgements are deliberate operator actions. |
+| Exactly one `chainjump-solver run` process runs on one machine. A service manager enforces this. | Coordination is process-local. There is no distributed lock, lease, leader election, fencing token, cluster membership, or failover replica. Network clients are constructed once and shared for the life of that process. |
+| Multiple swaps may be active concurrently inside that one process. | Independent waits remain async tasks. Each network client serializes its own calls, while the shared Ethereum signer, Monero wallet, paid prover requester, and durable state updates have the additional process-local ordering they require. Client locks are released before block, PoW, and proof polling sleeps. |
+| No second solver command, read-only or mutating, runs while `run` is active. The operator stops the service before invoking a diagnostic or recovery command. | The runner is the sole state owner during operation. No CLI path needs cross-process coordination with it. |
+| The program release, deployment, identities, state path, and artifact path remain unchanged while any swap is active. Configuration is read once at startup and edited only while the process is stopped; supported connectivity repairs must preserve each endpoint's trust role. | There is no hot reload, rolling deployment, or blue/green handoff. Drain all swaps before upgrading; state files written by another release are unsupported. |
+| A supervisor restarts the same release promptly after a process or machine failure. | Recovery resumes the durable state with the same identities and paths. The solver need not implement a second standby process, remote takeover, or operator-selected phase recovery. Chain time continues during the restart. |
+| State and artifacts are on one durable local filesystem with normal atomic-rename and `fsync` semantics. The OS, root user, solver account, installed binary, configuration, and local paths are trusted. | A local JSON state file is sufficient; no database, consensus log, network filesystem protocol, or defense against a malicious administrator is required. Atomic persistence and validation remain necessary for crashes, torn writes, disk faults, and operator mistakes. |
+| One state file belongs to one mainnet contract deployment and one set of identities. | There is no multi-network, multi-contract, multi-wallet, or multi-tenant abstraction inside one process. Run a separately configured installation only after the first instance is stopped and with completely separate state and keys. |
+| The Ethereum EOA, Monero wallet account, and SP1 requester are dedicated to this solver. | No other process sends Ethereum transactions, creates outgoing Monero transfers, or submits SP1 requests with those identities. The operator may add funds, but must not consume their nonce, wallet outputs, or requester nonce elsewhere while the solver is active. |
+| The independently operated Ethereum RPC providers never all stall on the same stale canonical tip at once; at least one provider continues following canonical mainnet. | An individually stalled provider may make provider agreement fail closed, but the solver does not need a separate wall-clock freshness oracle to detect a mutually stale provider set. |
+| Every configured primary and secondary Ethereum RPC is an operator-approved private, MEV-protected submission endpoint. Each keeps every initial and repeated `eth_sendRawTransaction` submission out of the public mempool and exposes it only through a protected builder/validator delivery path which does not permit copying or front-running before inclusion. | The solver may fan the same persisted transaction out to every configured provider without supporting public-mempool copying or front-running of its permissionless settlement call. MEV protection is an external service guarantee which configuration syntax cannot attest; there is no public-broadcast fallback in the supported deployment. |
+| Every persisted solver EVM transaction, using the configured fee caps, is included and reaches the configured confirmation depth within `ethereum.receipt_timeout_seconds`. | A receipt timeout is a recovery guard rather than an expected inclusion outcome. Exact-byte rebroadcast is sufficient; the solver does not need same-nonce fee replacement or an unbounded EVM inclusion model. |
+| Every awarded swap progresses through award confirmation and first Monero relay promptly, and its payment inclusion and qualifying Monero work complete within the time allocated by admission. Process or dependency recovery never delays the first relay into the `policy.minimum_seconds_before_payment` emergency cutoff. | The cutoff remains a final loss guard, but it is not part of the live deployment's normal or recovery timing path. The solver need not construct a second schedule for initiating XMR near the settlement deadline. |
+| With at most `policy.maximum_concurrent_swaps` active swaps, aggregate queueing and execution time in the short serialized Monero wallet preparation/relay and paid-proof submission stages fits within `policy.timing_safety_margin_seconds`. | Long Monero block waits and proof generation remain parallel. Only the short wallet and requester critical sections consume the common safety margin; EVM confirmation is budgeted separately for every configured concurrent swap. |
+| The configured SP1 proof network remains reachable; requester history and nonce reads remain available; paid attempts are initiated early enough to preserve the remaining EVM settlement budget; and at least one of the solver's three permitted attempts returns a locally valid proof within `policy.proof_latency_seconds`. Paying for two or three attempts is accepted policy. | There is no proof-network failover or late proof-purchase scenario. The solver can use a bounded replacement when no existing attempt can produce a timely proof, but it never needs an unbounded retry service or another proving backend. |
+| The configured Succinct RPC is trusted for canonical requester history, nonce/status data, quotes, and the auction authorization parameters it returns, including the domain, auctioneer, executor, verifier, and treasury. | Those authorization fields need strict shape and bound checks but no independent source or deployment-local pin. Downloaded proof bytes and public values are still verified locally before settlement. |
+| The Monero wallet is an authenticated local official `monero-wallet-rpc` for account zero and is used only to create outgoing solver payments. | Wallet RPC chooses inputs, change, and source addresses. There is no source-subaddress policy, incoming-payment workflow, wallet sharing, or concurrent manual wallet operation. |
+| One fully synchronized Monero daemon is trusted for canonical chain, block, transaction, and difficulty data. | There is no Monero quorum or fork voting. Remote relay daemons provide only admission-time height sanity signals and propagation of an already-signed transaction. A relay may deny new bidding but cannot supply trusted settlement data. |
+| The pinned protocol code, deployed contract, guest artifact, verifier route, and recorded deployment constants are correct for this release. | The solver binds and checks their identities but does not implement a second protocol, contract-version negotiation, or a generic plugin layer. |
+| The host clock is synchronized, persistent storage has monitored free space, and ETH/XMR/PROVE balances are maintained by the operator. | The solver may fail closed and alert instead of implementing clock consensus, automatic storage provisioning, treasury management, or fleet orchestration. |
+| Sending the stalled raw Monero transaction to every configured relay and making the complete witness available to the public Succinct prover network are accepted privacy tradeoffs. | Witness confidentiality is a solver submission policy, not a property enforced by the Chainjump protocol or settlement contract. The current solver may use public stdin and an open prover auction; changing to private stdin or a restricted prover set would be a solver-policy change, not a protocol correctness requirement. There is no relay anonymity layer, rotating privacy policy, or local proof cluster abstraction. |
+
+Trusting the operator does not mean accepting every configuration value. Unknown-field rejection,
+the state file's chain/contract/EVM-signer binding, financial limits, and cheap cross-field
+validation remain useful protection against ordinary mistakes.
+
+## Boundaries that remain untrusted or fallible
+
+The single-owner model does not make inputs trustworthy unless the table above explicitly says so.
+Individual Ethereum RPC providers, Monero relays, exchange APIs, intent creators, and ordinary
+network transport may return errors, stale data, malformed data, or inconsistent data. The current
+design either cross-checks them, verifies their output locally, or stops new exposure. The aggregate
+deployment liveness and timing bounds above still hold despite individual failures: the entire
+Ethereum provider set does not stall, EVM transactions confirm within their receipt timeout, short
+shared stages fit the safety margin, and one proof completes within the proof budget. The configured
+Ethereum submission services are additionally trusted to preserve the explicit pre-inclusion
+privacy guarantee above even though their read results remain fallible. Succinct RPC
+metadata has the explicit trust grant above, but every proof and its public values remain untrusted
+and are verified locally. Failure of a dependency must not cancel an already committed swap merely
+because that dependency is temporarily unavailable.
+
+The following are requirements, not assumptions that may be simplified away:
+
+- the machine may die after an external side effect but before receiving or persisting its response;
+- several swaps may be active while one waits tens of minutes for qualifying Monero PoW;
+- individual RPC calls may fail or time out, provided the aggregate deployment timing bounds above
+  remain satisfied;
+- signed transaction bytes, nonces, payment txids, proof requests, and phase transitions must remain
+  recoverable and idempotent;
+- chain reorganization and deadline checks still matter; and
+- remote intent and RPC data must remain strictly parsed and bounded.
+
+## Choices deliberately retained
+
+- The mutating phase commands and `chainjump-prover` remain as stopped-service diagnostic tools.
+  Removing them would make the runner the only state-transition entry point, but is not required for
+  the one-process operating model.
+- Ethereum RPCs remain independently fallible. If the operator later runs and trusts one fully
+  validated execution/consensus node, a separate design decision could remove multi-provider
+  agreement, skew, and broadcast fanout. One-person operation alone does not justify that change.
+
+## Assumptions we explicitly do not make
+
+The design must not assume only one active swap, graceful shutdown, zero-latency transaction
+inclusion, truthful relay daemons, unlimited disk or balances, or that a short restart erases
+ambiguity around an external call. The adopted aggregate provider, inclusion, shared-stage, and SP1
+timing bounds are deployment liveness assumptions only; remote contents remain untrusted and are
+cross-checked or verified locally.

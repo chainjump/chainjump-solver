@@ -4,38 +4,32 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    str::FromStr as _,
     time::Duration,
 };
 
+use alloy::{primitives::Address, signers::local::PrivateKeySigner};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
-use crate::{
-    CHAINJUMP_ELF_SHA256, CHAINJUMP_PROGRAM_VKEY, CHAINJUMP_PROTOCOL_REVISION,
-    ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
-    monero::{AddressKind, validate_mainnet_address},
-};
+use crate::{ETHEREUM_BLOCK_SECONDS, ETHEREUM_CHAIN_ID, MONERO_BLOCK_SECONDS};
 
 const PICONERO_PER_XMR: u64 = 1_000_000_000_000;
 const MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS: u64 = 60;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
 /// SP1 represents one PROVE token with 18 decimal base units.
 pub const PROVE_WEI_PER_PROVE: u128 = 1_000_000_000_000_000_000;
 /// Operator-facing proof prices are quoted per one billion PGU.
 pub const PGU_PER_PROOF_PRICE_UNIT: u128 = 1_000_000_000;
 
-/// Static identities and recovery-critical policy which may never change while
-/// durable solver state exists. RPC endpoints and bid-exposure caps are omitted
-/// so operators can repair connectivity and tighten admission policy without
-/// rewriting recovery history.
+/// EVM identity tuple to which one durable state file belongs.
 #[derive(Clone, Debug)]
 pub struct StateDomain {
     pub chain_id: u64,
     pub contract_address: String,
     pub ethereum_signer_address: String,
-    pub trust_domain_sha256: String,
 }
 
 /// Top-level configuration. Unknown fields are rejected to prevent typo-driven
@@ -55,25 +49,20 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EthereumConfig {
-    /// Primary endpoint used for nonce reads and raw transaction broadcast.
+    /// Primary endpoint. Signed transactions are offered to this endpoint and
+    /// every secondary endpoint. The operating model requires every one to be
+    /// a private, MEV-protected submission service with no public fallback.
     pub rpc_url: Url,
     /// Independent read endpoints which must agree with the primary before
-    /// the solver trusts contract state or canonical block identities.
+    /// the solver trusts contract state or canonical block identities. They
+    /// also receive every raw transaction and must preserve the same private
+    /// submission guarantee as the primary.
     pub secondary_rpc_urls: Vec<Url>,
     pub maximum_provider_block_skew: u64,
-    pub chain_id: u64,
     pub contract_address: String,
     pub contract_code_keccak: String,
-    pub expected_bond_bps: u32,
-    pub expected_auction_seconds: u32,
-    pub expected_minimum_settlement_window_seconds: u32,
-    pub expected_maximum_settlement_window_seconds: u32,
     pub signer_key_file: PathBuf,
-    /// Address derived from `signer_key_file`. Requiring both prevents a
-    /// replaced key file from silently creating a new signer domain.
-    pub expected_signer_address: String,
     pub confirmations: u64,
-    pub expected_block_seconds: u64,
     pub bid_gas_limit: u64,
     pub settle_gas_limit: u64,
     pub max_fee_per_gas_wei: u128,
@@ -85,8 +74,8 @@ pub struct EthereumConfig {
 }
 
 /// Public market data and exact autonomous-bid formula policy. Endpoints,
-/// markets, 80/20 provider weights, the one-hour TWAP window, and its 10%
-/// guard remain fixed in code.
+/// markets, 80/20 provider weights, the one-hour TWAP window, its 10% local
+/// guards, and the 2% cross-provider ratio guard remain fixed in code.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {
@@ -123,30 +112,25 @@ impl PricingConfig {
     }
 }
 
-/// Monero daemon quorum and wallet configuration.
+/// Monero daemon and wallet configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoneroConfig {
-    /// The first endpoint is the fully synced primary used for block and
-    /// transaction bodies. All endpoints vote on tips and block identities.
-    pub daemon_urls: Vec<Url>,
-    /// Untrusted propagation-only nodes. These never contribute chain data or
-    /// quorum votes and receive only an already-relayed raw transaction.
+    /// Fully synced trusted daemon used for all chain data.
+    pub daemon_url: Url,
+    /// Untrusted propagation-only nodes. These never contribute chain data and
+    /// receive only an already-relayed raw transaction. Their reported heights
+    /// are admission-only sanity signals for new bids.
     pub rebroadcast_daemon_urls: Vec<Url>,
-    pub minimum_daemon_responses: usize,
+    /// Maximum admission-only tip difference between the trusted daemon and a
+    /// remote relay daemon.
     pub maximum_tip_skew_blocks: u64,
     pub wallet_rpc_url: Url,
     pub wallet_rpc_username: Option<String>,
     pub wallet_rpc_password_file: Option<PathBuf>,
-    pub account_index: u32,
-    /// Primary address returned by the configured wallet for `account_index`.
-    pub expected_primary_address: String,
-    #[serde(default)]
-    pub subaddress_indices: Vec<u32>,
     pub transfer_priority: u32,
     /// Exact decimal XMR held in addition to each payment amount for fees.
     pub fee_reserve_xmr: String,
-    pub expected_block_seconds: u64,
     pub payment_poll_seconds: u64,
 }
 
@@ -155,6 +139,9 @@ pub struct MoneroConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
+    /// Hard cap on admitting uncommitted work. Every existing commitment gets
+    /// a recovery worker even if the operator later lowers this value.
+    pub maximum_concurrent_swaps: usize,
     /// Whole-XMR maximum payment exposure for one bid.
     pub maximum_xmr: u64,
     pub maximum_bond_wei: u128,
@@ -163,10 +150,11 @@ pub struct PolicyConfig {
     pub estimated_evm_cost_wei: u128,
     pub maximum_min_height_lag_blocks: u64,
     /// Minimum user-selected interval from auction close to settlement deadline.
-    /// Validation enforces the solver's absolute two-hour safety floor.
+    /// Validation derives its lower bound from the configured concurrency and
+    /// timing budgets.
     pub minimum_settlement_window_seconds: u64,
     /// Maximum accepted intent difficulty as an integer multiple of the
-    /// quorum-backed current Monero network difficulty.
+    /// trusted daemon's current Monero network difficulty.
     pub maximum_difficulty_multiplier: u128,
     /// Required chance, in parts per million, of seeing a qualifying block
     /// within the usable link/time budget under the honest-chain model.
@@ -178,10 +166,10 @@ pub struct PolicyConfig {
     /// serialized EVM transaction.
     pub evm_submission_seconds: u64,
     pub timing_safety_margin_seconds: u64,
-    /// Admission-only processing duration assigned to each unresolved swap.
-    /// It never cancels or gates committed recovery.
-    pub per_swap_processing_seconds: u64,
-    pub allow_contract_bidder: bool,
+    /// Minimum EVM time remaining before preparing XMR or initiating its first
+    /// relay attempt. Once relay may have started, recovery uses only the
+    /// actual protocol deadline.
+    pub minimum_seconds_before_payment: u64,
 }
 
 impl MoneroConfig {
@@ -206,11 +194,7 @@ impl PolicyConfig {
 pub struct ProofConfig {
     pub elf_path: PathBuf,
     pub requester_key_file: PathBuf,
-    /// Address derived from `requester_key_file` and used for paid requests.
-    pub expected_requester_address: String,
     pub network_rpc_url: Url,
-    pub cycle_limit: u64,
-    pub pgu_limit: u64,
     pub request_timeout_seconds: u64,
     pub auction_timeout_seconds: u64,
     pub minimum_auction_period_seconds: u64,
@@ -250,6 +234,17 @@ impl ProofConfig {
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     pub state_file: PathBuf,
+    /// Admission threshold for files in the runner's artifact directory, in
+    /// whole mebibytes. Existing recovery continues above the threshold.
+    pub maximum_artifact_storage_mib: u64,
+}
+
+impl StorageConfig {
+    pub fn maximum_artifact_storage_bytes(&self) -> Result<u64> {
+        self.maximum_artifact_storage_mib
+            .checked_mul(BYTES_PER_MIB)
+            .context("maximum artifact storage overflows bytes")
+    }
 }
 
 impl Config {
@@ -289,10 +284,6 @@ impl Config {
             "maximum Ethereum provider block skew must be within 1..=4"
         );
         ensure!(
-            self.ethereum.chain_id == 1,
-            "production solver supports Ethereum mainnet only"
-        );
-        ensure!(
             is_prefixed_address(&self.ethereum.contract_address),
             "settlement contract must be a nonzero 0x-prefixed address"
         );
@@ -301,45 +292,8 @@ impl Config {
             "contract code Keccak must be a 0x-prefixed bytes32 value"
         );
         ensure!(
-            is_prefixed_address(&self.ethereum.expected_signer_address),
-            "expected Ethereum signer must be a nonzero 0x-prefixed address"
-        );
-        ensure!(
-            self.ethereum.expected_bond_bps != 0,
-            "expected bond rate must be nonzero"
-        );
-        ensure!(
-            self.ethereum.expected_auction_seconds != 0,
-            "expected auction duration must be nonzero"
-        );
-        ensure!(
-            self.ethereum.expected_minimum_settlement_window_seconds != 0
-                && self.ethereum.expected_minimum_settlement_window_seconds
-                    <= self.ethereum.expected_maximum_settlement_window_seconds,
-            "expected settlement window bounds are invalid"
-        );
-        ensure!(
-            self.policy.minimum_settlement_window_seconds
-                >= crate::MINIMUM_SAFE_SETTLEMENT_WINDOW_SECONDS,
-            "minimum settlement window must be at least two hours (7200 seconds)"
-        );
-        ensure!(
-            self.policy.minimum_settlement_window_seconds
-                >= u64::from(self.ethereum.expected_minimum_settlement_window_seconds),
-            "solver minimum settlement window must not be below the expected contract minimum"
-        );
-        ensure!(
-            self.policy.minimum_settlement_window_seconds
-                <= u64::from(self.ethereum.expected_maximum_settlement_window_seconds),
-            "expected contract maximum settlement window must permit the configured solver minimum"
-        );
-        ensure!(
             self.ethereum.confirmations >= 3,
             "production Ethereum confirmation depth must be at least 3 blocks"
-        );
-        ensure!(
-            self.ethereum.expected_block_seconds >= 12,
-            "Ethereum timing must not assume blocks faster than the 12-second mainnet slot"
         );
         ensure!(
             self.ethereum.bid_gas_limit >= 150_000,
@@ -376,41 +330,17 @@ impl Config {
         let expected_confirmation_seconds = self
             .ethereum
             .confirmations
-            .checked_mul(self.ethereum.expected_block_seconds)
+            .checked_mul(ETHEREUM_BLOCK_SECONDS)
             .context("Ethereum confirmation timing overflow")?;
         ensure!(
             self.ethereum.receipt_timeout_seconds >= expected_confirmation_seconds,
             "Ethereum receipt timeout must cover the configured confirmation depth"
         );
 
+        validate_sensitive_rpc_url(&self.monero.daemon_url, "trusted Monero daemon RPC")?;
         ensure!(
-            !self.monero.daemon_urls.is_empty(),
-            "at least one Monero daemon is required"
-        );
-        ensure!(
-            self.monero.minimum_daemon_responses >= 2,
-            "at least two independent Monero daemon responses are required"
-        );
-        ensure!(
-            self.monero.minimum_daemon_responses <= self.monero.daemon_urls.len(),
-            "minimum Monero responses exceeds configured endpoint count"
-        );
-        for url in &self.monero.daemon_urls {
-            validate_sensitive_rpc_url(url, "Monero daemon RPC")?;
-        }
-        let distinct_daemons: HashSet<_> = self.monero.daemon_urls.iter().collect();
-        ensure!(
-            distinct_daemons.len() == self.monero.daemon_urls.len(),
-            "Monero daemon URLs must be distinct"
-        );
-        ensure_distinct_hosts(self.monero.daemon_urls.iter(), "Monero quorum daemons")?;
-        ensure!(
-            self.monero.maximum_tip_skew_blocks <= 3,
-            "Monero quorum tip skew must be at most three blocks"
-        );
-        ensure!(
-            !self.monero.rebroadcast_daemon_urls.is_empty(),
-            "at least one remote Monero rebroadcast daemon is required"
+            self.monero.rebroadcast_daemon_urls.len() >= 2,
+            "at least two remote Monero relay daemons are required"
         );
         for url in &self.monero.rebroadcast_daemon_urls {
             ensure!(
@@ -426,9 +356,7 @@ impl Config {
             "Monero rebroadcast daemon URLs must be distinct"
         );
         ensure_distinct_hosts(
-            self.monero
-                .daemon_urls
-                .iter()
+            std::iter::once(&self.monero.daemon_url)
                 .chain(self.monero.rebroadcast_daemon_urls.iter()),
             "trusted and propagation-only Monero daemons",
         )?;
@@ -436,22 +364,17 @@ impl Config {
             self.monero
                 .rebroadcast_daemon_urls
                 .iter()
-                .all(|url| !distinct_daemons.contains(url)),
-            "Monero rebroadcast daemons must be separate from trusted quorum daemons"
+                .all(|url| url != &self.monero.daemon_url),
+            "Monero rebroadcast daemons must be separate from the trusted daemon"
+        );
+        ensure!(
+            (1..=3).contains(&self.monero.maximum_tip_skew_blocks),
+            "Monero remote-daemon tip skew must be within 1..=3 blocks"
         );
         validate_sensitive_rpc_url(&self.monero.wallet_rpc_url, "Monero wallet RPC")?;
         ensure!(
             url_is_loopback(&self.monero.wallet_rpc_url)?,
             "Monero wallet RPC must run on a loopback address"
-        );
-        ensure!(
-            self.monero.account_index == 0,
-            "production solver requires Monero account_index 0"
-        );
-        ensure!(
-            validate_mainnet_address(&self.monero.expected_primary_address)?
-                == AddressKind::Standard,
-            "expected Monero wallet primary address must be a mainnet standard address"
         );
         let username = self
             .monero
@@ -469,10 +392,6 @@ impl Config {
         ensure!(
             self.monero.wallet_rpc_password_file.is_some(),
             "authenticated Monero wallet RPC password file is required"
-        );
-        ensure!(
-            self.monero.expected_block_seconds >= 120,
-            "Monero timing must not assume blocks faster than the 120-second mainnet target"
         );
         ensure!(
             (1..=60).contains(&self.monero.payment_poll_seconds),
@@ -494,12 +413,11 @@ impl Config {
             "Monero transfer priority must be within 0..=4"
         );
         self.monero.fee_reserve_atomic()?;
-        let distinct_subaddresses: HashSet<_> = self.monero.subaddress_indices.iter().collect();
-        ensure!(
-            distinct_subaddresses.len() == self.monero.subaddress_indices.len(),
-            "Monero subaddress indices must be distinct"
-        );
 
+        ensure!(
+            (1..=256).contains(&self.policy.maximum_concurrent_swaps),
+            "maximum concurrent swaps must be within 1..=256"
+        );
         ensure!(
             self.policy.maximum_xmr != 0,
             "maximum XMR amount must be nonzero"
@@ -534,34 +452,29 @@ impl Config {
             "EVM submission reserve must cover the full receipt timeout"
         );
         ensure!(
-            self.policy.timing_safety_margin_seconds >= self.monero.expected_block_seconds,
-            "timing safety margin must reserve at least one expected Monero block"
+            self.policy.timing_safety_margin_seconds >= MONERO_BLOCK_SECONDS,
+            "timing safety margin must reserve at least one Monero target block interval"
         );
-        let payment_propagation_reserve = self
-            .monero
-            .expected_block_seconds
-            .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
-            .context("Monero payment propagation reserve overflow")?;
-        let minimum_per_swap_processing = payment_propagation_reserve
-            .checked_add(self.policy.proof_latency_seconds)
-            .and_then(|value| value.checked_add(self.policy.evm_submission_seconds))
-            .and_then(|value| value.checked_add(self.policy.timing_safety_margin_seconds))
-            .context("minimum per-swap processing duration overflow")?;
         ensure!(
-            self.policy.per_swap_processing_seconds >= minimum_per_swap_processing,
-            "per-swap processing duration must cover delayed Monero repropagation and inclusion, proof, EVM, and safety reserves"
+            self.policy.minimum_seconds_before_payment != 0,
+            "minimum time before payment must be nonzero"
+        );
+        let payment_start_reserve = self
+            .ethereum
+            .receipt_timeout_seconds
+            .checked_add(self.policy.minimum_seconds_before_payment)
+            .context("award and payment-start reserve overflow")?;
+        ensure!(
+            payment_start_reserve <= self.policy.minimum_settlement_window_seconds,
+            "award finality and minimum time before payment exceed the solver's minimum accepted settlement window"
+        );
+        let concurrent_settlement_reserve = self.concurrent_settlement_reserve_seconds()?;
+        ensure!(
+            concurrent_settlement_reserve <= self.policy.minimum_settlement_window_seconds,
+            "minimum settlement window must cover award finality, Monero propagation, one concurrent proof path, serialized EVM confirmations, and the safety margin"
         );
 
         validate_sensitive_rpc_url(&self.proof.network_rpc_url, "SP1 network RPC")?;
-        ensure!(
-            is_prefixed_address(&self.proof.expected_requester_address),
-            "expected SP1 requester must be a nonzero 0x-prefixed address"
-        );
-        ensure!(
-            self.proof.cycle_limit != 0,
-            "proof cycle limit must be nonzero"
-        );
-        ensure!(self.proof.pgu_limit != 0, "proof PGU limit must be nonzero");
         ensure!(
             self.proof.request_timeout_seconds >= 60,
             "proof request timeout must be at least one minute"
@@ -582,14 +495,17 @@ impl Config {
             self.proof.minimum_auction_period_seconds <= self.proof.auction_timeout_seconds,
             "minimum proof auction period must fit within the auction timeout"
         );
-        let proof_request_and_local_overhead = self
+        let all_proof_attempts = self
             .proof
             .request_timeout_seconds
+            .checked_mul(crate::MAX_PROOF_REQUEST_ATTEMPTS as u64)
+            .context("proof attempt time reserve overflow")?;
+        let proof_request_and_local_overhead = all_proof_attempts
             .checked_add(MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS)
             .context("proof request and local-overhead reserve overflow")?;
         ensure!(
             proof_request_and_local_overhead <= self.policy.proof_latency_seconds,
-            "paid proof request timeout must leave at least one minute of the proof latency for local steps"
+            "three paid proof request windows must leave at least one minute of the proof latency for local steps"
         );
         ensure!(
             (1..=600).contains(&self.proof.maximum_market_price_age_seconds),
@@ -613,83 +529,54 @@ impl Config {
             !self.storage.state_file.as_os_str().is_empty(),
             "state file path must not be empty"
         );
+        ensure!(
+            self.storage.state_file.file_name().is_some(),
+            "state file path must name a file"
+        );
+        ensure!(
+            self.storage.maximum_artifact_storage_mib != 0,
+            "maximum artifact storage must be nonzero"
+        );
+        self.storage.maximum_artifact_storage_bytes()?;
         Ok(())
     }
 
-    /// Construct the immutable state binding. Any change here makes an
-    /// existing state refuse to open instead of silently changing the wallet,
-    /// signer, prover, or reviewed program used to recover committed swaps.
-    pub fn state_domain(&self) -> StateDomain {
-        let contract_address = self.ethereum.contract_address.to_ascii_lowercase();
-        let ethereum_signer_address = self.ethereum.expected_signer_address.to_ascii_lowercase();
-        let requester_address = self.proof.expected_requester_address.to_ascii_lowercase();
-        let subaddresses = self
-            .monero
-            .subaddress_indices
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let maximum_price_per_pgu_wei = self
-            .proof
-            .maximum_price_per_pgu_wei()
-            .expect("state-domain configuration must already be validated");
-        let maximum_total_cost_wei = self
-            .proof
-            .maximum_total_cost_wei()
-            .expect("state-domain configuration must already be validated");
-        let binding = format!(
-            concat!(
-                "chainjump-solver-trust-domain-v1\n",
-                "chain_id={}\n",
-                "contract_address={}\n",
-                "contract_code_keccak={}\n",
-                "ethereum_confirmations={}\n",
-                "ethereum_signer={}\n",
-                "monero_wallet_primary={}\n",
-                "monero_account_index={}\n",
-                "monero_subaddresses={}\n",
-                "proof_requester={}\n",
-                "proof_cycle_limit={}\n",
-                "proof_pgu_limit={}\n",
-                "proof_request_timeout_seconds={}\n",
-                "proof_auction_timeout_seconds={}\n",
-                "proof_minimum_auction_period_seconds={}\n",
-                "proof_maximum_price_per_pgu_wei={}\n",
-                "proof_maximum_total_cost_wei={}\n",
-                "protocol_revision={}\n",
-                "elf_sha256={}\n",
-                "program_vkey={}\n",
-                "groth16_selector={}\n",
-                "sp1_gateway={}\n"
-            ),
-            self.ethereum.chain_id,
-            contract_address,
-            self.ethereum.contract_code_keccak.to_ascii_lowercase(),
-            self.ethereum.confirmations,
-            ethereum_signer_address,
-            self.monero.expected_primary_address,
-            self.monero.account_index,
-            subaddresses,
-            requester_address,
-            self.proof.cycle_limit,
-            self.proof.pgu_limit,
-            self.proof.request_timeout_seconds,
-            self.proof.auction_timeout_seconds,
-            self.proof.minimum_auction_period_seconds,
-            maximum_price_per_pgu_wei,
-            maximum_total_cost_wei,
-            CHAINJUMP_PROTOCOL_REVISION,
-            CHAINJUMP_ELF_SHA256,
-            CHAINJUMP_PROGRAM_VKEY.to_ascii_lowercase(),
-            hex::encode(SP1_GROTH16_SELECTOR),
-            ETHEREUM_SP1_GATEWAY.to_ascii_lowercase(),
-        );
+    /// Conservative post-auction reserve for the configured concurrency. Long
+    /// Monero and proof waits run in parallel; only EVM transactions consume a
+    /// full receipt-confirmation budget for every admitted swap. The common
+    /// safety margin covers the short serialized wallet and proof-submission
+    /// calls.
+    pub(crate) fn concurrent_settlement_reserve_seconds(&self) -> Result<u64> {
+        let payment_propagation = MONERO_BLOCK_SECONDS
+            .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
+            .context("Monero payment propagation reserve overflow")?;
+        let concurrent_swaps = u64::try_from(self.policy.maximum_concurrent_swaps)
+            .context("maximum concurrent swaps does not fit the timing domain")?;
+        let serialized_evm = self
+            .policy
+            .evm_submission_seconds
+            .checked_mul(concurrent_swaps)
+            .context("serialized EVM confirmation reserve overflow")?;
+        self.ethereum
+            .receipt_timeout_seconds
+            .checked_add(payment_propagation)
+            .and_then(|value| value.checked_add(self.policy.proof_latency_seconds))
+            .and_then(|value| value.checked_add(self.policy.timing_safety_margin_seconds))
+            .and_then(|value| value.checked_add(serialized_evm))
+            .context("concurrent settlement timing reserve overflow")
+    }
+
+    /// Bind durable state directly to the configured deployment and the
+    /// address derived from the actual signer key.
+    pub fn state_domain(&self) -> Result<StateDomain> {
+        Ok(self.state_domain_for_signer(self.ethereum.signer_address()?))
+    }
+
+    pub(crate) fn state_domain_for_signer(&self, signer: Address) -> StateDomain {
         StateDomain {
-            chain_id: self.ethereum.chain_id,
-            contract_address,
-            ethereum_signer_address,
-            trust_domain_sha256: hex::encode(Sha256::digest(binding.as_bytes())),
+            chain_id: ETHEREUM_CHAIN_ID,
+            contract_address: self.ethereum.contract_address.to_ascii_lowercase(),
+            ethereum_signer_address: format!("{signer:#x}"),
         }
     }
 
@@ -705,6 +592,17 @@ impl Config {
 
     pub const fn receipt_timeout(&self) -> Duration {
         Duration::from_secs(self.ethereum.receipt_timeout_seconds)
+    }
+}
+
+impl EthereumConfig {
+    pub(crate) fn load_signer(&self) -> Result<PrivateKeySigner> {
+        let key = read_secret_file(&self.signer_key_file)?;
+        PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")
+    }
+
+    pub fn signer_address(&self) -> Result<Address> {
+        Ok(self.load_signer()?.address())
     }
 }
 
@@ -937,6 +835,7 @@ mod tests {
         Config, PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE, format_xmr, parse_xmr_amount,
         read_secret_file,
     };
+    use crate::{ETHEREUM_BLOCK_SECONDS, MONERO_BLOCK_SECONDS};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
     fn valid_config() -> Config {
@@ -945,7 +844,19 @@ mod tests {
 
     #[test]
     fn checked_example_is_valid() {
-        valid_config().validate().unwrap();
+        let config = valid_config();
+        config.validate().unwrap();
+        assert_eq!(config.policy.maximum_concurrent_swaps, 3);
+        assert_eq!(
+            config.concurrent_settlement_reserve_seconds().unwrap(),
+            3_300
+        );
+        assert_eq!(config.policy.minimum_seconds_before_payment, 600);
+        assert_eq!(config.storage.maximum_artifact_storage_mib, 1024);
+        assert_eq!(
+            config.storage.maximum_artifact_storage_bytes().unwrap(),
+            1024 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -959,7 +870,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.monero.daemon_urls[0] = "http://192.0.2.1:18081".parse().unwrap();
+        config.monero.daemon_url = "http://192.0.2.1:18081".parse().unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -979,17 +890,10 @@ mod tests {
     fn permits_cleartext_only_for_loopback_rpcs() {
         let mut config = valid_config();
         config.ethereum.rpc_url = "http://127.0.0.1:8545".parse().unwrap();
-        config.monero.daemon_urls[0] = "http://127.0.0.1:18081".parse().unwrap();
+        config.monero.daemon_url = "http://127.0.0.1:18081".parse().unwrap();
         config.monero.wallet_rpc_url = "http://localhost:18084".parse().unwrap();
         config.proof.network_rpc_url = "http://[::1]:50051".parse().unwrap();
         config.validate().unwrap();
-    }
-
-    #[test]
-    fn rejects_single_daemon_policy() {
-        let mut config = valid_config();
-        config.monero.minimum_daemon_responses = 1;
-        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -999,15 +903,11 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.ethereum.expected_block_seconds = 11;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.monero.expected_block_seconds = 119;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
         config.monero.maximum_tip_skew_blocks = 4;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.maximum_tip_skew_blocks = 0;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -1015,7 +915,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.timing_safety_margin_seconds = config.monero.expected_block_seconds - 1;
+        config.policy.timing_safety_margin_seconds = MONERO_BLOCK_SECONDS - 1;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -1023,8 +923,11 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.minimum_settlement_window_seconds = 7_199;
+        let concurrent_reserve = config.concurrent_settlement_reserve_seconds().unwrap();
+        config.policy.minimum_settlement_window_seconds = concurrent_reserve - 1;
         assert!(config.validate().is_err());
+        config.policy.minimum_settlement_window_seconds = concurrent_reserve;
+        config.validate().unwrap();
 
         let mut config = valid_config();
         config.policy.maximum_difficulty_multiplier = 0;
@@ -1059,28 +962,19 @@ mod tests {
     #[test]
     fn rejects_duplicate_daemons_and_underreserved_timing() {
         let mut config = valid_config();
-        config.monero.daemon_urls[1] = config.monero.daemon_urls[0].clone();
+        config.monero.rebroadcast_daemon_urls[0] = config.monero.daemon_url.clone();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.monero.daemon_urls[1] = "https://monero-a.example.invalid/another-path"
-            .parse()
-            .unwrap();
+        config.monero.rebroadcast_daemon_urls[0] =
+            "https://monero-trusted.example.invalid/propagation"
+                .parse()
+                .unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.monero.daemon_urls[0] = "http://127.0.0.1:18081".parse().unwrap();
-        config.monero.daemon_urls[1] = "http://localhost:18082".parse().unwrap();
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.monero.rebroadcast_daemon_urls[0] = config.monero.daemon_urls[0].clone();
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.monero.rebroadcast_daemon_urls[0] = "https://monero-a.example.invalid/propagation"
-            .parse()
-            .unwrap();
+        config.monero.daemon_url = "http://127.0.0.1:18081".parse().unwrap();
+        config.monero.rebroadcast_daemon_urls[0] = "http://localhost:18082".parse().unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -1094,23 +988,21 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.per_swap_processing_seconds = 1;
+        config.monero.rebroadcast_daemon_urls.truncate(1);
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        let exact_payment_reserve = config.monero.expected_block_seconds
-            * crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS
-            + config.policy.proof_latency_seconds
-            + config.policy.evm_submission_seconds
-            + config.policy.timing_safety_margin_seconds;
-        config.policy.per_swap_processing_seconds = exact_payment_reserve - 1;
+        config.policy.minimum_seconds_before_payment = 0;
         assert!(config.validate().is_err());
-        config.policy.per_swap_processing_seconds = exact_payment_reserve;
-        config.validate().unwrap();
+
+        let mut config = valid_config();
+        config.policy.minimum_seconds_before_payment =
+            config.policy.minimum_settlement_window_seconds;
+        assert!(config.validate().is_err());
     }
 
     #[test]
-    fn wallet_rpc_is_local_authenticated_and_identity_bound() {
+    fn wallet_rpc_is_local_and_authenticated() {
         let mut config = valid_config();
         config.monero.wallet_rpc_url = "https://wallet.example.invalid".parse().unwrap();
         assert!(config.validate().is_err());
@@ -1119,33 +1011,13 @@ mod tests {
         config.monero.wallet_rpc_username = None;
         config.monero.wallet_rpc_password_file = None;
         assert!(config.validate().is_err());
-
-        let config = valid_config();
-        let baseline = config.state_domain().trust_domain_sha256;
-        let mut changed = config.clone();
-        changed.monero.expected_primary_address =
-            "49dM7VAgZJZdZzVjHbdVtoWAWStdL1Z4sZ9q8eg92S3vTAV9sK4U4W5PNKFi9oTAMU1aHhFY7xseZBTNYpA65fAg7o6J1pV".to_owned();
-        assert_ne!(baseline, changed.state_domain().trust_domain_sha256);
-
-        let mut changed = config;
-        changed.proof.expected_requester_address =
-            "0x4444444444444444444444444444444444444444".to_owned();
-        assert_ne!(baseline, changed.state_domain().trust_domain_sha256);
     }
 
     #[test]
-    fn configured_settlement_floor_must_fit_safe_contract_bounds() {
-        let mut config = valid_config();
-        config.ethereum.expected_maximum_settlement_window_seconds = 7_199;
-        assert!(config.validate().is_err());
-
+    fn settlement_floor_may_exceed_the_derived_minimum() {
         let mut config = valid_config();
         config.policy.minimum_settlement_window_seconds = 7_201;
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.ethereum.expected_minimum_settlement_window_seconds = 7_201;
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
     }
 
     #[test]
@@ -1159,7 +1031,7 @@ mod tests {
     fn rejects_receipt_timeout_shorter_than_confirmation_depth() {
         let mut config = valid_config();
         config.ethereum.receipt_timeout_seconds =
-            config.ethereum.confirmations * config.ethereum.expected_block_seconds - 1;
+            config.ethereum.confirmations * ETHEREUM_BLOCK_SECONDS - 1;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -1169,6 +1041,26 @@ mod tests {
 
     #[test]
     fn rejects_zero_financial_exposure_caps() {
+        let mut config = valid_config();
+        config.storage.maximum_artifact_storage_mib = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.storage.maximum_artifact_storage_mib = u64::MAX;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.storage.state_file = "/".into();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.maximum_concurrent_swaps = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.policy.maximum_concurrent_swaps = 257;
+        assert!(config.validate().is_err());
+
         let mut config = valid_config();
         config.policy.maximum_bond_wei = 0;
         assert!(config.validate().is_err());
@@ -1244,8 +1136,8 @@ mod tests {
     #[test]
     fn proof_values_use_whole_prove_operator_units() {
         let config = valid_config();
-        assert_eq!(config.policy.proof_latency_seconds, 300);
-        assert_eq!(config.proof.request_timeout_seconds, 240);
+        assert_eq!(config.policy.proof_latency_seconds, 1_860);
+        assert_eq!(config.proof.request_timeout_seconds, 600);
         assert_eq!(
             config.proof.maximum_price_per_pgu_wei().unwrap(),
             1_000_000_000

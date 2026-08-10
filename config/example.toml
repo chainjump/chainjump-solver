@@ -1,46 +1,32 @@
 [ethereum]
+# Every listed endpoint must provide private, MEV-protected eth_sendRawTransaction
+# submission with no public-mempool fallback, including exact-byte retries.
 rpc_url = "https://ethereum.example.invalid"
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 maximum_provider_block_skew = 2
-chain_id = 1
 contract_address = "0x1111111111111111111111111111111111111111"
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
-expected_bond_bps = 1000
-expected_auction_seconds = 60
-expected_minimum_settlement_window_seconds = 600
-expected_maximum_settlement_window_seconds = 7200
 signer_key_file = "state/ethereum.key"
-expected_signer_address = "0x2222222222222222222222222222222222222222"
 confirmations = 3
-expected_block_seconds = 12
 bid_gas_limit = 300000
-settle_gas_limit = 2000000
-max_fee_per_gas_wei = 100000000000
-max_priority_fee_per_gas_wei = 3000000000
-receipt_timeout_seconds = 600
+settle_gas_limit = 500000
+max_fee_per_gas_wei = 10000000000
+max_priority_fee_per_gas_wei = 100000000
+receipt_timeout_seconds = 120
 deployment_block = 1
 
 [monero]
-daemon_urls = [
-  "https://monero-a.example.invalid",
-  "https://monero-b.example.invalid",
-  "https://monero-c.example.invalid",
-]
+daemon_url = "https://monero-trusted.example.invalid"
 rebroadcast_daemon_urls = [
   "https://monero-relay-a.example.invalid",
   "https://monero-relay-b.example.invalid",
 ]
-minimum_daemon_responses = 2
 maximum_tip_skew_blocks = 3
 wallet_rpc_url = "http://127.0.0.1:18083"
 wallet_rpc_username = "chainjump"
 wallet_rpc_password_file = "state/wallet-rpc.password"
-account_index = 0
-expected_primary_address = "4ADT1BtbxqEWeMKp9GgPr2NeyJXXtNxvoDawpyA4WpzFcGcoHUvXeijE66DNfohE9r1bQYaBiQjEtKE7CtkTdLwiDznFzra"
-subaddress_indices = []
 transfer_priority = 1
 fee_reserve_xmr = "0.0001"
-expected_block_seconds = 120
 payment_poll_seconds = 15
 
 [pricing]
@@ -50,29 +36,26 @@ bid_price_multiplier = "0.99"
 bid_fixed_subtraction_xmr = "0.003"
 
 [policy]
+maximum_concurrent_swaps = 3
 maximum_xmr = 5
 maximum_bond_wei = 10000000000000000000
 minimum_profit_wei = 10000000000000000
 estimated_proof_cost_wei = 10000000000000000
-estimated_evm_cost_wei = 230000000000000000
+estimated_evm_cost_wei = 8000000000000000
 maximum_min_height_lag_blocks = 20
 minimum_settlement_window_seconds = 7200
 maximum_difficulty_multiplier = 4
 minimum_qualification_probability_ppm = 999000
-proof_latency_seconds = 300
-evm_submission_seconds = 600
+proof_latency_seconds = 1860
+evm_submission_seconds = 120
 timing_safety_margin_seconds = 600
-per_swap_processing_seconds = 2400
-allow_contract_bidder = false
+minimum_seconds_before_payment = 600
 
 [proof]
 elf_path = "../chainjump/artifacts/chainjump-program"
 requester_key_file = "state/prover.key"
-expected_requester_address = "0x3333333333333333333333333333333333333333"
 network_rpc_url = "https://rpc.mainnet.succinct.xyz"
-cycle_limit = 6500000000
-pgu_limit = 8000000000
-request_timeout_seconds = 240
+request_timeout_seconds = 600
 auction_timeout_seconds = 180
 minimum_auction_period_seconds = 15
 maximum_market_price_age_seconds = 120
@@ -82,3 +65,4 @@ requester_balance_cushion_prove = 10
 
 [storage]
 state_file = "state/solver-state.json"
+maximum_artifact_storage_mib = 1024

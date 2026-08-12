@@ -101,11 +101,15 @@ impl BondLoss {
 pub enum PaymentPhase {
     #[default]
     Observed,
+    /// A complete unrelayed payment and its selected inputs are durable, but
+    /// every wallet freeze has not yet been verified.
+    PaymentPreparing,
+    /// Every selected input is durably reserved and verified frozen. This
+    /// phase is intentionally before any EVM bid commitment.
+    PaymentPrepared,
     BidBroadcast,
     BidConfirmed,
     Awarded,
-    PaymentPreparing,
-    PaymentPrepared,
     PaymentRelayed,
     PaymentConfirmed,
     WitnessBuilt,
@@ -213,6 +217,14 @@ pub struct SwapRecord {
     /// Exact OutProofV2 derived from the wallet-returned transaction keys and
     /// persisted before relay. Recovery must not depend on the wallet cache.
     pub payment_out_proof: Option<String>,
+    /// Exact real-input key images decoded from the signed transaction and
+    /// cross-checked against official wallet RPC output.
+    pub payment_input_key_images: Vec<String>,
+    /// Logical solver reservation. This is persisted before wallet freezes
+    /// are attempted. An unspent release is cleared only after durable thaw;
+    /// confirmed-spent inputs are cleared immediately because their freeze
+    /// flags cannot reserve spendable funds.
+    pub payment_inputs_reserved: bool,
     /// Trusted-daemon tip recorded before the first relay attempt.
     pub payment_relay_tip: Option<u64>,
     /// First propagation-only node to clearly accept the exact transaction,
@@ -266,6 +278,8 @@ impl Default for SwapRecord {
             payment_tx_metadata: None,
             payment_tx_blob: None,
             payment_out_proof: None,
+            payment_input_key_images: Vec::new(),
+            payment_inputs_reserved: false,
             payment_relay_tip: None,
             payment_rebroadcast_daemon: None,
             payment_rebroadcast_tip: None,
@@ -334,6 +348,15 @@ impl SwapRecord {
         if let Some(raw) = &self.bid_raw_transaction {
             ensure!(is_hex_bytes(raw), "signed bid transaction is malformed");
         }
+        if matches!(
+            self.phase,
+            PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared
+        ) {
+            ensure!(
+                self.bid_raw_transaction.is_none() && !self.bid_nonce_consumed,
+                "an uncommitted payment reservation cannot contain a bid transaction"
+            );
+        }
         ensure!(
             self.award_anchor_block_number.is_none() == self.award_anchor_block_hash.is_none()
                 && self.award_anchor_block_hash.is_none()
@@ -347,7 +370,8 @@ impl SwapRecord {
         ensure!(
             payment_absent == self.payment_tx_metadata.is_none()
                 && payment_absent == self.payment_tx_blob.is_none()
-                && payment_absent == self.payment_out_proof.is_none(),
+                && payment_absent == self.payment_out_proof.is_none()
+                && payment_absent == self.payment_input_key_images.is_empty(),
             "prepared payment transaction state is incomplete"
         );
         if let Some(txid) = &self.payment_txid {
@@ -368,6 +392,21 @@ impl SwapRecord {
         if let Some(proof) = &self.payment_out_proof {
             ensure!(is_out_proof_v2(proof), "payment OutProofV2 is malformed");
         }
+        let mut input_key_images = HashSet::new();
+        for key_image in &self.payment_input_key_images {
+            ensure!(
+                is_key_image(key_image),
+                "payment input key image is malformed"
+            );
+            ensure!(
+                input_key_images.insert(key_image),
+                "payment input key image is duplicated"
+            );
+        }
+        ensure!(
+            !self.payment_inputs_reserved || !self.payment_input_key_images.is_empty(),
+            "payment input reservation has no key images"
+        );
         ensure!(
             self.payment_relay_tip.is_none() || self.payment_txid.is_some(),
             "payment relay tip has no prepared transaction"
@@ -517,6 +556,11 @@ impl SwapRecord {
                 !self.recovery_required,
                 "expired swap cannot retain a recovery circuit hold"
             );
+            ensure!(
+                !self.payment_inputs_reserved
+                    || (self.payment_relay_tip.is_some() && self.payment_height.is_none()),
+                "only a possibly relayed, unconfirmed terminal payment may retain input reservations"
+            );
             return Ok(());
         }
         ensure!(
@@ -524,7 +568,7 @@ impl SwapRecord {
                 || (self.phase >= PaymentPhase::BidBroadcast && self.phase < PaymentPhase::Settled),
             "recovery circuit hold is allowed only for a committed nonterminal swap"
         );
-        if self.phase >= PaymentPhase::BidBroadcast {
+        if self.phase >= PaymentPhase::PaymentPreparing {
             ensure!(self.bid_xmr_amount.is_some(), "bid amount is missing");
             ensure!(
                 self.intent_recipient_address
@@ -554,6 +598,8 @@ impl SwapRecord {
                     .is_some_and(|(auction, deadline)| deadline > auction),
                 "intent timestamp snapshot is missing or malformed"
             );
+        }
+        if self.phase >= PaymentPhase::BidBroadcast {
             ensure!(
                 self.bid_transaction_hash.as_deref().is_some_and(is_hash),
                 "bid transaction hash is missing or malformed"
@@ -577,7 +623,7 @@ impl SwapRecord {
                 "award anchor block hash is missing or malformed"
             );
         }
-        if self.phase >= PaymentPhase::PaymentPrepared {
+        if self.phase >= PaymentPhase::PaymentPreparing {
             ensure!(
                 self.payment_txid.as_deref().is_some_and(is_hash),
                 "payment txid is missing or malformed"
@@ -599,6 +645,24 @@ impl SwapRecord {
                     .as_deref()
                     .is_some_and(is_out_proof_v2),
                 "payment OutProofV2 is missing or malformed"
+            );
+            ensure!(
+                !self.payment_input_key_images.is_empty(),
+                "payment input key images are missing"
+            );
+        }
+        if self.phase >= PaymentPhase::PaymentPreparing
+            && self.phase < PaymentPhase::PaymentConfirmed
+        {
+            ensure!(
+                self.payment_inputs_reserved,
+                "unconfirmed payment inputs are not durably reserved"
+            );
+        }
+        if self.phase >= PaymentPhase::PaymentConfirmed {
+            ensure!(
+                !self.payment_inputs_reserved,
+                "confirmed payment still retains input reservations"
             );
         }
         if self.phase >= PaymentPhase::PaymentRelayed {
@@ -689,21 +753,23 @@ impl SolverState {
     }
 
     /// Select the only swap allowed to enter a shared irreversible stage.
-    /// An interrupted operation is always resumed first; otherwise work is
-    /// earliest-settlement-deadline first among swaps ready for that same
-    /// resource. A swap merely waiting for chain data or a proof never blocks
-    /// an unrelated resource operation. Ethereum transactions already signed
-    /// to durable state are additionally ordered by nonce.
+    /// Work is earliest-settlement-deadline first among swaps in the highest
+    /// priority class ready for that resource. A committed Monero relay ranks
+    /// ahead of uncommitted reservation cleanup; ambiguous prover operations
+    /// and signed Ethereum transactions retain their recovery ordering. A swap
+    /// merely waiting for chain data or a proof never blocks an unrelated
+    /// resource operation. Ethereum transactions already signed to durable
+    /// state are additionally ordered by nonce.
     pub(crate) fn ensure_shared_stage_turn(&self, swap_id: &str, stage: SharedStage) -> Result<()> {
         let selected = match stage {
             SharedStage::MoneroWallet => self
-                .earliest_deadline_swap(|record| {
+                .earliest_deadline_swap(|record| record.phase == PaymentPhase::Awarded)?
+                .or(self.earliest_deadline_swap(|record| {
                     matches!(
                         record.phase,
                         PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared
                     )
-                })?
-                .or(self.earliest_deadline_swap(|record| record.phase == PaymentPhase::Awarded)?),
+                })?),
             SharedStage::Prover => self
                 .earliest_deadline_swap(|record| record.proof_submission_pending)?
                 .or(self
@@ -720,6 +786,25 @@ impl SolverState {
         {
             return Err(SharedStagePending {
                 stage: stage.description(),
+                ahead,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Wallet reconciliation and release are maintenance, not payment relay.
+    /// They may use the wallet only when they cannot delay another swap's
+    /// committed `Awarded` relay. The selected swap may maintain its own state
+    /// after canonical evidence proves relay is no longer appropriate.
+    pub(crate) fn ensure_monero_maintenance_turn(&self, swap_id: Option<&str>) -> Result<()> {
+        let selected =
+            self.earliest_deadline_swap(|record| record.phase == PaymentPhase::Awarded)?;
+        if let Some(ahead) = selected
+            && swap_id != Some(ahead.as_str())
+        {
+            return Err(SharedStagePending {
+                stage: SharedStage::MoneroWallet.description(),
                 ahead,
             }
             .into());
@@ -818,6 +903,7 @@ impl SolverState {
         let signer = Address::from_str(&self.ethereum_signer_address)
             .context("parsing state Ethereum signer")?;
         let mut payment_txids = HashSet::new();
+        let mut payment_key_images = HashSet::new();
         let mut proof_requests = HashSet::new();
         let mut evm_nonces = HashSet::new();
         let mut ambiguous_proof_submission = None;
@@ -908,6 +994,12 @@ impl SolverState {
                     "payment txid is assigned to multiple swaps"
                 );
             }
+            for key_image in &record.payment_input_key_images {
+                ensure!(
+                    payment_key_images.insert(key_image.clone()),
+                    "payment input key image is assigned to multiple swaps"
+                );
+            }
             for candidate in &record.proof_request_candidates {
                 ensure!(
                     proof_requests.insert(candidate.request_id.to_ascii_lowercase()),
@@ -949,6 +1041,14 @@ impl SolverState {
             .values()
             .filter(|record| !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired))
             .count()
+    }
+
+    pub(crate) fn reserved_payment_input_key_images(&self) -> Vec<String> {
+        self.swaps
+            .values()
+            .filter(|record| record.payment_inputs_reserved)
+            .flat_map(|record| record.payment_input_key_images.iter().cloned())
+            .collect()
     }
 
     fn synchronize_next_evm_nonce(&mut self) -> Result<()> {
@@ -1030,6 +1130,16 @@ impl SolverState {
     /// Reject only fresh exposure. Existing signed bids and awarded swaps must
     /// bypass this check so they can continue recovering to settlement.
     pub fn ensure_new_bid_allowed(&self) -> Result<()> {
+        self.ensure_new_bid_allowed_except(None)
+    }
+
+    /// Recheck fresh admission after `swap_id` has durably journaled its own
+    /// pre-bid payment reservation. Every other halt remains authoritative.
+    pub(crate) fn ensure_new_bid_allowed_for(&self, swap_id: &str) -> Result<()> {
+        self.ensure_new_bid_allowed_except(Some(swap_id))
+    }
+
+    fn ensure_new_bid_allowed_except(&self, excluded_swap: Option<&str>) -> Result<()> {
         if let Some(loss) = self.unacknowledged_bond_losses().next() {
             bail!(
                 "new bids are halted pending acknowledgement of {} confirmed bond loss(es), including {} ({:?} at block {}); investigate and fix the cause before using resume-bidding --acknowledge-loss {}",
@@ -1045,17 +1155,26 @@ impl SolverState {
             "new bids are disabled while a committed swap requires recovery"
         );
         ensure!(
-            !self.swaps.values().any(|record| {
-                matches!(
-                    record.phase,
-                    PaymentPhase::BidBroadcast
-                        | PaymentPhase::PaymentPreparing
-                        | PaymentPhase::PaymentPrepared
-                        | PaymentPhase::ProofSubmitting
-                        | PaymentPhase::SettlementBroadcast
-                )
+            !self.swaps.iter().any(|(swap_id, record)| {
+                excluded_swap != Some(swap_id.as_str())
+                    && matches!(
+                        record.phase,
+                        PaymentPhase::PaymentPreparing
+                            | PaymentPhase::PaymentPrepared
+                            | PaymentPhase::BidBroadcast
+                            | PaymentPhase::ProofSubmitting
+                            | PaymentPhase::SettlementBroadcast
+                    )
             }),
             "new bids are disabled while an ambiguous shared-resource operation is pending"
+        );
+        ensure!(
+            !self.swaps.iter().any(|(swap_id, record)| {
+                excluded_swap != Some(swap_id.as_str())
+                    && record.payment_inputs_reserved
+                    && matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+            }),
+            "new bids are disabled while terminal Monero inputs remain reserved"
         );
         Ok(())
     }
@@ -1317,6 +1436,10 @@ fn is_hash_without_prefix(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn is_key_image(value: &str) -> bool {
+    is_hash_without_prefix(value) && value == value.to_ascii_lowercase()
+}
+
 fn is_hex_bytes(value: &str) -> bool {
     value.strip_prefix("0x").is_some_and(|bytes| {
         !bytes.is_empty()
@@ -1445,8 +1568,7 @@ mod tests {
         populate_bid_for(record, SWAP, 42, nonce);
     }
 
-    fn populate_bid_for(record: &mut SwapRecord, swap_id: &str, bid: u64, nonce: u64) {
-        let (hash, raw) = signed_transaction(swap_id, bid, nonce);
+    fn populate_payment_for(record: &mut SwapRecord, swap_id: &str, bid: u64) {
         record.bid_xmr_amount = Some(bid);
         record.intent_recipient_address = Some("A".repeat(95));
         record.intent_eth_principal_wei = Some("1000".into());
@@ -1454,6 +1576,17 @@ mod tests {
         record.intent_randomx_difficulty = Some(1);
         record.intent_auction_end_timestamp = Some(10);
         record.intent_deadline_timestamp = Some(20);
+        record.payment_txid = Some(swap_id.to_owned());
+        record.payment_tx_metadata = Some("aabb".into());
+        record.payment_tx_blob = Some("ccdd".into());
+        record.payment_out_proof = Some(out_proof());
+        record.payment_input_key_images = vec![swap_id.trim_start_matches("0x").to_owned()];
+        record.payment_inputs_reserved = true;
+    }
+
+    fn populate_bid_for(record: &mut SwapRecord, swap_id: &str, bid: u64, nonce: u64) {
+        populate_payment_for(record, swap_id, bid);
+        let (hash, raw) = signed_transaction(swap_id, bid, nonce);
         record.bid_transaction_hash = Some(hash);
         record.bid_raw_transaction = Some(raw);
         record.bid_nonce_consumed = true;
@@ -1478,13 +1611,28 @@ mod tests {
         assert!(error.downcast_ref::<SharedStagePending>().is_some());
 
         state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::PaymentPrepared;
-        let error = state
+        state
             .ensure_shared_stage_turn(SWAP, SharedStage::MoneroWallet)
+            .unwrap();
+        let error = state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
             .unwrap_err();
         assert!(error.downcast_ref::<SharedStagePending>().is_some());
-        state
-            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::MoneroWallet)
-            .unwrap();
+        assert!(
+            state
+                .ensure_monero_maintenance_turn(None)
+                .unwrap_err()
+                .downcast_ref::<SharedStagePending>()
+                .is_some()
+        );
+        state.ensure_monero_maintenance_turn(Some(SWAP)).unwrap();
+        assert!(
+            state
+                .ensure_monero_maintenance_turn(Some(OTHER_SWAP))
+                .unwrap_err()
+                .downcast_ref::<SharedStagePending>()
+                .is_some()
+        );
 
         state.swaps.get_mut(SWAP).unwrap().phase = PaymentPhase::PaymentConfirmed;
         state.swaps.get_mut(OTHER_SWAP).unwrap().phase = PaymentPhase::Awarded;
@@ -1586,6 +1734,7 @@ mod tests {
         record.payment_out_proof = Some(out_proof());
         record.payment_relay_tip = Some(1);
         record.payment_height = Some(2);
+        record.payment_inputs_reserved = false;
         record.proof_stdin_uri = Some("stdins/test".into());
         record
             .proof_submission_attempts
@@ -1676,12 +1825,9 @@ mod tests {
         let path = directory.path().join("solver.json");
         let mut store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record_mut(SWAP).unwrap();
-        populate_bid(record, 0);
-        record.award_anchor_block_number = Some(10);
-        record.award_anchor_block_hash = Some(TX.into());
-        record.award_confirmation_block = Some(11);
-        record.payment_txid = Some(TX.into());
-        record.payment_tx_metadata = Some("aabb".into());
+        populate_payment_for(record, SWAP, 42);
+        record.payment_tx_blob = None;
+        record.payment_out_proof = None;
         record.phase = PaymentPhase::PaymentPrepared;
         assert!(store.save().is_err());
 
@@ -1689,23 +1835,25 @@ mod tests {
         record.payment_tx_blob = Some("ccdd".into());
         record.payment_out_proof = Some(out_proof());
         store.save().unwrap();
-        store.state.record_mut(SWAP).unwrap().phase = PaymentPhase::PaymentRelayed;
+        let record = store.state.record_mut(SWAP).unwrap();
+        populate_bid(record, 0);
+        record.award_anchor_block_number = Some(10);
+        record.award_anchor_block_hash = Some(TX.into());
+        record.award_confirmation_block = Some(11);
+        record.phase = PaymentPhase::PaymentRelayed;
         assert!(store.save().is_err());
         store.state.record_mut(SWAP).unwrap().payment_relay_tip = Some(100);
         store.save().unwrap();
     }
 
     #[test]
-    fn interrupted_unrelayed_preparation_is_durable_without_a_transaction() {
+    fn interrupted_prebid_reservation_requires_the_complete_transaction() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         {
             let mut store = StateStore::open(&path, &domain()).unwrap();
             let record = store.state.record_mut(SWAP).unwrap();
-            populate_bid(record, 0);
-            record.award_anchor_block_number = Some(10);
-            record.award_anchor_block_hash = Some(TX.into());
-            record.award_confirmation_block = Some(11);
+            populate_payment_for(record, SWAP, 42);
             record.phase = PaymentPhase::PaymentPreparing;
             store.save().unwrap();
         }
@@ -1713,10 +1861,10 @@ mod tests {
         let store = StateStore::open(&path, &domain()).unwrap();
         let record = store.state.record(SWAP).unwrap().unwrap();
         assert_eq!(record.phase, PaymentPhase::PaymentPreparing);
-        assert!(record.payment_txid.is_none());
-        assert!(record.payment_tx_metadata.is_none());
-        assert!(record.payment_tx_blob.is_none());
-        assert!(record.payment_out_proof.is_none());
+        assert_eq!(record.payment_txid.as_deref(), Some(SWAP));
+        assert_eq!(record.payment_input_key_images, vec!["aa".repeat(32)]);
+        assert!(record.payment_inputs_reserved);
+        assert!(record.bid_raw_transaction.is_none());
     }
 
     #[test]
@@ -1726,10 +1874,7 @@ mod tests {
         let mut store = StateStore::open(&path, &domain()).unwrap();
         for (swap_id, nonce) in [(SWAP, 0), (OTHER_SWAP, 1)] {
             let record = store.state.record_mut(swap_id).unwrap();
-            populate_bid_for(record, swap_id, 42, nonce);
-            record.award_anchor_block_number = Some(10);
-            record.award_anchor_block_hash = Some(TX.into());
-            record.award_confirmation_block = Some(11);
+            populate_payment_for(record, swap_id, 42 + nonce);
             record.phase = PaymentPhase::PaymentPreparing;
         }
         assert!(store.save().is_err());
@@ -1754,6 +1899,7 @@ mod tests {
         let record = store.state.record_mut(SWAP).unwrap();
         populate_bid(record, 0);
         record.bid_nonce_consumed = false;
+        record.payment_inputs_reserved = false;
         record.phase = PaymentPhase::Expired;
         store.save().unwrap();
     }
@@ -1819,6 +1965,11 @@ mod tests {
             .state
             .record_mut(SWAP)
             .unwrap()
+            .payment_inputs_reserved = false;
+        store
+            .state
+            .record_mut(SWAP)
+            .unwrap()
             .advance(PaymentPhase::Expired)
             .unwrap();
         store.save().unwrap();
@@ -1837,6 +1988,7 @@ mod tests {
             record.award_anchor_block_hash = Some(TX.into());
             record.award_confirmation_block = Some(11);
             record.phase = PaymentPhase::Awarded;
+            record.payment_inputs_reserved = false;
             record.advance(PaymentPhase::Expired).unwrap();
             store
                 .state
@@ -1900,6 +2052,7 @@ mod tests {
         for (swap_id, nonce) in [(SWAP, 0), (OTHER_SWAP, 1)] {
             let record = store.state.record_mut(swap_id).unwrap();
             populate_bid_for(record, swap_id, 42 + nonce, nonce);
+            record.payment_inputs_reserved = false;
             record.phase = PaymentPhase::Expired;
             store
                 .state

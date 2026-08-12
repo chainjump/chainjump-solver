@@ -44,7 +44,7 @@ enum Command {
         /// Bid amount in XMR, with at most 12 decimal places.
         bid_xmr: String,
     },
-    /// Sign, durably record, broadcast, and confirm a bid.
+    /// Reserve the exact XMR payment, then sign, record, broadcast, and confirm a bid.
     Bid {
         swap_id: String,
         /// Bid amount in XMR, with at most 12 decimal places.
@@ -52,7 +52,7 @@ enum Command {
     },
     /// Wait for an auction result to reach configured EVM finality.
     ConfirmAward { swap_id: String },
-    /// Create one signed but unrelayed Monero transaction.
+    /// Revalidate and print the Monero transaction reserved before bidding.
     PreparePayment { swap_id: String },
     /// Relay the exact prepared Monero transaction.
     RelayPayment { swap_id: String },
@@ -121,7 +121,7 @@ async fn main() -> Result<()> {
                 "prepared payment: {}",
                 prepare_payment(&config, &clients, &state, swap_id).await?
             );
-            println!("payment broadcast: no");
+            println!("payment broadcast by this command: no");
         }
         Command::RelayPayment { swap_id } => {
             let clients = ProcessClients::new(&config).await?;

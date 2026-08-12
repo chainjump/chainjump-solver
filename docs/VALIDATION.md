@@ -1,29 +1,30 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-07 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-12 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
 ## Current worktree static validation
 
 The solver simplification and subsequent restart/concurrency/artifact changes have not been
-test-run, per the review request. No test target was invoked. The following static checks passed
-for the current worktree:
+test-run, per the review request. No test executable was run. Test targets were compiled after the
+earlier changes, but were not recompiled after the latest cleanup-isolation and wallet-priority
+change. The following static checks passed for the current worktree:
 
-- `cargo fmt --all -- --check` in both the solver and sibling protocol worktrees
+- `cargo fmt --all -- --check` in the solver worktree
 - `git diff --check` in both worktrees
 - `cargo check --no-default-features --bin chainjump-solver --locked`
 - `cargo check --bins --locked`, including the default SP1-enabled solver and prover binaries
-- `cargo clippy --bins -- -D warnings -A clippy::needless-borrow`
-- `cargo clippy --no-default-features --bins -- -D warnings -A clippy::needless-borrow`
+- `cargo clippy --bins --locked -- -D warnings -A clippy::needless-borrow`
+- `cargo clippy --no-default-features --bin chainjump-solver --locked -- -D warnings -A clippy::needless-borrow`
 
 The existing dependency cache in `target/` was preserved. The default-feature check emitted only the
 recorded future-incompatibility warning for `proc-macro-error2`; it did not emit a solver warning.
 
 Before release, the current worktree still needs tests which hard-kill every artifact write, resume
-multiple active swaps after restart, leave one swap waiting for qualifying Monero PoW while later
-swaps use each shared resource, poll multiple durable proof request IDs concurrently, and verify
-that only ambiguous-operation phases re-arm the recovery hold. Proof-specific coverage must also
+all durable records after restart even when the configured fresh-admission limit is lowered, poll
+multiple durable proof request IDs from recovery state, and verify that only ambiguous-operation
+phases re-arm the recovery hold. Proof-specific coverage must also
 hard-kill each fixed-nonce submission boundary, recover multiple matching request IDs, reject an
 invalid fulfilled duplicate without blocking a valid one, enforce the durable three-attempt cap,
 prove that a definitively unsubmitted precommit does not consume that cap, enforce bounded proof
@@ -31,6 +32,24 @@ download/deserialization against slow and oversized bodies, and prove that a rep
 submitted while an existing attempt remains timely. Discovery coverage must also expire a no-bid
 candidate after repeated pricing/preflight failures and prove its transient worker releases capacity
 after the live contract record has been deleted.
+
+The new concurrent-input reservation path has not been test-run. Before release, validation must
+place two 4 XMR candidates against one mature 10 XMR output and prove the first unrelayed payment's
+key image is journaled, independently parsed, frozen, and verified before its bid, while the second
+fails before signing a bid rather than depending on roughly 6 XMR of ten-block-immature change. It
+must hard-kill before/after the logical reservation and each freeze, restart the wallet service to
+prove durable freezes are replayed before later selection, exercise durable thaw on a lost/reverted
+bid, and prove a possibly relayed unconfirmed terminal payment remains frozen and halts admission.
+After verified inclusion, inject thaw and wallet `store` failures and prove `payment_confirmed`,
+witness construction, proving, and settlement remain independent of wallet-cache writes. It must
+also show a large payment can reserve several free mature outputs and that
+different swaps continue block, PoW, and proof waits concurrently. Persist a freeze with wallet
+`store`, thaw it, then kill the wallet before a later store and prove startup/fresh-bid reconciliation
+removes the orphan. For an unspent release, inject thaw and `store` failures and prove solver state
+retains the reservation, best-effort re-freezing occurs, no EVM bid is signed, and unrelated
+committed workers continue without a supervisor restart. While that cleanup keeps failing, advance a
+different swap to `awarded` and prove its stored payment obtains the next wallet turn and relays;
+cleanup may resume only after no awarded relay is ready.
 
 ## Preceding validation baseline
 
@@ -70,9 +89,8 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   exact-hash recovery, broadcast fallback through a secondary, and the conservative lowest provider height for
   finality. Autonomous-runner regressions cover exact 80%
   KuCoin / 20% Kraken provider-ratio arithmetic, complete one-hour candle TWAPs, the exact 10%
-  deviation boundary, provider-agreed intent-log decoding, aggregate multi-swap
-  XMR/ETH/prover reservations plus the dedicated PROVE cushion, the parallel-path plus
-  serialized-EVM timing reserve,
+  deviation boundary, provider-agreed intent-log decoding, recovery-only multi-swap
+  XMR/ETH/prover reservations plus the dedicated PROVE cushion, the single-path timing reserve,
   earliest-deadline shared-stage ordering, bounded nonterminal state/task admission,
   committed-work scheduling, recovery of every commitment after the worker limit is
   lowered below the commitment count, terminal nonce recovery, strict schema rejection,

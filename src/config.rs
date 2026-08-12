@@ -139,8 +139,9 @@ pub struct MoneroConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
-    /// Hard cap on admitting uncommitted work. Every existing commitment gets
-    /// a recovery worker even if the operator later lowers this value.
+    /// Hard cap on admitting fresh exposure. Exact wallet-selected inputs are
+    /// durably reserved before each bid; every existing commitment still gets
+    /// a recovery worker if this value is later lowered.
     pub maximum_concurrent_swaps: usize,
     /// Whole-XMR maximum payment exposure for one bid.
     pub maximum_xmr: u64,
@@ -150,7 +151,7 @@ pub struct PolicyConfig {
     pub estimated_evm_cost_wei: u128,
     pub maximum_min_height_lag_blocks: u64,
     /// Minimum user-selected interval from auction close to settlement deadline.
-    /// Validation derives its lower bound from the configured concurrency and
+    /// Validation derives its lower bound from configured concurrency and
     /// timing budgets.
     pub minimum_settlement_window_seconds: u64,
     /// Maximum accepted intent difficulty as an integer multiple of the
@@ -468,9 +469,9 @@ impl Config {
             payment_start_reserve <= self.policy.minimum_settlement_window_seconds,
             "award finality and minimum time before payment exceed the solver's minimum accepted settlement window"
         );
-        let concurrent_settlement_reserve = self.concurrent_settlement_reserve_seconds()?;
+        let settlement_reserve = self.settlement_reserve_seconds()?;
         ensure!(
-            concurrent_settlement_reserve <= self.policy.minimum_settlement_window_seconds,
+            settlement_reserve <= self.policy.minimum_settlement_window_seconds,
             "minimum settlement window must cover award finality, Monero propagation, one concurrent proof path, serialized EVM confirmations, and the safety margin"
         );
 
@@ -544,9 +545,8 @@ impl Config {
     /// Conservative post-auction reserve for the configured concurrency. Long
     /// Monero and proof waits run in parallel; only EVM transactions consume a
     /// full receipt-confirmation budget for every admitted swap. The common
-    /// safety margin covers the short serialized wallet and proof-submission
-    /// calls.
-    pub(crate) fn concurrent_settlement_reserve_seconds(&self) -> Result<u64> {
+    /// safety margin covers short serialized wallet and proof-submission calls.
+    pub(crate) fn settlement_reserve_seconds(&self) -> Result<u64> {
         let payment_propagation = MONERO_BLOCK_SECONDS
             .checked_mul(crate::PAYMENT_PROPAGATION_RESERVE_BLOCKS)
             .context("Monero payment propagation reserve overflow")?;
@@ -846,11 +846,8 @@ mod tests {
     fn checked_example_is_valid() {
         let config = valid_config();
         config.validate().unwrap();
-        assert_eq!(config.policy.maximum_concurrent_swaps, 3);
-        assert_eq!(
-            config.concurrent_settlement_reserve_seconds().unwrap(),
-            3_300
-        );
+        assert_eq!(config.policy.maximum_concurrent_swaps, 4);
+        assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);
         assert_eq!(config.policy.minimum_seconds_before_payment, 600);
         assert_eq!(config.storage.maximum_artifact_storage_mib, 1024);
         assert_eq!(
@@ -923,10 +920,10 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        let concurrent_reserve = config.concurrent_settlement_reserve_seconds().unwrap();
-        config.policy.minimum_settlement_window_seconds = concurrent_reserve - 1;
+        let settlement_reserve = config.settlement_reserve_seconds().unwrap();
+        config.policy.minimum_settlement_window_seconds = settlement_reserve - 1;
         assert!(config.validate().is_err());
-        config.policy.minimum_settlement_window_seconds = concurrent_reserve;
+        config.policy.minimum_settlement_window_seconds = settlement_reserve;
         config.validate().unwrap();
 
         let mut config = valid_config();

@@ -112,6 +112,10 @@ pub(crate) async fn preflight_with_quote(
     let (monero_tip, network_difficulty) = trusted_daemon_state(daemon).await?;
     ensure_remote_daemon_heights(config, monero_tip, remote_daemons).await?;
     let (wallet_primary_address, wallet_height) = ensure_wallet_ready(wallet, monero_tip).await?;
+    ensure_recipient_differs_from_wallet_primary(
+        &intent.recipient_address,
+        &wallet_primary_address,
+    )?;
     let strategy = validate_settlement_strategy(
         config,
         &swap,
@@ -383,6 +387,19 @@ pub(crate) async fn ensure_wallet_ready(
     Ok((address, height))
 }
 
+/// Prevent account-zero change from being included in the recipient's exact
+/// transaction-proof amount when the wallet pays an intent.
+pub(crate) fn ensure_recipient_differs_from_wallet_primary(
+    recipient_address: &str,
+    wallet_primary_address: &str,
+) -> Result<()> {
+    ensure!(
+        recipient_address != wallet_primary_address,
+        "intent recipient must differ from the solver wallet account-zero primary address"
+    );
+    Ok(())
+}
+
 fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u128) -> Result<u64> {
     ensure!(wei_per_atomic_xmr != 0, "fiat-derived XMR cost is zero");
     let principal =
@@ -493,10 +510,10 @@ fn qualification_timing(
     let payment_start_reserve = award_finality
         .checked_add(config.policy.minimum_seconds_before_payment)
         .context("award and payment-start timing reserve overflow")?;
-    let reserved = config.concurrent_settlement_reserve_seconds()?;
+    let reserved = config.settlement_reserve_seconds()?;
     ensure!(
         settlement_window >= reserved && settlement_window >= payment_start_reserve,
-        "settlement window does not cover configured concurrent finality, payment, proof, serialized EVM, and safety reserves"
+        "settlement window does not cover configured finality, payment, proof, EVM, and safety reserves"
     );
     let work_time = settlement_window - reserved;
     let candidate_blocks = (1 + work_time / MONERO_BLOCK_SECONDS)
@@ -544,8 +561,9 @@ fn u256_to_u64(value: U256, description: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        maximum_economic_bid, parse_wide_difficulty, qualification_timing, validate_intent_policy,
-        validate_minimum_payment_height, validate_settlement_strategy, validate_wallet_recipient,
+        ensure_recipient_differs_from_wallet_primary, maximum_economic_bid, parse_wide_difficulty,
+        qualification_timing, validate_intent_policy, validate_minimum_payment_height,
+        validate_settlement_strategy, validate_wallet_recipient,
     };
     use crate::{Config, ethereum::LiveSwap, monero::AddressKind, rpc::WalletAddressValidation};
     use alloy::primitives::{Address, U256};
@@ -646,6 +664,16 @@ mod tests {
             validate_wallet_recipient(AddressKind::Standard, &rejected),
             "wallet and fixed guest disagree",
         );
+    }
+
+    #[test]
+    fn solver_rejects_its_wallet_primary_address_as_recipient() {
+        assert_error(
+            ensure_recipient_differs_from_wallet_primary(MAINNET_STANDARD, MAINNET_STANDARD),
+            "recipient must differ from the solver wallet account-zero primary address",
+        );
+        ensure_recipient_differs_from_wallet_primary(MAINNET_STANDARD, "different address")
+            .unwrap();
     }
 
     #[test]
@@ -828,18 +856,18 @@ mod tests {
     }
 
     #[test]
-    fn qualification_reserves_one_parallel_path_and_serialized_evm_confirmations() {
+    fn qualification_reserves_the_single_swap_path() {
         let mut config = config();
         config.policy.minimum_qualification_probability_ppm = 1;
         let timing = qualification_timing(&config, 7_200, 1, 1).unwrap();
-        assert_eq!(timing.candidate_blocks, 33);
+        assert_eq!(timing.candidate_blocks, 35);
     }
 
     #[test]
-    fn derived_concurrent_reserve_is_required() {
+    fn derived_single_swap_reserve_is_required() {
         let mut config = config();
         config.policy.minimum_settlement_window_seconds = 1;
-        let minimum = config.concurrent_settlement_reserve_seconds().unwrap();
+        let minimum = config.settlement_reserve_seconds().unwrap();
         assert!(qualification_timing(&config, minimum - 1, 1, 1).is_err());
         assert!(qualification_timing(&config, minimum, 1, 1).is_ok());
     }

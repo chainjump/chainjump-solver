@@ -618,6 +618,28 @@ pub fn transaction_blob_fee(encoded_hex: &str) -> Result<u64> {
     Ok(parts.fee)
 }
 
+/// Return the exact real-input key images committed by a full transaction.
+/// These are independently decoded from the wallet-returned transaction bytes
+/// so wallet RPC reservation metadata is never trusted on its own.
+pub fn transaction_blob_key_images(encoded_hex: &str) -> Result<Vec<String>> {
+    let parts = split_transaction_parts(encoded_hex, "full transaction")?;
+    ensure!(
+        !parts.prunable.is_empty(),
+        "full transaction omitted RingCT prunable data"
+    );
+    let mut unique = std::collections::HashSet::new();
+    let key_images = parts
+        .input_key_images
+        .into_iter()
+        .map(hex::encode)
+        .collect::<Vec<_>>();
+    ensure!(
+        key_images.iter().all(|key_image| unique.insert(key_image)),
+        "payment transaction repeats an input key image"
+    );
+    Ok(key_images)
+}
+
 struct TransactionParts {
     prefix: Vec<u8>,
     base: Vec<u8>,
@@ -626,6 +648,7 @@ struct TransactionParts {
     fee: u64,
     primary_key: [u8; 32],
     additional_keys: Vec<[u8; 32]>,
+    input_key_images: Vec<[u8; 32]>,
 }
 
 fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<TransactionParts> {
@@ -640,6 +663,7 @@ fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<Trans
         "payment transaction unlock_time is not zero"
     );
     let input_count = reader.nonzero_count(MAX_INPUTS)?;
+    let mut input_key_images = Vec::with_capacity(input_count);
     for _ in 0..input_count {
         ensure!(reader.byte()? == 0x02, "unsupported transaction input type");
         reader.varint()?;
@@ -650,7 +674,12 @@ fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<Trans
         for _ in 0..16 {
             reader.varint()?;
         }
-        reader.take(32)?;
+        input_key_images.push(
+            reader
+                .take(32)?
+                .try_into()
+                .expect("exact transaction input key image"),
+        );
     }
     let output_count = reader.nonzero_count(MAX_OUTPUTS)?;
     for _ in 0..output_count {
@@ -689,6 +718,7 @@ fn split_transaction_parts(encoded_hex: &str, description: &str) -> Result<Trans
         fee,
         primary_key: extra_keys.primary,
         additional_keys: extra_keys.additional,
+        input_key_images,
     })
 }
 
@@ -1126,7 +1156,7 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::{Value, json};
     use std::{
-        io::Read as _,
+        io::{Read as _, Write as _},
         net::TcpListener,
         sync::Arc,
         thread,
@@ -1200,6 +1230,10 @@ mod tests {
         assert_eq!(
             transaction_blob_id(&format!("{joined}00")).unwrap(),
             pruned_transaction_id(&prefix, &base, cn_fast_hash(&[0]))
+        );
+        assert_eq!(
+            transaction_blob_key_images(&format!("{joined}00")).unwrap(),
+            vec!["5373b920e949c96b150788a24ccaf02e1a207d1354b218aaf41ec4d8fcaadbbe"]
         );
     }
 

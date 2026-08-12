@@ -24,8 +24,9 @@ use crate::{
     },
     workflow::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
-        ensure_live_matches_snapshot, place_bid, place_bid_with_quote, prepare_payment,
-        relay_payment, settle, status,
+        discard_uncommitted_payment_reservation, ensure_live_matches_snapshot,
+        expire_swap_with_bond_loss, expire_swap_with_payment_release, place_bid,
+        place_bid_with_quote, reconcile_wallet_payment_reservations, relay_payment, settle, status,
     },
 };
 
@@ -42,9 +43,9 @@ struct IntentCandidate {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NextAction {
     DetermineBid,
+    DiscardReservation,
     ResumeBid,
     ConfirmAward,
-    PreparePayment,
     RelayPayment,
     ConfirmPayment,
     BuildWitness,
@@ -70,9 +71,10 @@ pub async fn run(config: &Config) -> Result<()> {
     let mut task_swaps = HashMap::new();
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let poll = Duration::from_secs(config.pricing.poll_seconds);
+    let mut startup_wallet_reconciliation_pending = true;
 
     loop {
-        for swap_id in active_swap_ids(config, &state)? {
+        for swap_id in active_swap_ids(&state)? {
             if running.insert(swap_id) {
                 let worker_config = config.clone();
                 let worker_clients = Arc::clone(&clients);
@@ -91,6 +93,19 @@ pub async fn run(config: &Config) -> Result<()> {
                     )
                 });
                 task_swaps.insert(task.id(), swap_id);
+            }
+        }
+        if startup_wallet_reconciliation_pending {
+            // Existing workers are already running. A slow or unavailable
+            // wallet therefore cannot delay proof or settlement recovery for
+            // swaps which no longer need it. Fresh discovery remains paused
+            // until this best-effort startup attempt finishes, and every fresh
+            // bid repeats the same check as a mandatory preflight boundary.
+            startup_wallet_reconciliation_pending = false;
+            if let Err(error) = reconcile_wallet_payment_reservations(&clients, &state).await {
+                eprintln!(
+                    "warning: could not reconcile persisted Monero output freezes at startup: {error:#}; existing swap recovery is already running and every fresh bid will retry this fail-closed boundary"
+                );
             }
         }
         let available = config
@@ -277,60 +292,83 @@ async fn run_swap(
             last_error = None;
         }
 
-        let operation = match next_action(current.phase) {
-            NextAction::DetermineBid => {
-                determine_and_place_bid(config, clients, state, swap_id, candidate).await
-            }
+        let (operation, exit_on_success) = match next_action(current.phase) {
+            NextAction::DetermineBid => (
+                determine_and_place_bid(config, clients, state, swap_id, candidate).await,
+                false,
+            ),
+            NextAction::DiscardReservation => (
+                discard_uncommitted_payment_reservation(clients, state, &format_swap_id(swap_id))
+                    .await,
+                true,
+            ),
             NextAction::ResumeBid => match current.bid_xmr_amount {
-                Some(bid) => place_bid(config, clients, state, swap_id, bid)
-                    .await
-                    .map(|_| ()),
-                None => Err(anyhow::anyhow!("signed bid state omitted amount")),
-            },
-            NextAction::ConfirmAward => confirm_award(clients, state, swap_id).await.map(|_| ()),
-            NextAction::PreparePayment => {
-                match prepare_payment(config, clients, state, swap_id).await {
-                    Ok(_) => relay_payment(config, clients, state, swap_id)
+                Some(bid) => (
+                    place_bid(config, clients, state, swap_id, bid)
                         .await
                         .map(|_| ()),
-                    Err(error) => Err(error),
-                }
-            }
-            NextAction::RelayPayment => relay_payment(config, clients, state, swap_id)
-                .await
-                .map(|_| ()),
-            NextAction::ConfirmPayment => confirm_payment(config, clients, state, swap_id)
-                .await
-                .map(|_| ()),
-            NextAction::BuildWitness => {
+                    false,
+                ),
+                None => (
+                    Err(anyhow::anyhow!("signed bid state omitted amount")),
+                    false,
+                ),
+            },
+            NextAction::ConfirmAward => (
+                confirm_award(clients, state, swap_id).await.map(|_| ()),
+                false,
+            ),
+            NextAction::RelayPayment => (
+                relay_payment(config, clients, state, swap_id)
+                    .await
+                    .map(|_| ()),
+                false,
+            ),
+            NextAction::ConfirmPayment => (
+                confirm_payment(config, clients, state, swap_id)
+                    .await
+                    .map(|_| ()),
+                false,
+            ),
+            NextAction::BuildWitness => (
                 build_witness(config, clients, state, swap_id, &artifacts.witness)
                     .await
-                    .map(|_| ())
-            }
-            NextAction::Prove => advance_proof(
-                config,
-                clients,
-                state,
-                swap_id,
-                &artifacts.sdk_proof,
-                &artifacts.evm_proof,
-            )
-            .await
-            .map(|_| ()),
-            NextAction::Settle => settle(clients, state, swap_id).await.map(|_| ()),
-            NextAction::Complete | NextAction::Expired => {
-                finalize_terminal_swap(config, clients, state, swap_id).await?;
-                return Ok(());
-            }
+                    .map(|_| ()),
+                false,
+            ),
+            NextAction::Prove => (
+                advance_proof(
+                    config,
+                    clients,
+                    state,
+                    swap_id,
+                    &artifacts.sdk_proof,
+                    &artifacts.evm_proof,
+                )
+                .await
+                .map(|_| ()),
+                false,
+            ),
+            NextAction::Settle => (settle(clients, state, swap_id).await.map(|_| ()), false),
+            NextAction::Complete | NextAction::Expired => (
+                finalize_terminal_swap(config, clients, state, swap_id).await,
+                true,
+            ),
         };
 
-        if let Err(error) = operation {
+        if let Err(mut error) = operation {
             if error.downcast_ref::<AuctionNotAwarded>().is_some() {
                 if status(state, swap_id)?.known {
-                    mark_expired(state, swap_id)?;
-                    continue;
+                    match expire_swap_with_payment_release(clients, state, swap_id).await {
+                        Ok(_) => continue,
+                        Err(cleanup_error) => {
+                            error = cleanup_error
+                                .context("releasing the losing swap's Monero input reservation");
+                        }
+                    }
+                } else {
+                    return Ok(());
                 }
-                return Ok(());
             }
             if error.downcast_ref::<AuctionPending>().is_some() {
                 set_recovery_required(state, swap_id, false)?;
@@ -371,6 +409,9 @@ async fn run_swap(
             }
             sleep(retry_delay).await;
         } else {
+            if exit_on_success {
+                return Ok(());
+            }
             set_recovery_required(state, swap_id, false)?;
         }
     }
@@ -487,40 +528,46 @@ async fn reconcile_committed_terminal_state(
                 canonical_anchor.hash == anchor.hash && canonical_anchor.timestamp >= deadline,
                 "settlement-deadline evidence is no longer canonical"
             );
-            consume_terminal_evm_nonce(state, &contract, swap_id, &record).await?;
+            consume_terminal_evm_nonce(state, contract, swap_id, &record).await?;
             match contract.live_swap(swap_id).await {
                 Ok(confirmed_live) => {
                     ensure_live_matches_snapshot(&confirmed_live, &record)?;
                     if confirmed_live.best_solver == signer {
                         record_bond_loss(
+                            clients,
                             state,
                             swap_id,
                             BondLossReason::SettlementDeadlineReached,
                             anchor.number,
                             anchor.hash,
                             None,
-                        )?;
+                        )
+                        .await?;
                     } else {
                         // The accepted replacement bid refunded this solver's
                         // preflight-approved bidder; no commitment remains.
-                        mark_expired(state, swap_id)?;
+                        expire_swap_with_payment_release(clients, state, swap_id).await?;
                     }
                     Ok(true)
                 }
                 Err(_) => {
-                    reconcile_terminal_event(config, state, &contract, swap_id, &record, signer)
-                        .await
+                    reconcile_terminal_event(
+                        config, clients, state, contract, swap_id, &record, signer,
+                    )
+                    .await
                 }
             }
         }
         Err(_) => {
-            reconcile_terminal_event(config, state, &contract, swap_id, &record, signer).await
+            reconcile_terminal_event(config, clients, state, contract, swap_id, &record, signer)
+                .await
         }
     }
 }
 
 async fn reconcile_terminal_event(
     config: &Config,
+    clients: &ProcessClients,
     state: &StateStore,
     contract: &ChainjumpContract,
     swap_id: [u8; 32],
@@ -557,17 +604,19 @@ async fn reconcile_terminal_event(
     match event.outcome {
         SwapTerminalOutcome::Expired if won_by_this_solver => {
             record_bond_loss(
+                clients,
                 state,
                 swap_id,
                 BondLossReason::SwapExpired,
                 event.block_number,
                 event.block_hash,
                 Some(event.transaction_hash),
-            )?;
+            )
+            .await?;
             Ok(true)
         }
         SwapTerminalOutcome::Expired => {
-            mark_expired(state, swap_id)?;
+            expire_swap_with_payment_release(clients, state, swap_id).await?;
             Ok(true)
         }
         SwapTerminalOutcome::Settled { txid } if won_by_this_solver => {
@@ -576,7 +625,7 @@ async fn reconcile_terminal_event(
         SwapTerminalOutcome::Settled { .. } => {
             // This solver had been outbid and its bond refunded before another
             // solver settled. `Expired` is the local no-more-work state.
-            mark_expired(state, swap_id)?;
+            expire_swap_with_payment_release(clients, state, swap_id).await?;
             Ok(true)
         }
     }
@@ -671,7 +720,8 @@ fn mark_settled_from_event(
     Ok(true)
 }
 
-fn record_bond_loss(
+async fn record_bond_loss(
+    clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
     reason: BondLossReason,
@@ -688,17 +738,7 @@ fn record_bond_loss(
         evidence_transaction_hash: evidence_transaction_hash.map(|hash| format!("{hash:#x}")),
         acknowledged_at_unix_seconds: None,
     };
-    let mut store = open_state(state)?;
-    let record = store.state.record_mut(&key)?;
-    ensure!(
-        record.phase != PaymentPhase::Settled,
-        "cannot record bond loss for a settled swap"
-    );
-    if record.phase != PaymentPhase::Expired {
-        record.advance(PaymentPhase::Expired)?;
-    }
-    store.state.record_bond_loss(loss)?;
-    store.save()?;
+    expire_swap_with_bond_loss(clients, state, swap_id, loss).await?;
     eprintln!(
         "CRITICAL: confirmed bond loss on {key} ({reason:?} at EVM block {evidence_block_number}); all new bidding is halted pending operator investigation and acknowledgement"
     );
@@ -719,15 +759,12 @@ fn report_bond_loss_halt(state: &StateStore) -> Result<()> {
     Ok(())
 }
 
-fn active_swap_ids(config: &Config, state: &StateStore) -> Result<Vec<[u8; 32]>> {
+fn active_swap_ids(state: &StateStore) -> Result<Vec<[u8; 32]>> {
     let store = open_state(state)?;
-    prioritized_active_swap_ids(&store.state, config.policy.maximum_concurrent_swaps)
+    prioritized_active_swap_ids(&store.state)
 }
 
-fn prioritized_active_swap_ids(
-    state: &crate::state::SolverState,
-    maximum: usize,
-) -> Result<Vec<[u8; 32]>> {
+fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<[u8; 32]>> {
     let mut active = state
         .swaps
         .iter()
@@ -750,22 +787,12 @@ fn prioritized_active_swap_ids(
         })
         .collect::<Result<Vec<_>>>()?;
     active.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
-    // The configured limit bounds new exposure, not recovery. If an operator
-    // lowers it below the number of existing commitments, omitting even one
-    // worker can omit the owner of an interrupted wallet/prover operation and
-    // deadlock every selected swap behind it.
-    let committed = active
-        .iter()
-        .filter(|(_, key)| {
-            state
-                .swaps
-                .get(*key)
-                .is_some_and(|record| record.phase >= PaymentPhase::BidBroadcast)
-        })
-        .count();
+    // The configured limit bounds only fresh exposure. Every durable record
+    // must run even after the operator lowers it: an interrupted pre-bid
+    // reservation owns wallet cleanup, while a committed record may own an
+    // EVM/prover operation. Omitting either can block every other worker.
     active
         .into_iter()
-        .take(maximum.max(committed))
         .map(|(_, key)| parse_state_swap_id(key))
         .collect()
 }
@@ -782,6 +809,7 @@ fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
             .iter()
             .filter(|(_, record)| {
                 matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+                    && !record.payment_inputs_reserved
                     && (record.bid_raw_transaction.is_none() || record.bid_nonce_consumed)
                     && (record.settlement_raw_transaction.is_none()
                         || record.settlement_nonce_consumed)
@@ -822,6 +850,17 @@ async fn finalize_terminal_swap(
         }
         consume_terminal_evm_nonce(state, &clients.ethereum, swap_id, &record).await?;
     }
+    if open_state(state)?
+        .state
+        .record(&format_swap_id(swap_id))?
+        .is_some_and(|record| record.payment_inputs_reserved)
+    {
+        eprintln!(
+            "CRITICAL: terminal swap {} retains inputs for a possibly relayed, unconfirmed Monero transaction; state is preserved and new bidding remains halted",
+            format_swap_id(swap_id)
+        );
+        return Ok(());
+    }
     remove_finished_swap(config, state, swap_id)
 }
 
@@ -836,17 +875,6 @@ fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) 
     forget_terminal_swap(state, swap_id)
 }
 
-fn mark_expired(state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
-    let mut store = open_state(state)?;
-    let key = format_swap_id(swap_id);
-    let record = store.state.record_mut(&key)?;
-    if !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired) {
-        record.advance(PaymentPhase::Expired)?;
-        store.save()?;
-    }
-    Ok(())
-}
-
 fn ensure_bid_admission_open(state: &StateStore) -> Result<()> {
     let store = open_state(state)?;
     store.state.ensure_new_bid_allowed()
@@ -859,8 +887,6 @@ fn arm_recovery_after_restart(state: &StateStore) -> Result<()> {
         if (matches!(
             record.phase,
             PaymentPhase::BidBroadcast
-                | PaymentPhase::PaymentPreparing
-                | PaymentPhase::PaymentPrepared
                 | PaymentPhase::ProofSubmitting
                 | PaymentPhase::SettlementBroadcast
         ) || record.proof_submission_pending)
@@ -908,6 +934,10 @@ fn forget_terminal_swap(state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
             && (record.settlement_raw_transaction.is_none() || record.settlement_nonce_consumed),
         "refusing to remove a terminal swap with an unconsumed EVM nonce"
     );
+    ensure!(
+        !record.payment_inputs_reserved,
+        "refusing to remove a terminal swap with reserved Monero inputs"
+    );
     store.state.swaps.remove(&key);
     store.save()
 }
@@ -919,10 +949,12 @@ fn open_state(state: &StateStore) -> Result<StateSession<'_>> {
 const fn next_action(phase: PaymentPhase) -> NextAction {
     match phase {
         PaymentPhase::Observed => NextAction::DetermineBid,
+        PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared => {
+            NextAction::DiscardReservation
+        }
         PaymentPhase::BidBroadcast => NextAction::ResumeBid,
         PaymentPhase::BidConfirmed => NextAction::ConfirmAward,
-        PaymentPhase::Awarded | PaymentPhase::PaymentPreparing => NextAction::PreparePayment,
-        PaymentPhase::PaymentPrepared => NextAction::RelayPayment,
+        PaymentPhase::Awarded => NextAction::RelayPayment,
         PaymentPhase::PaymentRelayed => NextAction::ConfirmPayment,
         PaymentPhase::PaymentConfirmed => NextAction::BuildWitness,
         PaymentPhase::WitnessBuilt
@@ -983,17 +1015,14 @@ mod tests {
             next_action(PaymentPhase::BidConfirmed),
             NextAction::ConfirmAward
         );
-        assert_eq!(
-            next_action(PaymentPhase::Awarded),
-            NextAction::PreparePayment
-        );
+        assert_eq!(next_action(PaymentPhase::Awarded), NextAction::RelayPayment);
         assert_eq!(
             next_action(PaymentPhase::PaymentPreparing),
-            NextAction::PreparePayment
+            NextAction::DiscardReservation
         );
         assert_eq!(
             next_action(PaymentPhase::PaymentPrepared),
-            NextAction::RelayPayment
+            NextAction::DiscardReservation
         );
         assert_eq!(
             next_action(PaymentPhase::PaymentRelayed),
@@ -1063,13 +1092,13 @@ mod tests {
         record.intent_deadline_timestamp = Some(100);
 
         assert_eq!(
-            prioritized_active_swap_ids(&state, 2).unwrap(),
+            prioritized_active_swap_ids(&state).unwrap(),
             vec![[0x03; 32], [0x02; 32]]
         );
     }
 
     #[test]
-    fn lowered_worker_limit_never_omits_an_irreversible_stage_owner() {
+    fn awarded_relay_outranks_uncommitted_cleanup_without_omitting_its_worker() {
         let config = config();
         let directory = tempfile::tempdir().unwrap();
         let store =
@@ -1085,16 +1114,16 @@ mod tests {
         let record = state.record_mut(&operation_owner).unwrap();
         record.phase = PaymentPhase::PaymentPrepared;
         record.intent_deadline_timestamp = Some(200);
+        state
+            .ensure_shared_stage_turn(&earlier, SharedStage::MoneroWallet)
+            .unwrap();
         assert!(
             state
-                .ensure_shared_stage_turn(&earlier, SharedStage::MoneroWallet)
+                .ensure_shared_stage_turn(&operation_owner, SharedStage::MoneroWallet)
                 .is_err()
         );
-        state
-            .ensure_shared_stage_turn(&operation_owner, SharedStage::MoneroWallet)
-            .unwrap();
         assert_eq!(
-            prioritized_active_swap_ids(&state, 1).unwrap(),
+            prioritized_active_swap_ids(&state).unwrap(),
             vec![[0x04; 32], [0x05; 32]]
         );
     }

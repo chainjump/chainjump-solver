@@ -69,7 +69,8 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   Independently record and verify the EVM signer, account-zero Monero primary address, and requester
   address; the solver derives or queries them instead of accepting duplicate address settings.
   Neither signing key may be used outside this solver because automatic nonce/request recovery
-  assumes exclusivity.
+  assumes exclusivity. Do not create wallet transactions or change account-zero freeze flags while
+  the solver is active.
 - Operate one fully synchronized trusted Monero mainnet daemon. Keep the authenticated official
   wallet RPC on loopback only; require validated TLS for every remote Ethereum, Monero daemon, and
   prover RPC, and authenticate private services.
@@ -83,19 +84,31 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
   strict 10% component-price and provider-ratio TWAP boundaries, the exact 2% cross-provider ratio
   boundary, and the configured exact bid-price multiplier and fixed XMR subtraction.
-- Review `maximum_concurrent_swaps` against host capacity and the derived settlement-time reserve.
-  Rehearse a burst beyond the limit and verify that committed swaps run first, excess uncommitted intents are neither persisted nor
-  bid, autonomous task count stays bounded, completed records are removed, the state remains below
-  16 MiB, and a restart preserves the EVM nonce high-water mark. Then lower the limit
-  below the existing commitment count and verify every commitment—including a later-deadline owner
-  of an interrupted wallet/prover operation—still receives a recovery worker.
+- Select `maximum_concurrent_swaps` from 1 through 256; the example uses 4. Fund account zero with
+  at least that exposure in independently mature outputs, with fee headroom. Confirm completed
+  records are removed, state remains below 16 MiB, restart preserves the EVM nonce high-water mark,
+  and every pre-existing recovery commitment still receives a worker after the limit is lowered.
 - Keep an uncommitted candidate failing pricing, economics, and preflight through auction end, call
   `expire()`, and verify its transient worker exits without another `getSwap` call and immediately
   releases capacity for a later intent.
-- Rehearse several active swaps at once. Hold one after payment confirmation until a later Monero
-  block satisfies its PoW threshold and verify later swaps can prepare and relay payments, submit
-  proof requests, and settle. Also verify multiple durable proof candidates can be polled and
-  verified concurrently while only one paid-response ambiguity holds the requester nonce gate.
+- Rehearse two 4 XMR candidates against one mature 10 XMR output. Verify the first exact unrelayed
+  transaction is journaled and its key image frozen before its bid, then the second transfer fails
+  before signing a bid even though aggregate value appears sufficient. Hard-kill before journaling,
+  after journaling, between individual freezes, after all freezes, and after bid persistence. Verify
+  pre-bid records thaw and disappear, committed records retain the exact payment, and a wallet RPC
+  restart causes durable logical freezes to be replayed before new coin selection. Persist a freeze,
+  thaw it without a subsequent wallet save, restart the wallet, and verify startup or the mandatory
+  preflight reconciliation removes and stores the resulting orphan before unlocked balance is
+  checked. Inject wallet `store` failure for an unspent release and verify solver ownership remains
+  set and no bid is signed. Inject the same failure after trusted payment inclusion and verify
+  `payment_confirmed`, witness construction, proving, and settlement still advance. Confirm the
+  cleanup failure neither restarts the supervisor nor interrupts unrelated recovery. Advance another
+  swap to `awarded` while cleanup is failing and verify its stored transaction gets wallet priority
+  and relays. Confirm the solver never waits for the first transaction's roughly 6 XMR change to
+  mature for ten blocks.
+  Rehearse a larger payment combining several free outputs and verify all are reserved. Also verify
+  multiple proof candidates and different swaps can be polled while only one paid-response ambiguity
+  holds the requester nonce gate.
 - Rehearse a lost SP1 submit response and multiple matching history entries. Confirm that one SDK
   submission sends one fixed-nonce paid RPC, all matches remain recoverable, the first locally valid
   proof settles, no replacement is created while an existing request can finish in time, and the
@@ -107,10 +120,10 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   auction becomes canonical and terminal, verify the runner rebroadcasts those bytes, accepts a
   finalized revert only to consume the nonce, and processes that lower durable nonce before any
   later transaction. Verify differing provider mempools do not change the locally assigned nonce.
-- Set `maximum_artifact_storage_mib` above measured worst-case artifacts for all concurrent active
-  swaps while retaining substantial filesystem headroom. Interrupt each witness/proof write before
-  installation and verify restart removes only its exact owner-only `.partial`, never accepts a
-  partial final artifact, and regenerates it. Rehearse exact per-swap cleanup, a crash between the
+- Set `maximum_artifact_storage_mib` above measured worst-case artifacts for all admitted swaps and
+  any pre-existing recovery commitments while retaining substantial filesystem headroom. Interrupt
+  each witness/proof write before installation and verify restart removes only its exact owner-only
+  `.partial`, never accepts a partial final artifact, and regenerates it. Rehearse exact per-swap cleanup, a crash between the
   terminal save and cleanup, and an over-threshold condition. Confirm unknown files are not deleted,
   recovery continues, and every fresh bid fails closed until usage falls below the cap.
 - Rehearse a total pricing outage while swaps are in every durable phase. Confirm it blocks only new
@@ -123,11 +136,11 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 - Review `maximum_xmr`, `maximum_bond_wei`, the independent derived economic check,
   aggregate worst-case requester funding and its extra one-request-or-larger PROVE cushion,
   fee/proof/EVM reserves, the three-block Monero propagation/inclusion budget, the enforced
-  three-block Ethereum floor, the configured concurrent settlement reserve and window, the
+  three-block Ethereum floor, the concurrency-derived settlement reserve and window, the
   configured difficulty multiplier, the enforced 99.9% qualification policy, confirmation depths,
   and all timeouts as explicit loss limits.
 - Review `minimum_seconds_before_payment` as an explicit bond-versus-XMR loss decision. Rehearse
-  that exactly the configured boundary permits preparation/relay, one second less refuses both,
+  that exactly the configured boundary permits pre-bid reservation/relay, one second less refuses both,
   restart does not bypass it before a relay attempt, an interrupted first relay is treated as
   possibly sent, and a payment already relayed continues through proof and settlement.
 - Rehearse `tip + 1` acceptance and beyond-next-height rejection, wallet/prover ambiguous

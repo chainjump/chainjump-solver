@@ -36,7 +36,9 @@ bid_price_multiplier = "0.99"
 bid_fixed_subtraction_xmr = "0.003"
 
 [policy]
-maximum_concurrent_swaps = 3
+# Each admitted bid first reserves the exact mature wallet inputs selected for
+# its unrelayed payment. Raise only after funding enough independent outputs.
+maximum_concurrent_swaps = 4
 maximum_xmr = 5
 maximum_bond_wei = 10000000000000000000
 minimum_profit_wei = 10000000000000000

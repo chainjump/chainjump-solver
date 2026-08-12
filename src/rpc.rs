@@ -422,7 +422,10 @@ impl MoneroWallet {
 
     pub async fn balance(&self) -> Result<WalletBalance> {
         self.http
-            .json_rpc("get_balance", json!({"account_index": 0, "strict": true}))
+            // `strict = false` excludes inputs spent by an unconfirmed outgoing
+            // transaction, matching the wallet's transaction-selection rules.
+            // `strict = true` excludes them only after their spend is mined.
+            .json_rpc("get_balance", json!({"account_index": 0, "strict": false}))
             .await
     }
 
@@ -473,7 +476,91 @@ impl MoneroWallet {
             transfer.amount == request.amount,
             "wallet prepared a different destination amount"
         );
+        ensure!(
+            !transfer.spent_key_images.key_images.is_empty(),
+            "wallet omitted payment input key images"
+        );
+        let mut unique = std::collections::HashSet::new();
+        ensure!(
+            transfer
+                .spent_key_images
+                .key_images
+                .iter()
+                .all(|key_image| {
+                    key_image.len() == 64
+                        && key_image.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && key_image == &key_image.to_ascii_lowercase()
+                        && unique.insert(key_image)
+                }),
+            "wallet returned malformed or duplicate payment input key images"
+        );
         Ok(transfer)
+    }
+
+    pub async fn freeze_output(&self, key_image: &str) -> Result<()> {
+        ensure_key_image(key_image)?;
+        let _: EmptyWalletResponse = self
+            .http
+            .json_rpc("freeze", json!({"key_image": key_image}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn thaw_output(&self, key_image: &str) -> Result<()> {
+        ensure_key_image(key_image)?;
+        let _: EmptyWalletResponse = self
+            .http
+            .json_rpc("thaw", json!({"key_image": key_image}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn output_frozen(&self, key_image: &str) -> Result<bool> {
+        ensure_key_image(key_image)?;
+        let result: FrozenOutput = self
+            .http
+            .json_rpc("frozen", json!({"key_image": key_image}))
+            .await?;
+        Ok(result.frozen)
+    }
+
+    /// Return every explicitly frozen, unspent output in account zero. An
+    /// empty subaddress filter deliberately covers the whole account.
+    pub async fn frozen_unspent_output_key_images(&self) -> Result<Vec<String>> {
+        let result: IncomingTransfers = self
+            .http
+            .json_rpc(
+                "incoming_transfers",
+                json!({
+                    "transfer_type": "available",
+                    "account_index": 0,
+                    "subaddr_indices": [],
+                }),
+            )
+            .await?;
+        let mut unique = std::collections::HashSet::new();
+        let mut frozen = Vec::new();
+        for transfer in result.transfers {
+            ensure!(
+                !transfer.spent,
+                "wallet returned a spent output in its available transfer set"
+            );
+            if transfer.frozen {
+                ensure_key_image(&transfer.key_image)?;
+                ensure!(
+                    unique.insert(transfer.key_image.clone()),
+                    "wallet returned a duplicate frozen output key image"
+                );
+                frozen.push(transfer.key_image);
+            }
+        }
+        Ok(frozen)
+    }
+
+    /// Persist the wallet cache after changing output freeze flags.
+    pub async fn store(&self) -> Result<()> {
+        let _: EmptyWalletResponse = self.http.json_rpc("store", json!({})).await?;
+        Ok(())
     }
 
     pub async fn relay_transfer(&self, tx_metadata: &str) -> Result<String> {
@@ -645,6 +732,12 @@ pub struct PreparedTransfer {
     pub tx_key: Zeroizing<String>,
     pub tx_metadata: String,
     pub tx_blob: String,
+    pub spent_key_images: SpentKeyImages,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct SpentKeyImages {
+    pub key_images: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -739,6 +832,36 @@ struct CheckTransactionProof {
     received: u64,
     in_pool: bool,
     confirmations: u64,
+}
+
+#[derive(Deserialize)]
+struct EmptyWalletResponse {}
+
+#[derive(Deserialize)]
+struct FrozenOutput {
+    frozen: bool,
+}
+
+#[derive(Deserialize)]
+struct IncomingTransfers {
+    transfers: Vec<IncomingTransfer>,
+}
+
+#[derive(Deserialize)]
+struct IncomingTransfer {
+    spent: bool,
+    key_image: String,
+    frozen: bool,
+}
+
+fn ensure_key_image(key_image: &str) -> Result<()> {
+    ensure!(
+        key_image.len() == 64
+            && key_image.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && key_image == key_image.to_ascii_lowercase(),
+        "Monero key image must be canonical lowercase 32-byte hex"
+    );
+    Ok(())
 }
 
 fn endpoint(base: &Url, method_path: &str) -> Result<Url> {
@@ -896,7 +1019,8 @@ mod tests {
                     "tx_hash": "11".repeat(32),
                     "tx_key": "22".repeat(32),
                     "tx_metadata": "aabb",
-                    "tx_blob": "ccdd"
+                    "tx_blob": "ccdd",
+                    "spent_key_images": {"key_images": ["33".repeat(32)]}
                 }
             })
             .to_string()
@@ -911,7 +1035,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.tx_blob, "ccdd");
+        assert_eq!(prepared.spent_key_images.key_images, vec!["33".repeat(32)]);
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_output_reservation_uses_official_key_image_methods() {
+        let key_image = "33".repeat(32);
+        for (method, result) in [
+            ("freeze", json!({})),
+            ("frozen", json!({"frozen": true})),
+            ("thaw", json!({})),
+        ] {
+            let expected_key_image = key_image.clone();
+            let (url, server) = serve_once(move |request| {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["method"], method);
+                assert_eq!(body["params"]["key_image"], expected_key_image);
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string()
+            });
+            let wallet = MoneroWallet::new(url, None).unwrap();
+            match method {
+                "freeze" => wallet.freeze_output(&key_image).await.unwrap(),
+                "frozen" => assert!(wallet.output_frozen(&key_image).await.unwrap()),
+                "thaw" => wallet.thaw_output(&key_image).await.unwrap(),
+                _ => unreachable!("fixed method list"),
+            }
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -956,6 +1108,33 @@ mod tests {
         });
         let wallet = MoneroWallet::new(url, None).unwrap();
         assert_eq!(wallet.height().await.unwrap(), 123);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_balance_uses_current_spendability() {
+        let (url, server) = serve_once(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "get_balance");
+            assert_eq!(body["params"]["account_index"], 0);
+            assert_eq!(body["params"]["strict"], false);
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "balance": 5_000_000_000_000_u64,
+                    "unlocked_balance": 0,
+                    "blocks_to_unlock": 10
+                }
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let balance = wallet.balance().await.unwrap();
+        assert_eq!(balance.balance, 5_000_000_000_000);
+        assert_eq!(balance.unlocked_balance, 0);
+        assert_eq!(balance.blocks_to_unlock, 10);
         server.join().unwrap();
     }
 

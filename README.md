@@ -1,12 +1,13 @@
 # Chainjump solver
 
-This repository is the deployment-candidate host-side solver for Chainjump protocol v0.4. It bids
-in the ETH-to-XMR auction, creates one ordinary Monero payment after the award is final, constructs
+This repository is the deployment-candidate host-side solver for Chainjump protocol v0.4. It
+prepares and reserves one ordinary Monero payment before bidding in the ETH-to-XMR auction, relays
+that exact transaction only after the award is final, constructs
 the fixed guest witness, submits a resumable SP1 Groth16 request, and settles the immutable
 Ethereum contract.
 
-The implementation and offline test suites are complete, but this is not yet an approval to use
-real funds. The pinned protocol release explicitly has no proof for its current ELF/vkey and still
+This implementation is not yet an approval to use real funds. The current concurrency changes have
+not been test-run, and the pinned protocol release has no proof for its current ELF/vkey and still
 requires independent cryptographic, Solidity, economic, privacy, and operational review. No
 network proof was generated while implementing or testing this solver. See
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
@@ -21,9 +22,10 @@ The solver is fail-closed around money-moving actions:
 - a signed EVM transaction is stored before it is broadcast, so retries resend the same bytes;
 - integrity-critical Ethereum reads and confirmed receipts must agree across the primary and at
   least one independently operated secondary provider;
-- Monero payment creation and paid proof submission receive durable pre-commit markers; an
-  interrupted unrelayed wallet call is safely retried, while each paid proof RPC is one-shot with
-  its fixed nonce persisted first and no swap may exceed three total attempts;
+- the complete unrelayed Monero payment and its exact input key images are durable before wallet
+  freezes and before an EVM bid; interrupted pre-bid reservation is discarded safely, while each
+  paid proof RPC is one-shot with its fixed nonce persisted first and no swap may exceed three total
+  attempts;
 - the Monero transaction is created with `do_not_relay`; its official-wallet metadata, exact raw
   bytes, and locally derived `OutProofV2` are persisted together before relay, and the raw bytes,
   fee, transaction keys, proof, and wallet-returned txid are cross-bound;
@@ -69,8 +71,8 @@ release against an uncommitted or different protocol checkout.
 - authenticated or otherwise access-controlled RPC services; every non-loopback Ethereum, Monero
   daemon, and prover endpoint must use HTTPS.
 
-Monero wallet RPC supports the `get_address`, `get_height`, `transfer`, `relay_tx`,
-`check_tx_proof`, and `validate_address` calls used here. The daemon must support `get_block`,
+Monero wallet RPC supports the `get_address`, `get_height`, `transfer`, `freeze`, `thaw`, `frozen`,
+`incoming_transfers`, `store`, `relay_tx`, `check_tx_proof`, and `validate_address` calls used here. The daemon must support `get_block`,
 `get_block_header_by_height`, `get_info`, `get_transactions`, and `send_raw_transaction`. The solver requests
 `prune=true, split=true` for the payment representation and `false, false` for the complete miner
 transaction. See the
@@ -139,10 +141,10 @@ the request limits at 6,500,000,000 cycles and 8,000,000,000 PGU in code. Those 
 substitute for measuring a fresh fulfilled proof for the current ELF.
 
 `policy.minimum_settlement_window_seconds` and `policy.maximum_difficulty_multiplier` are
-operator-selectable admission limits. The minimum window must cover one parallel award/payment/proof
-path, one common safety margin, and one serialized EVM confirmation budget for every configured
-concurrent swap. With the example's three-swap limit that derived reserve is 3,300 seconds; the
-example independently selects a 7,200-second minimum. The example difficulty multiplier is `4`, but
+operator-selectable admission limits. The minimum window must cover the award/payment/proof path,
+one common safety margin, and the serialized EVM confirmation budget. With the example's four-swap
+limit, the derived reserve is 3,420 seconds; the example independently selects a 7,200-second minimum.
+The example difficulty multiplier is `4`, but
 validation accepts any nonzero integer; the qualification-probability and usable-link checks remain
 independent admission limits.
 `minimum_qualification_probability_ppm` is also configurable from `999000` (99.9%) through
@@ -152,11 +154,34 @@ recoverable exact-transaction rebroadcast rather than abandoning or replacing th
 the example uses 600 seconds. Preparation and the first relay attempt require the provider-agreed
 EVM timestamp to leave at least that many seconds before `deadlineTimestamp`, so exactly 600 seconds
 is accepted and 599 is rejected with the example. The award receipt timeout plus this cutoff must
-fit within the solver's minimum accepted settlement window. `maximum_concurrent_swaps` bounds
-admission of uncommitted work; the example permits 3. New intents beyond that limit are ignored
-before any bid is signed. Every existing commitment always
-gets a recovery worker, so lowering the value below the current commitment count temporarily runs
-more workers than the new limit instead of stranding an irreversible operation owner.
+fit within the solver's minimum accepted settlement window. Validation accepts
+`maximum_concurrent_swaps` from 1 through 256; the example selects 4. Every existing commitment gets
+a recovery worker even if the operator later lowers the limit.
+
+Concurrency is enforced by actual wallet input allocation, not aggregate XMR arithmetic. Before
+signing a bid, the solver asks account zero to construct the exact `do_not_relay` payment, parses its
+real-input key images from the signed bytes, checks them against the wallet response, journals the
+complete transaction and a logical reservation, then freezes and verifies every selected input.
+Only then may it sign the EVM bid. The serialized wallet gate and replay of every durable logical
+freeze before later coin selection prevent two candidate transactions from selecting the same
+output, including after a wallet-service restart. Startup, fresh-bid preflight, and every fresh
+coin-selection boundary also thaw frozen, unspent account-zero outputs absent from the durable
+reservation set. Any changed freeze set is sent through the wallet's `store` RPC. Releasing an
+unspent reservation likewise thaws, verifies, and stores the wallet before solver state forgets the
+key images; a storage failure re-freezes them in memory and preserves the logical reservation. Once
+payment inclusion is verified, the inputs are already spent: confirmation advances immediately and
+does not depend on wallet-cache maintenance.
+
+For example, one mature 10 XMR output may numerically appear to cover two 4 XMR payments plus fees.
+The first prepared payment freezes that sole output, so construction of the second payment fails
+before its bid and bond exist. The solver never assumes the roughly 6 XMR change will become usable:
+that change would require first-payment inclusion and then Monero's ten-block spendable age, roughly
+20 target minutes. To sustain four concurrent bids, fund account zero with enough independently
+mature outputs. This is not a fixed one-output-per-swap partition: a larger payment may combine
+several free outputs, and that exact set is then unavailable to other bids.
+`get_balance(strict = false)` remains an additional current-spendability check which excludes a
+height-zero pool spend, but it is not treated as a pre-bid reservation mechanism.
+
 `storage.maximum_artifact_storage_mib` is the fresh-bid admission threshold for autonomous
 witness/proof files; the example permits 1,024 MiB. Existing recovery continues above the
 threshold. Runner artifacts live in a directory derived from the exact state filename, and terminal
@@ -222,46 +247,45 @@ That uses the default `config/solver.toml`; pass `--config PATH` only when the p
 elsewhere.
 
 The command continuously scans `IntentCreated` logs through all configured Ethereum providers and
-requires exact agreement. It admits at most `maximum_concurrent_swaps` unresolved swaps and
-runs an independently resumable task for each. If the configured value is later lowered below the
-number already committed, all commitments still run and only new admission remains capped.
+requires exact agreement. It admits up to `maximum_concurrent_swaps` and runs one independently
+resumable task for each. Existing commitments still run if the operator later lowers the cap.
 Committed swaps are scheduled before transient auction candidates and then by earliest settlement
 deadline. When admission is full, additional uncommitted intents are skipped before persistence or
 bidding; this intentionally sacrifices opportunity instead of allowing an RPC burst to exhaust the
 host. Each transient worker carries the canonical auction-end timestamp derived during discovery and
 checks it before reading the live swap on every retry. It exits and releases its slot at auction end
-even if the user's `expire()` call has already deleted the live contract record. A Monero
-confirmation or proof wait for one swap therefore does not stop bounded discovery or other admitted
-work. A worker obtains current fiat prices, calculates the bid, performs preflight,
-signs and confirms the bid, waits for the canonical award, prepares and relays XMR only after a win,
-confirms and if needed repropagates that payment, builds the witness, requests and locally verifies
-the Groth16 proof, then signs and confirms settlement. Losing or rejecting an auction creates no
-Monero transaction.
+even if the user's `expire()` call has already deleted the live contract record. A worker obtains
+current fiat prices, calculates the bid, performs preflight, constructs and reserves the exact
+unrelayed XMR transaction, signs and confirms the bid, waits for the canonical award, and relays only
+that transaction after a win. It then confirms and if needed repropagates the payment, builds the
+witness, requests and locally verifies the Groth16 proof, and signs and confirms settlement. A
+failed pre-bid check leaves no record; a lost or reverted bid thaws its never-relayed inputs.
 
 The runner constructs one process-owned client set at startup, including one client for each
 configured endpoint; the SP1 clients are initialized once on first use. Each individual client
-serializes its calls so two swap workers never use the same client simultaneously. The lock covers
+serializes its calls, including when recovery state contains multiple commitments. The lock covers
 only the active call, not the sleep between receipt, block, PoW, or proof-status polls. Different
-endpoints and independent waiting swaps therefore continue concurrently. Contract deployment
-attestation is also performed once at startup and reused by every worker.
+endpoints therefore remain independently usable. Contract deployment attestation is also performed
+once at startup and reused by every worker.
 
-Payment preparation and relay are serialized only while a worker is using the shared wallet. A
-preparing or prepared unrelayed transaction is resolved before another swap may select outputs;
-once it is relayed, other swaps may prepare and relay while the first independently waits for
-confirmation and qualifying PoW. Paid proof-request creation is nonce-ordered through the dedicated
-requester, but multiple requests with durable IDs may wait and verify concurrently. Only an
-unresolved one-shot response holds that nonce-ordering gate. EVM transactions use contiguous nonces:
+Payment construction, input freeze/thaw, and relay calls are serialized, but long payment-inclusion
+waits are not. A complete unrelayed transaction is journaled before its selected key images are
+frozen, and every durable logical reservation is reconciled before another wallet coin-selection
+call. A committed `awarded` payment relay has wallet priority over uncommitted reservation cleanup,
+startup reconciliation, and new payment construction; awarded relays are earliest-deadline first.
+Cleanup RPC or wallet-store failures retry only in the worker which owns that reservation and do not
+stop unrelated recovery workers. Paid proof-request creation is nonce-ordered through the dedicated
+requester, but multiple requests already present in recovery state may wait and verify concurrently.
+Only an unresolved one-shot response holds that nonce-ordering gate. EVM transactions use contiguous nonces:
 the lowest durable nonce confirms before another transaction is signed, and the earliest-deadline
 settlement which is actually proof-ready takes priority over fresh bids. A non-ready earlier swap
 does not block it. One process-owned state repository serializes durable updates. Independent async
 gates serialize only signing, wallet spending, and paid proof submission, without serializing chain,
 PoW, or proof waits across swaps.
-Before signing each new bid, the solver reserves XMR, fee, bond, bid-gas, settlement-gas, and three
-configured maximum SP1 request costs for every outstanding swap. Timing admission does not multiply
-Monero confirmation or proof-generation waits by the active-swap count because those waits run
-concurrently. Instead, configuration validation and each intent's preflight reserve one parallel
-award/payment/proof path, one common safety margin, and
-`maximum_concurrent_swaps * evm_submission_seconds` for nonce-ordered confirmations. The first
+Before signing each new bid, the solver reserves the exact Monero inputs selected for that payment
+and checks aggregate bond, bid-gas, settlement-gas, and three-attempt SP1 funding for every
+outstanding swap. Configuration validation charges serialized EVM confirmation time for every
+configured concurrent slot while long Monero/proof waits remain parallel. The first
 transaction adopts the dedicated signer's provider-agreed confirmed nonce at the common block;
 every subsequent allocation advances a durable nonce high-water mark which remains after completed
 records are removed. A terminal swap whose signed bid was never confirmed first rebroadcasts the
@@ -270,10 +294,11 @@ becoming terminal. State rejects a duplicate, gap, wrong signer, wrong chain/con
 calldata/state mismatch. Do not use the dedicated Ethereum signer or SP1 requester outside this solver;
 external nonce use violates the operating model and is not repaired automatically.
 
-An unresolved bid keeps its prospective XMR, ETH, and proof funding reserved. Once the canonical
-auction result proves that the bid lost, its record advances to `expired` and is excluded from every
-future aggregate reservation. Multiple wins are allowed to remain active and queue at the shared
-wallet, prover, and EVM nonce boundaries.
+An unresolved bid keeps its exact Monero inputs and prospective ETH/proof funding reserved. Once the
+canonical auction result proves that the bid lost, the wallet inputs are verified thawed in the same
+durable transition that marks the swap `expired`. Multiple wins remain active and wait independently
+for payment inclusion, qualifying PoW, or proofs while only short wallet, prover-submission, and EVM
+nonce boundaries serialize.
 
 Before committing a bid, failed pricing or preflight exits without changing state. Once a bid has
 been durably committed, pricing is no longer consulted: the process remains active and retries
@@ -285,10 +310,16 @@ An automatic service restart must use the same OS user, configuration, persisten
 wallet account, and artifact filesystem, with no overlapping solver process. Prefer absolute paths;
 otherwise configure a fixed systemd `WorkingDirectory` and order the persistent mount before the
 service. A short restart is recoverable, but elapsed chain time still counts against each swap's
-deadline.
+deadline. Startup launches every existing recovery worker before attempting to reconcile the
+dedicated wallet's account-zero freeze flags in both directions. Failure is reported without
+stopping those workers; every fresh bid repeats the reconciliation before its balance-gated
+preflight and immediately before coin selection, and therefore remains blocked until it succeeds.
 
-The state schema is strict and atomically replaced. Terminal swap records are removed after any
-persisted EVM nonce is canonically consumed; bond-loss evidence remains durable separately. A save
+The state schema is strict and atomically replaced. It includes each payment's sensitive wallet
+relay metadata and selected key images. Terminal swap records are removed after any persisted EVM
+nonce is canonically consumed and all input reservations are released; bond-loss evidence remains
+durable separately. A possibly relayed but still unconfirmed payment retains its terminal record
+and freezes, halting new bids rather than risking reuse. A save
 is refused before replacing the last recoverable file if JSON would exceed 16 MiB. The durable EVM
 nonce high-water mark survives terminal-record removal.
 
@@ -301,12 +332,13 @@ eviction. If files in the managed directory reach
 `maximum_artifact_storage_mib`, committed recovery continues and fresh bids stop until usage falls
 below the threshold.
 
-The derived concurrent timing reserve and proof-latency estimate govern new-bid admission only.
+The derived settlement timing reserve and proof-latency estimate govern new-bid admission only.
 Once a bid is signed, neither estimate blocks recovery. A separate
-`minimum_seconds_before_payment` loss limit still applies before the irreversible payment boundary:
+`minimum_seconds_before_payment` loss limit still applies before pre-bid payment construction and
+again before the irreversible relay boundary:
 if less than the configured time remains,
-the solver does not prepare or initiate relay of XMR, preferring a possible bond loss over sending
-payment when settlement success is too unlikely. Immediately before the first relay call, the
+the solver does not reserve a new payment or initiate relay of XMR when settlement success is too
+unlikely. Immediately before the first relay call, the
 solver durably records that relay may have started. From that point the cutoff no longer applies,
 because a lost RPC response may hide a sent transaction; exact-transaction relay recovery,
 confirmation, proof generation/recovery, and settlement continue while the provider-agreed EVM
@@ -317,8 +349,9 @@ registration, current prover quote/caps, and live requester balance immediately 
 aggregate reservation/signing boundary. No cached prover result authorizes a bid. Pricing,
 prover-readiness, preflight, and candidate-specific failures block new bids only. If any committed
 worker encounters an error, a durable recovery hold blocks all new bids while every committed swap
-keeps retrying. Restart re-arms the hold only for phases interrupted inside an ambiguous wallet,
-prover-submission, or EVM operation; ordinary auction, confirmation, qualifying-PoW, known-proof, and
+keeps retrying. Restart re-arms the hold only for phases interrupted inside an ambiguous
+prover-submission or EVM operation; an uncommitted `payment_preparing`/`payment_prepared` record is
+thawed and discarded. Ordinary auction, confirmation, qualifying-PoW, known-proof, and
 other read-only waits resume without being classified as failures. A confirmed settlement-deadline
 loss or `SwapExpired` event won by this signer instead
 sets a separate durable bond-loss halt. It blocks every fresh bid across restarts without stopping
@@ -346,19 +379,20 @@ retained for inspection and controlled diagnostics.
 Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor
 is checked again immediately before the solver sends XMR. A deep EVM reorganization therefore fails
-closed before payment. The runner begins payment immediately after this finalized award check; it
-does not wait for any additional Monero blocks before preparing or relaying the transaction, but it
-does require the configured `minimum_seconds_before_payment` to remain. The same cutoff is checked
-again immediately before initiating relay after the live award and canonical anchor are
-revalidated.
+closed before relay. The transaction was already signed and its inputs frozen before bidding; after
+the finalized award check the runner does not wait for any additional Monero blocks before relaying
+it. The configured `minimum_seconds_before_payment` cutoff is checked both when reserving the
+payment and immediately before initiating relay after the live award and anchor are revalidated.
 
 The solver accepts `minPaymentHeight` through the next block after the trusted Monero daemon's
 tip. Thus `tip + 1` is immediately relayable, while `tip + 2` is rejected rather than waited on.
-Payment preparation and relay repeat that check. If the official wallet call is interrupted in
-`payment_preparing`, the runner automatically revalidates the award and asks
-`monero-wallet-rpc` to construct a replacement with `do_not_relay = true`. The lost call did not
-commit or broadcast a transaction or mark its selected outputs spent. Only a successfully returned
-and durably stored transaction can proceed to relay.
+Pre-bid payment reservation and relay repeat that check. If the process stops before the wallet
+response is journaled, no bid or freeze exists and the unrelayed result can be forgotten. Once the
+complete response is journaled, `payment_preparing` means the logical reservation exists but all
+wallet freezes may not yet have been verified; `payment_prepared` means they were. A restart in
+either pre-bid phase thaws the recorded key images, deletes the uncommitted record, and returns the
+intent to fresh pricing and preflight. Once `bid_broadcast` is durable, recovery never replaces its
+bound Monero transaction.
 
 If a relayed payment is still not included after two trusted-daemon Monero blocks, the solver sends
 the same stored raw bytes to every configured `rebroadcast_daemon_urls` endpoint. At least one must
@@ -394,8 +428,9 @@ the RPC is recovered from unchanged requester nonce and empty history; that defi
 record is reclaimed rather than consuming one of the three paid slots. It does not cancel old
 requests: late proofs remain eligible and are still polled after a replacement is submitted. The
 configured prover identity must therefore be dedicated to this solver and must not be used by a
-separate process. Multiple candidate IDs and swaps may wait concurrently; only one unresolved
-paid-response boundary exists across the requester.
+separate process. Multiple candidate IDs may wait concurrently; different swaps do so only when
+recovering pre-existing commitments. Only one unresolved paid-response boundary exists across the
+requester.
 
 Every paid attempt signs the exact validated base fee and per-PGU cap, so its maximum
 base-fee-plus-PGU cost cannot exceed `maximum_total_cost_prove`. Before a new bid is signed, the live
@@ -417,9 +452,10 @@ Before every bid, the implementation checks:
 - one synchronized, non-bootstrap trusted Monero daemon, plus admission-only relay height checks
   within the configured skew bound;
 - an authenticated loopback official wallet whose account-zero primary address is a valid mainnet
-  standard address and whose height equals the trusted daemon height;
+  standard address, differs from the intent recipient, and whose height equals the trusted daemon
+  height;
 - a non-stale `minPaymentHeight` no greater than the trusted Monero tip plus one;
-- a settlement window at least the configured floor and derived concurrent timing reserve, and
+- a settlement window at least the configured floor and derived settlement timing reserve, and
   intent difficulty no greater than the configured nonzero multiplier of trusted-daemon network
   difficulty;
 - unlocked wallet balance, XMR and bond exposure caps, fee reserve, a conservatively rounded current

@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use alloy::primitives::B256;
 use anyhow::{Context, Result, ensure};
 use tokio::{task::JoinSet, time::sleep};
 
@@ -17,15 +18,15 @@ use crate::{
     ethereum::{ChainjumpContract, SignedTransaction, SwapTerminalEvent, SwapTerminalOutcome},
     monero::QualifyingWorkPending,
     operation::acquire_ethereum_operation,
-    prover::advance_proof,
+    prover::{advance_proof, resolve_terminal_proof_submission},
     state::{
-        BondLoss, BondLossReason, PaymentPhase, SharedStagePending, StateSession, StateStore,
-        SwapRecord,
+        BondLoss, BondLossReason, ExternalSettlementEvidence, PaymentPhase, SharedStagePending,
+        StateSession, StateStore, SwapRecord,
     },
     workflow::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
         discard_uncommitted_payment_reservation, ensure_live_matches_snapshot,
-        expire_swap_with_bond_loss, expire_swap_with_payment_release, place_bid,
+        expire_swap_with_bond_loss, expire_swap_with_payment_release, parse_bytes32, place_bid,
         place_bid_with_quote, reconcile_wallet_payment_reservations, relay_payment, settle, status,
     },
 };
@@ -37,6 +38,7 @@ const MINIMUM_INITIAL_INTENT_LOOKBACK_BLOCKS: u64 = 64;
 struct IntentCandidate {
     swap_id: [u8; 32],
     creation_block: u64,
+    creation_block_hash: B256,
     auction_end_timestamp: u64,
 }
 
@@ -235,6 +237,7 @@ async fn discover_intents(
         candidates.push(IntentCandidate {
             swap_id: event.swap_id,
             creation_block: event.block_number,
+            creation_block_hash: event.block_hash,
             auction_end_timestamp: auction_end,
         });
         if candidates.len() == maximum {
@@ -426,18 +429,12 @@ async fn determine_and_place_bid(
 ) -> Result<()> {
     let contract = &clients.ethereum;
     let candidate = candidate.context("transient intent omitted its discovery metadata")?;
-    ensure!(
-        candidate.swap_id == swap_id,
-        "transient intent worker has mismatched discovery metadata"
-    );
     // Uncommitted intent state is deliberately not persisted. Use the
     // canonical creation-block timestamp already verified during discovery so
     // an expired/deleted contract record cannot strand this worker before it
     // reaches the auction-end decision.
     let clock = contract.latest_clock().await?;
-    if clock.timestamp >= candidate.auction_end_timestamp {
-        return Err(AuctionNotAwarded.into());
-    }
+    validate_transient_candidate_before_live_read(candidate, swap_id, clock.timestamp)?;
     let live = contract.live_swap(swap_id).await?;
     ensure!(
         u64::try_from(live.auction_end_timestamp)
@@ -471,9 +468,25 @@ async fn determine_and_place_bid(
         bid,
         &quote,
         candidate.creation_block,
+        candidate.creation_block_hash,
     )
     .await
     .map(|_| ())
+}
+
+fn validate_transient_candidate_before_live_read(
+    candidate: IntentCandidate,
+    swap_id: [u8; 32],
+    now: u64,
+) -> Result<()> {
+    ensure!(
+        candidate.swap_id == swap_id,
+        "transient intent worker has mismatched discovery metadata"
+    );
+    if now >= candidate.auction_end_timestamp {
+        return Err(AuctionNotAwarded.into());
+    }
+    Ok(())
 }
 
 /// Reconcile an errored committed swap against canonical contract state. A
@@ -591,10 +604,7 @@ async fn reconcile_terminal_event(
     let confirmed = contract
         .terminal_event(swap_id, event.block_number, event.block_number)
         .await?;
-    ensure!(
-        confirmed.as_ref() == Some(&event),
-        "terminal swap event changed after confirmation"
-    );
+    ensure_terminal_event_confirmed(&event, confirmed.as_ref())?;
     let final_bid = contract
         .last_bid_event(swap_id, from, event.block_number)
         .await?;
@@ -629,6 +639,17 @@ async fn reconcile_terminal_event(
             Ok(true)
         }
     }
+}
+
+fn ensure_terminal_event_confirmed(
+    observed: &SwapTerminalEvent,
+    confirmed: Option<&SwapTerminalEvent>,
+) -> Result<()> {
+    ensure!(
+        confirmed == Some(observed),
+        "terminal swap event changed or disappeared after confirmation"
+    );
+    Ok(())
 }
 
 /// Consume any persisted EVM transaction before releasing a terminal record.
@@ -697,25 +718,50 @@ fn mark_settled_from_event(
     txid: [u8; 32],
     event: &SwapTerminalEvent,
 ) -> Result<bool> {
+    ensure!(
+        event.outcome == SwapTerminalOutcome::Settled { txid },
+        "settlement event outcome does not match its txid"
+    );
     let mut store = open_state(state)?;
     let key = format_swap_id(swap_id);
     let record = store.state.record_mut(&key)?;
-    if record.phase == PaymentPhase::Settled {
-        return Ok(true);
-    }
     let payment_txid = format_swap_id(txid);
-    let settlement_transaction_hash = format!("{:#x}", event.transaction_hash);
-    // The normal crash-recovery case persisted these exact signed bytes before
-    // broadcast. Anything else remains held for investigation rather than
-    // manufacturing missing settlement state from an event alone.
-    if record.phase != PaymentPhase::SettlementBroadcast
-        || record.payment_txid.as_deref() != Some(payment_txid.as_str())
-        || record.settlement_transaction_hash.as_deref()
-            != Some(settlement_transaction_hash.as_str())
-    {
+    if record.payment_txid.as_deref() != Some(payment_txid.as_str()) {
         return Ok(false);
     }
-    record.advance(PaymentPhase::Settled)?;
+    let settlement_transaction_hash = format!("{:#x}", event.transaction_hash);
+    let evidence = ExternalSettlementEvidence {
+        transaction_hash: settlement_transaction_hash.clone(),
+        block_number: event.block_number,
+        block_hash: format!("{:#x}", event.block_hash),
+        payment_txid,
+    };
+
+    if record.phase == PaymentPhase::Settled {
+        return Ok(match &record.external_settlement_evidence {
+            Some(existing) => existing == &evidence,
+            None => {
+                record.settlement_nonce_consumed
+                    && record.settlement_transaction_hash.as_deref()
+                        == Some(settlement_transaction_hash.as_str())
+            }
+        });
+    }
+
+    if record.settlement_transaction_hash.as_deref() == Some(settlement_transaction_hash.as_str()) {
+        // This exact locally signed transaction produced the event. Its
+        // canonical receipt must already have consumed the solver's nonce.
+        if record.phase != PaymentPhase::SettlementBroadcast || !record.settlement_nonce_consumed {
+            return Ok(false);
+        }
+        record.advance(PaymentPhase::Settled)?;
+    } else {
+        // `settle` is permissionless. A different caller's canonical event is
+        // authoritative once its txid matches our durable payment and this
+        // solver was independently confirmed as the final winner. Never copy
+        // that caller's transaction into the local nonce fields.
+        record.advance_external_settlement(evidence)?;
+    }
     store.save()?;
     Ok(true)
 }
@@ -770,6 +816,7 @@ fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<
         .iter()
         .filter(|(_, record)| {
             !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+                || record.proof_submission_pending
                 || (!record.bid_nonce_consumed && record.bid_raw_transaction.is_some())
                 || (!record.settlement_nonce_consumed
                     && record.settlement_raw_transaction.is_some())
@@ -798,8 +845,8 @@ fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<
 }
 
 /// Finish deterministic cleanup left between the durable terminal transition
-/// and a prior process exit. Records with an unconsumed EVM nonce are left for
-/// a recovery worker.
+/// and a prior process exit. Records with an unconsumed EVM nonce or unresolved
+/// prover invocation are left for a recovery worker.
 fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
     let finished = {
         let store = open_state(state)?;
@@ -810,6 +857,7 @@ fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
             .filter(|(_, record)| {
                 matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
                     && !record.payment_inputs_reserved
+                    && !record.proof_submission_pending
                     && (record.bid_raw_transaction.is_none() || record.bid_nonce_consumed)
                     && (record.settlement_raw_transaction.is_none()
                         || record.settlement_nonce_consumed)
@@ -850,6 +898,20 @@ async fn finalize_terminal_swap(
         }
         consume_terminal_evm_nonce(state, &clients.ethereum, swap_id, &record).await?;
     }
+    // Settlement may have used candidate A while replacement B still had a
+    // lost response. Keep the terminal record—and therefore the dedicated
+    // requester nonce reservation—until B is discovered, its nonce advances,
+    // or its signed request window expires. Never replay B after settlement.
+    while open_state(state)?
+        .state
+        .record(&format_swap_id(swap_id))?
+        .is_some_and(|record| record.proof_submission_pending)
+    {
+        if resolve_terminal_proof_submission(config, clients, state, swap_id).await? {
+            break;
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
     if open_state(state)?
         .state
         .record(&format_swap_id(swap_id))?
@@ -866,7 +928,18 @@ async fn finalize_terminal_swap(
 
 fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
     let artifacts = ArtifactPaths::new(config, swap_id);
-    if let Err(error) = artifacts.remove() {
+    let proof_request_ids = {
+        let store = open_state(state)?;
+        store
+            .state
+            .record(&format_swap_id(swap_id))?
+            .context("completed swap has no local state")?
+            .proof_request_candidates
+            .iter()
+            .map(|candidate| parse_bytes32(&candidate.request_id, "proof request candidate ID"))
+            .collect::<Result<Vec<_>>>()?
+    };
+    if let Err(error) = artifacts.remove(&proof_request_ids) {
         eprintln!(
             "warning: could not remove artifacts for completed swap {}: {error:#}",
             format_swap_id(swap_id)
@@ -884,14 +957,7 @@ fn arm_recovery_after_restart(state: &StateStore) -> Result<()> {
     let mut store = open_state(state)?;
     let mut changed = false;
     for record in store.state.swaps.values_mut() {
-        if (matches!(
-            record.phase,
-            PaymentPhase::BidBroadcast
-                | PaymentPhase::ProofSubmitting
-                | PaymentPhase::SettlementBroadcast
-        ) || record.proof_submission_pending)
-            && !record.recovery_required
-        {
+        if should_arm_recovery_after_restart(record) {
             record.recovery_required = true;
             changed = true;
         }
@@ -900,6 +966,17 @@ fn arm_recovery_after_restart(state: &StateStore) -> Result<()> {
         store.save()?;
     }
     Ok(())
+}
+
+fn should_arm_recovery_after_restart(record: &SwapRecord) -> bool {
+    !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+        && (matches!(
+            record.phase,
+            PaymentPhase::BidBroadcast
+                | PaymentPhase::ProofSubmitting
+                | PaymentPhase::SettlementBroadcast
+        ) || record.proof_submission_pending)
+        && !record.recovery_required
 }
 
 fn set_recovery_required(state: &StateStore, swap_id: [u8; 32], required: bool) -> Result<()> {
@@ -937,6 +1014,10 @@ fn forget_terminal_swap(state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
     ensure!(
         !record.payment_inputs_reserved,
         "refusing to remove a terminal swap with reserved Monero inputs"
+    );
+    ensure!(
+        !record.proof_submission_pending,
+        "refusing to remove a terminal swap with an unresolved proof submission"
     );
     store.state.swaps.remove(&key);
     store.save()
@@ -982,16 +1063,40 @@ fn parse_state_swap_id(value: &str) -> Result<[u8; 32]> {
 mod tests {
     use std::path::PathBuf;
 
-    use alloy::primitives::Address;
+    use alloy::{
+        consensus::{SignableTransaction as _, TxEip1559},
+        eips::eip2718::Encodable2718 as _,
+        primitives::{Address, B256, Bytes, TxKind, U256, keccak256},
+        rpc::types::AccessList,
+        signers::{SignerSync as _, local::PrivateKeySigner},
+    };
+    use prost::Message as _;
+    use sp1_sdk::{
+        SP1_CIRCUIT_VERSION,
+        network::proto::auction_types::{
+            FulfillmentStrategy, MessageFormat, ProofMode, RequestProofRequest,
+            RequestProofRequestBody, TransactionVariant,
+        },
+    };
 
     use super::{
-        ArtifactPaths, NextAction, format_swap_id, intent_scan_range, next_action,
-        prioritized_active_swap_ids,
+        ArtifactPaths, IntentCandidate, NextAction, active_swap_ids, arm_recovery_after_restart,
+        cleanup_finished_swaps, ensure_terminal_event_confirmed, forget_terminal_swap,
+        format_swap_id, intent_scan_range, mark_settled_from_event, next_action,
+        prioritized_active_swap_ids, should_arm_recovery_after_restart,
+        validate_transient_candidate_before_live_read,
     };
     use crate::{
-        Config,
-        state::{PaymentPhase, SharedStage, StateStore},
+        Config, ETHEREUM_CHAIN_ID, SP1_GROTH16_SELECTOR,
+        ethereum::{SwapTerminalEvent, SwapTerminalOutcome},
+        state::{
+            PaymentPhase, ProofRequestCandidate, ProofSubmissionAttempt, ProofSubmissionStatus,
+            SharedStage, StateStore, SwapRecord,
+        },
     };
+
+    const TEST_SWAP: [u8; 32] = [0x21; 32];
+    const TEST_PAYMENT: [u8; 32] = [0x31; 32];
 
     fn config() -> Config {
         toml::from_str(include_str!("../config/example.toml")).unwrap()
@@ -999,6 +1104,221 @@ mod tests {
 
     fn state_domain(config: &Config) -> crate::config::StateDomain {
         config.state_domain_for_signer(Address::repeat_byte(0x44))
+    }
+
+    fn test_signer() -> PrivateKeySigner {
+        format!("0x{}", "01".repeat(32)).parse().unwrap()
+    }
+
+    fn signed_transaction(
+        config: &Config,
+        signer: &PrivateKeySigner,
+        nonce: u64,
+        value: U256,
+        input: Vec<u8>,
+    ) -> (String, String) {
+        let transaction = TxEip1559 {
+            chain_id: ETHEREUM_CHAIN_ID,
+            nonce,
+            gas_limit: 500_000,
+            max_fee_per_gas: 2,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(config.ethereum.contract_address.parse().unwrap()),
+            value,
+            access_list: AccessList::default(),
+            input: Bytes::from(input),
+        };
+        let signature = signer
+            .sign_hash_sync(&transaction.signature_hash())
+            .unwrap();
+        let signed = transaction.into_signed(signature);
+        let mut raw = Vec::new();
+        signed.encode_2718(&mut raw);
+        (
+            format!("{:#x}", keccak256(&raw)),
+            format!("0x{}", hex::encode(raw)),
+        )
+    }
+
+    fn signed_bid(
+        config: &Config,
+        signer: &PrivateKeySigner,
+        swap_id: [u8; 32],
+        amount: u64,
+    ) -> (String, String) {
+        let mut input = keccak256("placeBid(bytes32,uint64)").as_slice()[..4].to_vec();
+        input.extend_from_slice(&swap_id);
+        input.extend_from_slice(&[0; 24]);
+        input.extend_from_slice(&amount.to_be_bytes());
+        signed_transaction(config, signer, 0, U256::from(1), input)
+    }
+
+    fn signed_settlement(
+        config: &Config,
+        signer: &PrivateKeySigner,
+        swap_id: [u8; 32],
+        txid: [u8; 32],
+    ) -> (String, String) {
+        let mut input = keccak256("settle(bytes32,bytes32,bytes)").as_slice()[..4].to_vec();
+        input.extend_from_slice(&swap_id);
+        input.extend_from_slice(&txid);
+        input.extend_from_slice(&U256::from(96).to_be_bytes::<32>());
+        input.extend_from_slice(&U256::from(4).to_be_bytes::<32>());
+        input.extend_from_slice(&SP1_GROTH16_SELECTOR);
+        input.extend_from_slice(&[0; 28]);
+        signed_transaction(config, signer, 1, U256::ZERO, input)
+    }
+
+    fn proof_attempt(status: ProofSubmissionStatus) -> ProofSubmissionAttempt {
+        ProofSubmissionAttempt {
+            requester_nonce: 7,
+            started_at: 100,
+            deadline: 200,
+            base_fee_wei: 0,
+            maximum_price_per_pgu_wei: 1,
+            signed_request: signed_proof_request("stdins/external-settlement"),
+            status,
+            last_sent_at: matches!(
+                status,
+                ProofSubmissionStatus::Ambiguous | ProofSubmissionStatus::Confirmed
+            )
+            .then_some(100),
+        }
+    }
+
+    fn install_committed_record(
+        state: &StateStore,
+        config: &Config,
+        signer: &PrivateKeySigner,
+        phase: PaymentPhase,
+    ) -> Option<(String, String)> {
+        let key = format_swap_id(TEST_SWAP);
+        let payment = format_swap_id(TEST_PAYMENT);
+        let (bid_hash, bid_raw) = signed_bid(config, signer, TEST_SWAP, 42);
+        let mut session = state.session().unwrap();
+        let record = session.state.record_mut(&key).unwrap();
+        record.phase = phase;
+        record.recovery_required = true;
+        record.intent_created_block_number = Some(1);
+        record.bid_xmr_amount = Some(42);
+        record.intent_recipient_address = Some("A".repeat(95));
+        record.intent_eth_principal_wei = Some("1000".into());
+        record.intent_min_payment_height = Some(1);
+        record.intent_randomx_difficulty = Some(1);
+        record.intent_auction_end_timestamp = Some(10);
+        record.intent_deadline_timestamp = Some(1_000);
+        record.bid_transaction_hash = Some(bid_hash);
+        record.bid_raw_transaction = Some(bid_raw);
+        record.bid_nonce_consumed = true;
+        record.award_anchor_block_number = Some(10);
+        record.award_anchor_block_hash = Some(format!("{:#x}", B256::repeat_byte(0x41)));
+        record.award_confirmation_block = Some(12);
+        record.payment_txid = Some(payment);
+        record.payment_tx_metadata = Some("aabb".into());
+        record.payment_tx_blob = Some("ccdd".into());
+        record.payment_out_proof = Some(format!("OutProofV2{}", "1".repeat(132)));
+        record.payment_input_key_images = vec!["51".repeat(32)];
+        record.payment_inputs_reserved = false;
+        record.payment_relay_tip = Some(20);
+        record.payment_height = Some(21);
+        record.witness_path = Some("external-settlement.witness".into());
+        record.witness_sha256 = Some("61".repeat(32));
+        record.proof_stdin_uri = Some("stdins/external-settlement".into());
+
+        if phase == PaymentPhase::ProofSubmitting {
+            record.proof_submission_attempts =
+                vec![proof_attempt(ProofSubmissionStatus::Ambiguous)];
+            record.proof_submission_pending = true;
+        } else {
+            record.proof_submission_attempts =
+                vec![proof_attempt(ProofSubmissionStatus::Confirmed)];
+            record.proof_request_candidates = vec![ProofRequestCandidate {
+                request_id: format_swap_id([0x71; 32]),
+                requester_nonce: 7,
+                created_at: 100,
+                deadline: 200,
+                locally_rejected: false,
+                artifact_retry_count: 0,
+                artifact_next_retry_at: None,
+                malformed_artifact_sha256: None,
+                malformed_artifact_observations: 0,
+            }];
+            record.proof_request_id = Some(format_swap_id([0x71; 32]));
+            record.sdk_proof_path = Some("external-settlement.proof".into());
+            record.evm_proof_path = Some("external-settlement.evm-proof.hex".into());
+        }
+
+        let local_settlement = if phase == PaymentPhase::SettlementBroadcast {
+            let transaction = signed_settlement(config, signer, TEST_SWAP, TEST_PAYMENT);
+            record.settlement_transaction_hash = Some(transaction.0.clone());
+            record.settlement_raw_transaction = Some(transaction.1.clone());
+            record.settlement_nonce_consumed = true;
+            Some(transaction)
+        } else {
+            None
+        };
+        session.save().unwrap();
+        local_settlement
+    }
+
+    fn settlement_event(txid: [u8; 32], transaction_byte: u8) -> SwapTerminalEvent {
+        SwapTerminalEvent {
+            outcome: SwapTerminalOutcome::Settled { txid },
+            block_number: 50,
+            block_hash: B256::repeat_byte(0x81),
+            transaction_hash: B256::repeat_byte(transaction_byte),
+        }
+    }
+
+    fn signed_proof_request(stdin_uri: &str) -> String {
+        let request = RequestProofRequest {
+            format: MessageFormat::Binary.into(),
+            signature: vec![0; 65],
+            body: Some(RequestProofRequestBody {
+                nonce: 7,
+                vk_hash: vec![0; 32],
+                version: format!("sp1-{SP1_CIRCUIT_VERSION}"),
+                mode: ProofMode::Groth16.into(),
+                strategy: FulfillmentStrategy::Auction.into(),
+                stdin_uri: stdin_uri.into(),
+                deadline: 200,
+                cycle_limit: 1,
+                gas_limit: 1,
+                min_auction_period: 1,
+                whitelist: Vec::new(),
+                domain: vec![0; 32],
+                auctioneer: vec![0; 20],
+                executor: vec![0; 20],
+                verifier: vec![0; 20],
+                public_values_hash: Some(vec![0; 32]),
+                base_fee: "0".into(),
+                max_price_per_pgu: "1".into(),
+                variant: TransactionVariant::RequestVariant.into(),
+                treasury: vec![0; 20],
+                stdin_private: false,
+            }),
+        };
+        format!("0x{}", hex::encode(request.encode_to_vec()))
+    }
+
+    fn add_terminal_proof_tombstone(state: &StateStore, swap_id: [u8; 32]) {
+        let key = format_swap_id(swap_id);
+        let mut store = state.session().unwrap();
+        let record = store.state.record_mut(&key).unwrap();
+        record.phase = PaymentPhase::Expired;
+        record.proof_stdin_uri = Some("stdins/terminal".into());
+        record.proof_submission_attempts = vec![ProofSubmissionAttempt {
+            requester_nonce: 7,
+            started_at: 100,
+            deadline: 200,
+            base_fee_wei: 1,
+            maximum_price_per_pgu_wei: 1,
+            signed_request: signed_proof_request("stdins/terminal"),
+            status: ProofSubmissionStatus::Ambiguous,
+            last_sent_at: Some(100),
+        }];
+        record.proof_submission_pending = true;
+        store.save().unwrap();
     }
 
     #[test]
@@ -1048,6 +1368,51 @@ mod tests {
     }
 
     #[test]
+    fn restart_arms_only_nonterminal_ambiguous_operation_boundaries() {
+        for phase in [
+            PaymentPhase::BidBroadcast,
+            PaymentPhase::ProofSubmitting,
+            PaymentPhase::SettlementBroadcast,
+        ] {
+            assert!(should_arm_recovery_after_restart(&SwapRecord {
+                phase,
+                ..SwapRecord::default()
+            }));
+        }
+        for phase in [
+            PaymentPhase::BidConfirmed,
+            PaymentPhase::Awarded,
+            PaymentPhase::PaymentRelayed,
+            PaymentPhase::PaymentConfirmed,
+            PaymentPhase::WitnessBuilt,
+            PaymentPhase::ProofRequested,
+            PaymentPhase::ProofReady,
+            PaymentPhase::Settled,
+            PaymentPhase::Expired,
+        ] {
+            assert!(!should_arm_recovery_after_restart(&SwapRecord {
+                phase,
+                ..SwapRecord::default()
+            }));
+        }
+        assert!(should_arm_recovery_after_restart(&SwapRecord {
+            phase: PaymentPhase::WitnessBuilt,
+            proof_submission_pending: true,
+            ..SwapRecord::default()
+        }));
+        assert!(!should_arm_recovery_after_restart(&SwapRecord {
+            phase: PaymentPhase::Expired,
+            proof_submission_pending: true,
+            ..SwapRecord::default()
+        }));
+        assert!(!should_arm_recovery_after_restart(&SwapRecord {
+            phase: PaymentPhase::ProofSubmitting,
+            recovery_required: true,
+            ..SwapRecord::default()
+        }));
+    }
+
+    #[test]
     fn artifact_paths_are_derived_from_state_location_and_swap() {
         let config = config();
         let paths = ArtifactPaths::new(&config, [0xab; 32]);
@@ -1072,6 +1437,22 @@ mod tests {
     fn discovery_rescans_the_live_auction_tail() {
         let config = config();
         assert_eq!(intent_scan_range(&config, 1_000, 60).unwrap(), (936, 1_000));
+    }
+
+    #[test]
+    fn expired_uncommitted_candidate_finishes_without_reading_deleted_live_state() {
+        let candidate = IntentCandidate {
+            swap_id: [0x01; 32],
+            creation_block: 100,
+            creation_block_hash: B256::repeat_byte(0x22),
+            auction_end_timestamp: 1_000,
+        };
+        validate_transient_candidate_before_live_read(candidate, candidate.swap_id, 999).unwrap();
+        let error =
+            validate_transient_candidate_before_live_read(candidate, candidate.swap_id, 1_000)
+                .unwrap_err();
+        assert!(error.downcast_ref::<super::AuctionNotAwarded>().is_some());
+        assert!(validate_transient_candidate_before_live_read(candidate, [0x02; 32], 999).is_err());
     }
 
     #[test]
@@ -1126,5 +1507,334 @@ mod tests {
             prioritized_active_swap_ids(&state).unwrap(),
             vec![[0x04; 32], [0x05; 32]]
         );
+    }
+
+    #[test]
+    fn terminal_proof_tombstone_keeps_its_worker_and_survives_startup_cleanup() {
+        let mut config = config();
+        let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
+        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let swap_id = [0x06; 32];
+        add_terminal_proof_tombstone(&state, swap_id);
+
+        assert_eq!(active_swap_ids(&state).unwrap(), vec![swap_id]);
+        cleanup_finished_swaps(&config, &state).unwrap();
+        assert!(
+            state
+                .session()
+                .unwrap()
+                .state
+                .record(&format_swap_id(swap_id))
+                .unwrap()
+                .is_some()
+        );
+        assert!(forget_terminal_swap(&state, swap_id).is_err());
+    }
+
+    #[test]
+    fn restart_does_not_apply_a_recovery_hold_to_terminal_proof_resolution() {
+        let mut config = config();
+        let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
+        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let swap_id = [0x07; 32];
+        add_terminal_proof_tombstone(&state, swap_id);
+
+        arm_recovery_after_restart(&state).unwrap();
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(swap_id))
+            .unwrap()
+            .unwrap();
+        assert!(!record.recovery_required);
+        assert!(record.proof_submission_pending);
+    }
+
+    #[test]
+    fn resolved_terminal_tombstone_becomes_cleanup_eligible() {
+        let mut config = config();
+        let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
+        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let swap_id = [0x08; 32];
+        add_terminal_proof_tombstone(&state, swap_id);
+        {
+            let mut session = state.session().unwrap();
+            session
+                .state
+                .record_mut(&format_swap_id(swap_id))
+                .unwrap()
+                .proof_submission_pending = false;
+            session.save().unwrap();
+        }
+
+        cleanup_finished_swaps(&config, &state).unwrap();
+        assert!(
+            state
+                .session()
+                .unwrap()
+                .state
+                .record(&format_swap_id(swap_id))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn external_settlement_before_proof_download_is_terminal_and_retains_ambiguity() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        install_committed_record(&state, &config, &signer, PaymentPhase::ProofSubmitting);
+        let event = settlement_event(TEST_PAYMENT, 0x91);
+
+        assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).unwrap());
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(!record.recovery_required);
+        assert!(record.proof_request_id.is_none());
+        assert!(record.proof_submission_pending);
+        assert!(record.settlement_raw_transaction.is_none());
+        assert_eq!(
+            record.external_settlement_evidence.as_ref().unwrap(),
+            &crate::state::ExternalSettlementEvidence {
+                transaction_hash: format!("{:#x}", event.transaction_hash),
+                block_number: event.block_number,
+                block_hash: format!("{:#x}", event.block_hash),
+                payment_txid: format_swap_id(TEST_PAYMENT),
+            }
+        );
+        drop(session);
+        assert_eq!(active_swap_ids(&state).unwrap(), vec![TEST_SWAP]);
+    }
+
+    #[test]
+    fn external_settlement_before_local_signing_does_not_create_local_transaction_state() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        install_committed_record(&state, &config, &signer, PaymentPhase::ProofReady);
+        let event = settlement_event(TEST_PAYMENT, 0x92);
+
+        assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).unwrap());
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(record.external_settlement_evidence.is_some());
+        assert!(record.settlement_transaction_hash.is_none());
+        assert!(record.settlement_raw_transaction.is_none());
+        assert!(!record.settlement_nonce_consumed);
+    }
+
+    #[test]
+    fn external_settlement_after_local_signing_preserves_consumed_local_nonce_state() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        let local =
+            install_committed_record(&state, &config, &signer, PaymentPhase::SettlementBroadcast)
+                .unwrap();
+        let event = settlement_event(TEST_PAYMENT, 0x93);
+        assert_ne!(local.0, format!("{:#x}", event.transaction_hash));
+
+        assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).unwrap());
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert_eq!(
+            record.settlement_transaction_hash.as_deref(),
+            Some(local.0.as_str())
+        );
+        assert_eq!(
+            record.settlement_raw_transaction.as_deref(),
+            Some(local.1.as_str())
+        );
+        assert!(record.settlement_nonce_consumed);
+        assert_eq!(
+            record
+                .external_settlement_evidence
+                .as_ref()
+                .unwrap()
+                .transaction_hash,
+            format!("{:#x}", event.transaction_hash)
+        );
+    }
+
+    #[test]
+    fn external_settlement_cannot_hide_an_unconsumed_local_settlement_nonce() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        install_committed_record(&state, &config, &signer, PaymentPhase::SettlementBroadcast);
+        {
+            let mut session = state.session().unwrap();
+            session
+                .state
+                .record_mut(&format_swap_id(TEST_SWAP))
+                .unwrap()
+                .settlement_nonce_consumed = false;
+            session.save().unwrap();
+        }
+        let event = settlement_event(TEST_PAYMENT, 0x98);
+
+        assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).is_err());
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::SettlementBroadcast);
+        assert!(!record.settlement_nonce_consumed);
+        assert!(record.external_settlement_evidence.is_none());
+    }
+
+    #[test]
+    fn local_settlement_event_keeps_the_local_origin() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        let local =
+            install_committed_record(&state, &config, &signer, PaymentPhase::SettlementBroadcast)
+                .unwrap();
+        let mut event = settlement_event(TEST_PAYMENT, 0x94);
+        event.transaction_hash = local.0.parse().unwrap();
+
+        assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).unwrap());
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(record.external_settlement_evidence.is_none());
+        assert!(record.settlement_nonce_consumed);
+    }
+
+    #[test]
+    fn externally_settled_state_reopens_without_rearming_recovery() {
+        let mut config = config();
+        let signer = test_signer();
+        let domain = config.state_domain_for_signer(signer.address());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        config.storage.state_file = path.clone();
+        let state = StateStore::open(&path, &domain).unwrap();
+        install_committed_record(&state, &config, &signer, PaymentPhase::ProofReady);
+        let event = settlement_event(TEST_PAYMENT, 0x95);
+        assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).unwrap());
+        drop(state);
+
+        let reopened = StateStore::open(&path, &domain).unwrap();
+        arm_recovery_after_restart(&reopened).unwrap();
+        let session = reopened.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(!record.recovery_required);
+        assert_eq!(
+            record
+                .external_settlement_evidence
+                .as_ref()
+                .unwrap()
+                .transaction_hash,
+            format!("{:#x}", event.transaction_hash)
+        );
+        drop(session);
+
+        cleanup_finished_swaps(&config, &reopened).unwrap();
+        assert!(
+            reopened
+                .session()
+                .unwrap()
+                .state
+                .record(&format_swap_id(TEST_SWAP))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn settlement_event_with_a_different_payment_txid_is_not_adopted() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        install_committed_record(&state, &config, &signer, PaymentPhase::ProofReady);
+        let other_txid = [0xa1; 32];
+        let event = settlement_event(other_txid, 0x96);
+
+        assert!(!mark_settled_from_event(&state, TEST_SWAP, other_txid, &event).unwrap());
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::ProofReady);
+        assert!(record.external_settlement_evidence.is_none());
+    }
+
+    #[test]
+    fn terminal_event_must_survive_exact_canonical_refetch() {
+        let observed = settlement_event(TEST_PAYMENT, 0x97);
+        ensure_terminal_event_confirmed(&observed, Some(&observed)).unwrap();
+        assert!(ensure_terminal_event_confirmed(&observed, None).is_err());
+
+        let mut reorged = observed.clone();
+        reorged.block_hash = B256::repeat_byte(0xa2);
+        assert!(ensure_terminal_event_confirmed(&observed, Some(&reorged)).is_err());
+
+        let mut replaced = observed.clone();
+        replaced.transaction_hash = B256::repeat_byte(0xa3);
+        assert!(ensure_terminal_event_confirmed(&observed, Some(&replaced)).is_err());
     }
 }

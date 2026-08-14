@@ -19,14 +19,25 @@ The deployment model is one solver process on one machine. That process shares o
 repository and atomically replaces the file after validated transitions. Process-local async gates
 serialize the irreversible wallet, ambiguous prover-submission, and EVM boundaries across worker
 tasks. If recovery state contains multiple commitments, their chain confirmation, qualifying-PoW,
-and known-proof-request waits may still proceed concurrently.
+and sleeps between known-proof-request polls may still proceed concurrently. Active SP1 proof
+status and artifact-download calls share one client lock; bounded decoding runs outside it.
 
 State and task growth are bounded by `maximum_concurrent_swaps`. Existing commitments are never
 abandoned and always receive workers if the operator later lowers that limit. Completed records are
-removed only after their EVM nonces are canonically consumed and no Monero input reservation
-remains; bond-loss evidence is retained separately. Saves refuse to replace the last
+removed only after their EVM nonces are canonically consumed, no Monero input reservation remains,
+and every unresolved proof invocation has been resolved or expired; bond-loss evidence is retained
+separately. Saves refuse to replace the last
 recoverable state if the result would exceed 16 MiB. EVM nonce allocation has its own durable
 high-water mark, so terminal cleanup cannot permit nonce reuse.
+
+The supported concurrency cap is 16 while SP1 status/artifact transfer remains serialized. One
+candidate may hold the shared client for the complete ten-second status/artifact deadline, and one
+swap may retain
+three candidates; a full worst-case polling round at the cap can therefore consume 480 seconds of
+serialized service time. Bounded decoding and proof generation do not hold the lock. Admission
+treats long proof waits as parallel and does not separately multiply this 480-second bound, so this
+cap is containment rather than a concurrency fix. Deployment timing margins must absorb the queue, and the
+cap must not be raised without parallelizing read/download work and revising timing admission.
 
 Aggregate XMR accounting is not used as UTXO allocation. Before every EVM bid, the wallet constructs
 the exact unrelayed payment under a process-wide gate. The solver independently decodes its real
@@ -36,18 +47,22 @@ logical freeze before later coin selection and thaws frozen, unspent account-zer
 from that authoritative set. Changed flags are stored through the wallet RPC. An unspent
 reservation is not cleared from solver state until its thaw has been verified and the wallet accepts
 `store`; failure re-freezes it in memory. A confirmed payment advances without wallet-cache writes
-because its inputs are already spent. A single mature 10 XMR output may numerically cover two 4 XMR payments, but
+because its inputs are already spent, and recovery returns its durable height before any daemon or
+wallet readiness call. A single mature 10 XMR output may numerically cover two 4 XMR payments, but
 after the first candidate freezes it the second transfer fails before its bond exists. The solver
 does not rely on the roughly 6 XMR change becoming usable after inclusion plus ten blocks. The
 operator must fund enough independently mature account-zero outputs for configured
 concurrency; a large payment may legitimately combine several free outputs.
 
-Autonomous witness and proof files live in a state-specific directory. Terminal cleanup removes
-only the exact three paths derived for that swap, and startup repeats cleanup interrupted by a
-process exit. Each artifact is completed and synced at an owner-only exact `.partial` path before an
-atomic replacement at its final path; retry removes only that exact stale partial. There is no
-general garbage collector and unknown files are never removed. Reaching the configured MiB
-threshold disables fresh bids while committed proof/settlement recovery continues.
+Autonomous witness and proof files live in a state-specific directory. A bounded fulfilled-proof
+response is atomically persisted under its swap and request ID before decoding or verification, so
+restart can re-run every local proof check without relying on the remote URI. A bounded orphan SDK
+proof is also fully reverified and its EVM bytes regenerated before adoption. Terminal cleanup
+removes only the exact paths and request IDs derived from that swap, and startup repeats cleanup
+interrupted by a process exit. Each artifact is completed and synced at an owner-only exact
+`.partial` path before an atomic replacement at its final path; retry removes only that exact stale
+partial. There is no general garbage collector and unknown files are never removed. Reaching the
+configured MiB threshold disables fresh bids while committed proof/settlement recovery continues.
 
 - EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
   identical raw envelope. State validation recovers the signer and rejects a wrong chain,
@@ -75,14 +90,24 @@ threshold disables fresh bids while committed proof/settlement recovery continue
   thawed and discarded; after `bid_broadcast`, relay and propagation use only the exact bound bytes.
   Input reservations remain until confirmed spend, verified auction loss, or clear bid revert. A
   confirmed spend is released in solver state without waiting for irrelevant wallet-cache cleanup;
-  an unspent release requires verified thaw and `store`. A possibly relayed unconfirmed terminal
+  subsequent recovery bypasses wallet synchronization entirely. An unspent release requires
+  verified thaw and `store`. A possibly relayed unconfirmed terminal
   payment remains frozen and halts new bidding.
 - Every prover attempt records its fixed requester nonce, start, deadline, and fee limits before a
   single paid RPC. If the response is lost, the runner recovers every matching request by exact
   stdin URI and transaction nonce. It polls all candidates and accepts only the first proof whose
-  exact public values and Groth16 proof verify locally. Attempts are durable and capped at three.
+  exact public values and Groth16 proof verify locally. The shared client is owned before the signed
+  window begins and through the durable invocation marker and RPC. A valid older candidate may settle
+  while a replacement response remains ambiguous; that tombstone still reserves the requester and
+  pauses fresh bids while existing swaps continue, and survives terminal cleanup until resolution or
+  expiry. Attempts are durable and capped at three.
 - Intent discovery requires exact `IntentCreated` log agreement across all configured Ethereum
-  providers. Bid calculation weights KuCoin's provider-local ETH-USDT/XMR-USDT executable ratio at
+  providers. Its creation-block hash remains attached to a fresh candidate through speculative
+  payment preparation. Immediately before signing, the solver requires provider-agreed height
+  `N + 1`, the unchanged hash at `N`, and the complete live preparation snapshot; mismatch releases
+  the uncommitted inputs. This relies on the documented assumption that only the current tip may
+  reorganize—reorganizations replacing two or more blocks are unsupported. Bid calculation weights
+  KuCoin's provider-local ETH-USDT/XMR-USDT executable ratio at
   80% and Kraken's ETH-USD/XMR-USD ratio at 20%, using exact integer arithmetic. Both providers must
   return a complete 60-minute OHLC4 TWAP. Every used bid/ask must remain within 10% of its own TWAP,
   each provider-local ETH/XMR ratio must remain within 10% of the ratio implied by those TWAPs, and
@@ -123,9 +148,16 @@ would make internal invariants unknowable. Ordinary dependency failure is not pr
 commitment: the runner retries it because stopping proof or settlement can lose XMR and bond.
 
 Fulfilled SP1 artifacts are untrusted input. The solver bypasses the SDK's unbounded download path:
-status lookup, streamed download, and deserialization share a ten-second deadline, both input and
-bincode decoding are capped at 8 MiB, and only Groth16 artifacts proceed to exact-public-values and
-local cryptographic verification.
+status lookup and streamed download have a ten-second deadline, while bounded decoding runs outside
+the client lock with its own ten-second deadline. Both input and bincode decoding are capped at 8
+MiB. Transient processing failures are durably backed off rather than treated as proof invalidity;
+this includes declared and streamed size violations, whose bodies are never buffered beyond the
+limit. Before SDK verification, fixed proof-shape checks bound every decimal public input to 78
+canonical digits, require the exact Groth16 encoding length and pinned SP1 version, and strip the
+unused development proof representation. An identical complete malformed body must be observed
+twice. Exact public-values mismatch or failed local Groth16 verification rejects immediately.
+Artifact URIs, request domains, and persisted signed requests have fixed bounds, and production
+client startup rejects `SP1_CIRCUIT_MODE=dev`.
 
 Estimated processing and proof reserves prevent new exposure but do not stop committed recovery.
 The separate `minimum_seconds_before_payment` cutoff stops pre-bid reservation and the first relay attempt
@@ -140,6 +172,15 @@ For a canonically terminal auction, the solver automatically rebroadcasts an unc
 bid until it receives a canonical receipt, accepting a revert solely to consume the nonce. Fee-bumped
 replacement transactions are intentionally not automated: changing fee fields changes the signed
 transaction hash and requires an audited recovery.
+
+Settlement is permissionless, and public proof input lets the assigned prover submit before the
+solver downloads the proof. A canonical `SwapSettled` event is accepted without local proof files
+only after provider confirmation and exact event refetch, final-winner verification, and equality
+with the durable Monero txid. External event evidence has separate state fields and can never be
+mistaken for a transaction signed with the solver EOA. If such a local settlement already exists,
+its nonce must first be canonically consumed even though the transaction will revert. Terminal
+proof-submission ambiguity remains durable, so external settlement cannot release the dedicated
+requester nonce prematurely.
 
 ## Secrets and RPC isolation
 

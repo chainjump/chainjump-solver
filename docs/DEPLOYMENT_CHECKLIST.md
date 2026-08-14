@@ -84,10 +84,18 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
   strict 10% component-price and provider-ratio TWAP boundaries, the exact 2% cross-provider ratio
   boundary, and the configured exact bid-price multiplier and fixed XMR subtraction.
-- Select `maximum_concurrent_swaps` from 1 through 256; the example uses 4. Fund account zero with
+- Rehearse an intent observed in the current tip block, replace that block with a different intent
+  at the same contract counter, and verify the solver never signs against the replacement. Confirm
+  it waits for provider-agreed height `N + 1`, checks the original hash at `N` and the complete live
+  preparation snapshot, and persistently releases the speculative Monero reservation on mismatch.
+  Confirm the stopped-service `bid` command rejects a fresh swap without discovery metadata.
+- Select `maximum_concurrent_swaps` from 1 through 16; the example uses 4. Fund account zero with
   at least that exposure in independently mature outputs, with fee headroom. Confirm completed
   records are removed, state remains below 16 MiB, restart preserves the EVM nonce high-water mark,
   and every pre-existing recovery commitment still receives a worker after the limit is lowered.
+  Treat 16 as a containment ceiling for serialized SP1 polling, not a throughput recommendation.
+  At the selected cap, include up to three ten-second candidate calls per swap in deadline rehearsal;
+  the maximum accepted setting permits a 480-second serialized polling round.
 - Keep an uncommitted candidate failing pricing, economics, and preflight through auction end, call
   `expire()`, and verify its transient worker exits without another `getSwap` call and immediately
   releases capacity for a later intent.
@@ -101,7 +109,9 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   preflight reconciliation removes and stores the resulting orphan before unlocked balance is
   checked. Inject wallet `store` failure for an unspent release and verify solver ownership remains
   set and no bid is signed. Inject the same failure after trusted payment inclusion and verify
-  `payment_confirmed`, witness construction, proving, and settlement still advance. Confirm the
+  `payment_confirmed`, witness construction, proving, and settlement still advance. Restart with
+  the wallet unavailable or rescanning after `payment_confirmed`; verify the durable height is
+  returned before daemon/wallet readiness calls and witness construction continues. Confirm the
   cleanup failure neither restarts the supervisor nor interrupts unrelated recovery. Advance another
   swap to `awarded` while cleanup is failing and verify its stored transaction gets wallet priority
   and relays. Confirm the solver never waits for the first transaction's roughly 6 XMR change to
@@ -109,13 +119,34 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   Rehearse a larger payment combining several free outputs and verify all are reserved. Also verify
   multiple proof candidates and different swaps can be polled while only one paid-response ambiguity
   holds the requester nonce gate.
-- Rehearse a lost SP1 submit response and multiple matching history entries. Confirm that one SDK
-  submission sends one fixed-nonce paid RPC, all matches remain recoverable, the first locally valid
-  proof settles, no replacement is created while an existing request can finish in time, and the
-  paid request count never exceeds three across restarts. Hard-kill after each durable precommit but
-  before the RPC and verify a nonce/history-proven nonrequest does not consume the final slot. Serve
-  slow, oversized, truncated, malformed, and wrong-proof-mode fulfilled artifacts; verify the
-  ten-second/8 MiB bounds hold and another valid candidate remains usable.
+- Rehearse a lost SP1 submit response and multiple matching history entries. Confirm exact signed
+  fixed-nonce bytes are durable before invocation, ambiguity replays only those same bytes, all
+  matches remain recoverable, the first locally valid proof settles, no replacement is created while
+  an existing request can finish in time, and the paid request count never exceeds three across
+  restarts. Hard-kill before and after the durable invocation marker. Verify a prepared request
+  resumes, while every invoked request remains an eligible counted tombstone even when history is
+  empty and the nonce is unchanged. Serve missing-URI, slow, transport-failed, oversized, truncated,
+  malformed, and wrong-proof-mode fulfilled artifacts. Verify independent ten-second download/decode
+  and 8 MiB bounds, durable 2/4/8/30-second backoff, two identical malformed-body observations before
+  rejection, retry rather than rejection for declared and streamed oversized responses, immediate
+  cryptographic-invalidity rejection, replacement after quick exhaustion, and slow recovery of every
+  candidate only until the immutable settlement deadline. Include 79-digit/noncanonical public
+  inputs, wrong SP1 versions, wrong encoded-proof lengths, oversized raw development proofs, 4 KiB
+  URI boundaries, non-32-byte domains, and 8 KiB signed-request boundaries. Verify the process exits
+  at startup with `SP1_CIRCUIT_MODE=dev`.
+- Queue a new paid request behind the maximum serialized SP1 status/history load and hard-kill while
+  it waits. Verify the attempt remains `prepared`, its signed deadline begins only after client
+  acquisition, and no paid slot is consumed before invocation. Then make candidate A valid while
+  replacement B is ambiguous: A must advance to settlement immediately, B must continue blocking
+  requester-nonce reuse and fresh bids without stopping existing swaps, and terminal cleanup must
+  retain B until discovery, nonce advancement, or its signed deadline—without replaying B after
+  settlement.
+- Have the assigned prover submit a permissionless settlement before local proof download, before
+  local signing, and after a different local settlement has been signed. Verify only a confirmed,
+  exactly refetched event with this solver as final winner and the durable Monero txid is accepted;
+  mismatched txids and disappeared/reorged events must remain nonterminal. Restart after persisting
+  external evidence. Confirm no external transaction bytes enter local nonce state, any signed
+  local settlement consumes its nonce before cleanup, and an ambiguous proof tombstone survives.
 - Rehearse an exact raw bid which was durably signed but rejected by every provider. After the
   auction becomes canonical and terminal, verify the runner rebroadcasts those bytes, accepts a
   finalized revert only to consume the nonce, and processes that lower durable nonce before any
@@ -123,8 +154,12 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
 - Set `maximum_artifact_storage_mib` above measured worst-case artifacts for all admitted swaps and
   any pre-existing recovery commitments while retaining substantial filesystem headroom. Interrupt
   each witness/proof write before installation and verify restart removes only its exact owner-only
-  `.partial`, never accepts a partial final artifact, and regenerates it. Rehearse exact per-swap cleanup, a crash between the
-  terminal save and cleanup, and an over-threshold condition. Confirm unknown files are not deleted,
+  `.partial`, never accepts a partial final artifact, and regenerates it. For each paid-attempt slot,
+  hard-kill after the bounded response is installed and after each final proof file is installed but
+  before `ProofReady`; make the remote URI unavailable and confirm restart re-verifies the local
+  request-specific response. Also confirm a complete orphan SDK proof is bounded, fully reverified,
+  and used to regenerate EVM bytes. Rehearse exact per-swap cleanup, a crash between the terminal
+  save and cleanup, and an over-threshold condition. Confirm unknown files are not deleted,
   recovery continues, and every fresh bid fails closed until usage falls below the cap.
 - Rehearse a total pricing outage while swaps are in every durable phase. Confirm it blocks only new
   bids and does not delay award resolution, payment, proof recovery, or settlement.

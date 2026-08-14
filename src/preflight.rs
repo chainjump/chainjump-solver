@@ -357,13 +357,27 @@ pub(crate) async fn ensure_remote_daemon_heights(
             format!("new bidding halted: checking remote Monero daemon height at {url}")
         })?;
         let remote_tip = info.height - 1;
-        let skew = trusted_tip.abs_diff(remote_tip);
-        ensure!(
-            skew <= config.monero.maximum_tip_skew_blocks,
-            "new bidding halted: remote Monero daemon {url} tip {remote_tip} differs from trusted tip {trusted_tip} by {skew} blocks (maximum {})",
-            config.monero.maximum_tip_skew_blocks
-        );
+        ensure_remote_tip_skew(
+            trusted_tip,
+            remote_tip,
+            config.monero.maximum_tip_skew_blocks,
+            url.as_str(),
+        )?;
     }
+    Ok(())
+}
+
+fn ensure_remote_tip_skew(
+    trusted_tip: u64,
+    remote_tip: u64,
+    maximum_skew: u64,
+    url: &str,
+) -> Result<()> {
+    let skew = trusted_tip.abs_diff(remote_tip);
+    ensure!(
+        skew <= maximum_skew,
+        "new bidding halted: remote Monero daemon {url} tip {remote_tip} differs from trusted tip {trusted_tip} by {skew} blocks (maximum {maximum_skew})"
+    );
     Ok(())
 }
 
@@ -561,9 +575,9 @@ fn u256_to_u64(value: U256, description: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_recipient_differs_from_wallet_primary, maximum_economic_bid, parse_wide_difficulty,
-        qualification_timing, validate_intent_policy, validate_minimum_payment_height,
-        validate_settlement_strategy, validate_wallet_recipient,
+        ensure_recipient_differs_from_wallet_primary, ensure_remote_tip_skew, maximum_economic_bid,
+        parse_wide_difficulty, qualification_timing, validate_intent_policy,
+        validate_minimum_payment_height, validate_settlement_strategy, validate_wallet_recipient,
     };
     use crate::{Config, ethereum::LiveSwap, monero::AddressKind, rpc::WalletAddressValidation};
     use alloy::primitives::{Address, U256};
@@ -674,6 +688,14 @@ mod tests {
         );
         ensure_recipient_differs_from_wallet_primary(MAINNET_STANDARD, "different address")
             .unwrap();
+    }
+
+    #[test]
+    fn remote_relay_height_is_only_a_bounded_new_bid_health_signal() {
+        ensure_remote_tip_skew(100, 97, 3, "relay").unwrap();
+        ensure_remote_tip_skew(100, 103, 3, "relay").unwrap();
+        assert!(ensure_remote_tip_skew(100, 96, 3, "relay").is_err());
+        assert!(ensure_remote_tip_skew(100, 104, 3, "relay").is_err());
     }
 
     #[test]

@@ -56,11 +56,20 @@ user has already called `expire()` and deleted the live contract record.
 
 Each admitted swap has an asynchronous worker. Shared-resource ordering prevents overlap in wallet
 coin selection/freeze/relay, an ambiguous paid proof submission, or EVM nonce use; block, qualifying
-PoW, and known-proof waits remain concurrent. `awarded` payment relays are earliest-deadline first
+PoW, and sleeps between known-proof polls remain concurrent. `awarded` payment relays are
+earliest-deadline first
 and outrank uncommitted reservation cleanup, wallet reconciliation, and fresh payment construction.
 Timing admission reserves one common Monero/proof path plus one serialized EVM confirmation budget
 per configured slot. The example's four-swap derived reserve is 3,420 seconds inside its
 independently selected 7,200-second minimum window.
+
+`policy.maximum_concurrent_swaps` is hard-capped at 16 because active SP1 status and
+fulfilled-artifact download calls still share one client lock. Bounded decoding, proof generation,
+and poll sleeps do not hold it. A candidate can hold it for ten seconds and a swap can retain three
+candidates, producing a 480-second worst-case serialized polling round at the cap. The timing
+formula does not add that bound once per swap. Treat 16 as containment of a known queueing limit,
+leave the bound inside the deployment timing margin, and do not raise it without parallel SP1 read
+clients plus a revised timing calculation.
 
 Do not size the limit from aggregate unlocked balance. Before every bid, the wallet constructs the
 exact unrelayed payment under a process-wide gate; the solver independently parses its input key
@@ -107,9 +116,11 @@ A pending bid retains its exact frozen Monero inputs and its aggregate ETH/PROVE
 reservation. Once the canonical award check establishes that it lost, the unspent inputs are durably
 thawed before the swap becomes `expired`. Once inclusion is verified, the inputs are already spent,
 so the solver immediately records `payment_confirmed` and does not make witness/proof/settlement
-depend on thaw or wallet `store`. A stale frozen bit on that spent input cannot reduce usable
-capacity. A possibly relayed but unconfirmed terminal transaction stays frozen and preserved in
-state; new bids halt rather than risk reusing it.
+depend on thaw, wallet `store`, or later wallet synchronization. On restart, `confirm_payment`
+returns the durable inclusion height before any daemon or wallet RPC; witness construction then
+reads only the trusted daemon data it actually needs. A stale frozen bit on that spent input cannot
+reduce usable capacity. A possibly relayed but unconfirmed terminal transaction stays frozen and
+preserved in state; new bids halt rather than risk reusing it.
 
 ## Operating modes
 
@@ -134,22 +145,28 @@ state; new bids halt rather than risk reusing it.
   be established, or a worker panics. The process exits so the supervisor alerts the operator. Do
   not edit state to make it start; restore/inspect the durable file and correct the trust boundary.
 
-The state file uses one strict schema. Completed records are removed after any signed EVM nonce has
-a canonical receipt, while bond-loss evidence remains durable. The next EVM nonce is stored
-separately from swap history. Saves and opens enforce a 16 MiB limit; a failed save leaves the
-preceding valid file and the shared in-memory snapshot unchanged.
+The state file uses one strict schema. Completed records are removed only after any signed EVM nonce
+has a canonical receipt, every Monero reservation is released, and every ambiguous prover invocation
+is resolved or expired; bond-loss evidence remains durable. The next EVM nonce is stored separately
+from swap history. Saves and opens enforce a 16 MiB limit; a failed save leaves the preceding valid
+file and the shared in-memory snapshot unchanged.
 
-The autonomous runner writes sensitive files below `<state-file>.artifacts/`. On terminal completion
-it removes only that swap's derived witness, SDK proof, and EVM proof paths; startup repeats cleanup
-interrupted by a process exit. Each artifact is first written owner-only to its exact `.partial`
-path, synced, and then atomically replaces the final path. A retry removes only that exact stale
-partial file. It does not scan for orphan ownership,
+The autonomous runner writes sensitive files below `<state-file>.artifacts/`. Before decoding a
+fulfilled response, it atomically saves the bounded bytes at a path containing both the swap ID and
+request ID. Restart prefers this recovery copy, repeats shape/public-values/vkey/Groth16/route
+verification, and regenerates the final files. It can also bounded-load and fully reverify an orphan
+SDK proof written before an interrupted state save. On terminal completion it removes only that
+swap's derived witness, SDK proof, EVM proof, and known request-specific recovery paths; startup
+repeats cleanup interrupted by a process exit. Each artifact is first written owner-only to its
+exact `.partial` path, synced, and then atomically replaces the final path. A retry removes only that
+exact stale partial file. It does not scan for orphan ownership,
 evict oldest files, or delete unknown files. Before fresh exposure it sums regular files in this
 directory. At or above `storage.maximum_artifact_storage_mib`, new bidding stops while committed
 recovery continues.
 
 The default example is 1,024 MiB. Set it above the measured worst-case combined artifacts for every
-simultaneously active swap and leave additional filesystem headroom. Keep diagnostic output outside
+simultaneously active swap, including up to three bounded proof-response recovery copies per swap,
+and leave additional filesystem headroom. Keep diagnostic output outside
 the runner directory; unknown files placed there count toward admission but are never deleted.
 
 For automatic restart, the service must run the same `run` command with the same configuration,
@@ -165,6 +182,15 @@ post-bid provider, wallet, prover, and broadcast errors must be repaired while t
 retrying; terminating at those phases can lose the bond, payment, or proving credit.
 
 ## Award finality and reorganizations
+
+Fresh-bid discovery tolerates a reorganization of the currently observed tip only. The worker may
+price, preflight, and reserve an exact unrelayed Monero transaction from an intent in block `N`, but
+it does not sign the bid until all Ethereum providers agree that `N + 1` exists, block `N` still has
+the originally observed hash, and the complete live intent still equals the preparation snapshot.
+Failure releases the uncommitted Monero reservation. This relies on the explicit deployment
+assumption that a block is immutable after one canonical successor; reorganizations replacing two
+or more blocks are unsupported. The stopped-service `bid` command can only resume an already signed
+bid and cannot create a fresh bid without discovery metadata.
 
 The award step records the number and hash of the canonical block first observed at or after the
 auction-end timestamp, waits until that exact block has the configured confirmation depth, and then
@@ -191,6 +217,15 @@ Pricing health is therefore deliberately absent after a bid becomes durable.
 | `proof_submitting`, `proof_requested`, and `proof_ready` | No | Recover/finish the paid proof and proceed to settlement; stopping can lose both XMR and bond. |
 | `settlement_broadcast` | No | Rebroadcast and confirm the exact signed settlement until terminal state. |
 | `settled` or `expired` | Yes | No further action is required for that swap. An unacknowledged `expired` winning swap retains the global bond-loss halt. |
+
+`settled` has two durable origins. For a local origin, the stored raw transaction and its consumed
+solver nonce remain authoritative. For an external origin, the runner first confirms and refetches
+the exact canonical `SwapSettled` event, confirms that this solver was the final winner, and requires
+the event txid to equal the stored Monero payment. It then stores the external transaction hash,
+block number, block hash, and txid separately. It never copies external bytes into the local nonce
+fields. A previously signed local settlement is broadcast and confirmed to consume its nonce before
+the external terminal transition. An unresolved proof-request tombstone continues recovery after
+either origin; spent Monero inputs do not retain a logical reservation.
 
 Integrity failures after a commitment still fail closed against unsafe new actions—for example, the
 solver will not relay under a divergent award or submit an invalid proof. Those are not safe pause
@@ -262,10 +297,11 @@ reconcile daemon state or a possible Monero reorganization; do not relay wallet 
 ## Interrupted proof submission
 
 No operator command is required. The runner registers the reviewed program and uploads the exact
-stdin before the paid boundary. Immediately before each paid call it durably appends the requester
-nonce, local start, deadline, exact base fee, and per-PGU cap. It then signs and sends that protobuf
-once. The SP1 SDK 6.3.1 high-level request method is not used because it retries for 120 seconds and
-fetches a fresh nonce inside each retry.
+stdin before the paid boundary. It acquires the shared one-shot client before selecting the local
+start and deadline, signs while retaining that client, durably appends the exact request and then its
+invocation marker, and immediately sends those bytes without releasing the client. Expiry while
+queued therefore leaves a prepared, provably unsent attempt. The SP1 SDK 6.3.1 high-level request
+method is not used because it retries for 120 seconds and fetches a fresh nonce inside each retry.
 
 The witness may be uploaded as public stdin for the open Succinct prover network. This is an
 intentional solver disclosure policy, not a confidentiality property that the Chainjump protocol can
@@ -278,20 +314,42 @@ requester nonce. It records every match rather than rejecting duplicates. Every
 fulfilled candidate is downloaded and checked for exact public values, Groth16 route, and local
 proof validity; an invalid candidate is durably rejected and the remaining candidates continue.
 `chainjump-prover adopt-request` remains a last-resort diagnostic override, not normal recovery.
-The solver does not use the SDK's unbounded artifact download. Status RPC, streamed artifact body,
-and bounded bincode decoding share one ten-second timeout; the body and decoder are both capped at
-8 MiB. An oversized or malformed fulfilled artifact rejects only that candidate.
+The solver does not use the SDK's unbounded artifact download. Status RPC plus streamed artifact body
+have one ten-second timeout and retain the shared client lock; bounded bincode decoding has a separate
+ten-second timeout outside that lock. The body and decoder are both capped at 8 MiB. Missing URI,
+transport/stream failure, timeout, or decoder-task failure is retryable. A complete malformed body is
+SHA-256-bound and rejected only on a second identical observation. Public-values mismatch, local
+Groth16 failure rejects immediately. Declared or streamed size violations are also retryable and the
+body is discarded at the 8 MiB boundary. Before local verification, the solver requires the pinned
+SP1 version, five canonical decimal public inputs of at most 78 digits each, and exactly 704
+hexadecimal encoded-proof characters, then strips the unused raw development proof. Durable retry
+delays are 2, 4, and 8 seconds, then 30 seconds until the immutable settlement deadline. After the
+quick budget, another paid attempt may proceed while the old candidate remains eligible for slow
+recovery. Production startup rejects `SP1_CIRCUIT_MODE=dev`.
 
-If no match is visible and the next nonce is unchanged, the solver waits through a 30-second
-visibility grace and records that the attempt created no request. An advanced nonce means a request
-may exist, so it remains eligible until its deadline even if history is delayed. A new attempt is
-allowed only when every known auction is beyond `auction_timeout_seconds`, every assigned request is
-terminal or past its deadline, and no accepted-but-unindexed attempt can still finish in time. Old
-requests are not canceled; a late valid proof can still win the local race. Three requests which
-exist or may exist is the absolute per-swap maximum. A precommit proven not to have reached the
-network is replaced by the next precommit and does not consume that quota. Only one unresolved paid
-response exists in the requester domain, while known request IDs are polled concurrently. Different
-swaps are polled only when recovering pre-existing commitments.
+Every attempt first persists exact signed protobuf bytes in `prepared` state. Immediately before an
+RPC invocation it becomes `ambiguous`; recovery may retransmit only those same bytes after 30 seconds
+if history is empty and the nonce has not advanced. An unchanged nonce never proves that an earlier
+handler cannot commit. An ambiguous attempt remains retained, history-matchable, and counted against
+the three-attempt cap. No replacement for that swap is allowed before its original request deadline.
+An advanced nonce releases the requester gate for other work but does not reclassify or delete the
+ambiguous attempt. Only a request which remained `prepared` and was therefore provably never invoked
+can become `definitely_not_sent` and be replaced without consuming the paid quota. Old requests are
+not canceled; a late valid proof can still win the local race. Only one unresolved invocation exists
+in the requester domain, while known request IDs are polled concurrently. Different swaps are polled
+only when recovering pre-existing commitments.
+
+Known candidates are polled before recovery waits or replays an ambiguous replacement. If an older
+candidate verifies, settlement proceeds immediately without clearing the replacement's requester
+tombstone. A prepared replacement is retired as definitely unsent. An invoked replacement remains
+durable and blocks reuse of the dedicated requester until history identifies it, the requester nonce
+advances, or its signed deadline expires. Fresh bidding pauses during that ambiguity while existing
+commitments continue. Terminal cleanup retains the swap record until resolution and never replays an
+obsolete replacement after settlement.
+
+The stdin and proof artifact URI limit is 4 KiB, the request domain is exactly 32 bytes, and a signed
+request is at most 8 KiB before hex encoding. State validation repeats the URI, domain, fixed-width
+field, and signed-request bounds on every load and save.
 
 Three configured request-timeout windows plus at least 60 seconds for local work must fit inside
 `proof_latency_seconds`; the example reserves 1,860 seconds total for three possible 600-second

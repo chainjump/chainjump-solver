@@ -27,6 +27,8 @@ pub struct ProcessClients {
 impl ProcessClients {
     /// Construct and attest every ordinary solver client once for this process.
     pub async fn new(config: &Config) -> Result<Self> {
+        #[cfg(feature = "network-prover")]
+        crate::prover::ensure_release_circuit_mode()?;
         let ethereum = ChainjumpContract::connect(&config.ethereum, true).await?;
         let deployment = ethereum.verify_reviewed_deployment().await?;
         let monero = MoneroDaemon::new(config.monero.daemon_url.clone())?;

@@ -521,6 +521,38 @@ impl ChainjumpContract {
         Ok(clock)
     }
 
+    /// Require a freshly discovered intent to have one canonical successor
+    /// and to retain both its creation block and every live term used for bid
+    /// preparation. Under the solver's documented reorg model, this is the
+    /// final boundary before a bid may be signed.
+    pub async fn validate_intent_creation_anchor(
+        &self,
+        swap_id: [u8; 32],
+        creation_block: u64,
+        creation_block_hash: B256,
+        expected_live: &LiveSwap,
+    ) -> Result<()> {
+        let successor = creation_block
+            .checked_add(1)
+            .context("intent creation successor height overflow")?;
+        let clock = self.latest_clock().await?;
+        ensure!(
+            clock.number >= successor,
+            "Ethereum providers no longer agree on an intent creation successor"
+        );
+        let canonical_creation = self.block_clock(creation_block).await?;
+        ensure!(
+            canonical_creation.hash == creation_block_hash,
+            "intent creation block was replaced before bid signing"
+        );
+        let current = self.live_swap(swap_id).await?;
+        ensure!(
+            &current == expected_live,
+            "live intent differs from the snapshot used for payment preparation"
+        );
+        Ok(())
+    }
+
     /// Refuse to sign a transaction whose configured cap cannot pay the
     /// current base fee plus its configured priority fee.
     pub fn ensure_fee_cap(&self, clock: &ChainClock) -> Result<()> {
@@ -1716,6 +1748,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_intent_anchor_requires_a_canonical_successor_before_live_read() {
+        let creation_hash = B256::repeat_byte(0xa4);
+        let (url, server) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(100, creation_hash),
+        }]);
+        let contract = test_contract(url, 2);
+        let error = contract
+            .validate_intent_creation_anchor([0x11; 32], 100, creation_hash, &sample_live_swap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("canonical successor"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_intent_anchor_rejects_replaced_creation_block_before_live_read() {
+        let observed_hash = B256::repeat_byte(0xa5);
+        let replacement_hash = B256::repeat_byte(0xa6);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, B256::repeat_byte(0xa7)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, replacement_hash),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+        let error = contract
+            .validate_intent_creation_anchor([0x11; 32], 100, observed_hash, &sample_live_swap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("creation block was replaced"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_intent_anchor_binds_every_live_term_at_the_signing_boundary() {
+        let swap_id = [0x11; 32];
+        let creation_hash = B256::repeat_byte(0xa8);
+        let expected = sample_live_swap();
+        let mut changed = expected.clone();
+        changed.recipient_address.push(0xff);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, B256::repeat_byte(0xa9)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, creation_hash),
+            },
+            live_swap_expectation(swap_id, &changed),
+        ]);
+        let contract = test_contract(url, 2);
+        let error = contract
+            .validate_intent_creation_anchor(swap_id, 100, creation_hash, &expected)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("live intent differs"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_intent_anchor_accepts_exact_snapshot_after_one_successor() {
+        let swap_id = [0x11; 32];
+        let creation_hash = B256::repeat_byte(0xaa);
+        let expected = sample_live_swap();
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, B256::repeat_byte(0xab)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, creation_hash),
+            },
+            live_swap_expectation(swap_id, &expected),
+        ]);
+        let contract = test_contract(url, 2);
+        contract
+            .validate_intent_creation_anchor(swap_id, 100, creation_hash, &expected)
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn secondary_provider_disagreement_fails_closed() {
         let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
             method: "eth_getBlockByNumber",
@@ -1764,6 +1893,24 @@ mod tests {
         let clock = contract.latest_clock().await.unwrap();
         assert_eq!(clock.number, 10);
         assert_eq!(clock.hash, common_hash);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn latest_clock_accepts_two_block_skew_but_rejects_three() {
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(13, B256::repeat_byte(0xb5)),
+        }]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb6)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        assert!(contract.latest_clock().await.is_err());
         primary.join().unwrap();
         secondary.join().unwrap();
     }
@@ -1875,6 +2022,47 @@ mod tests {
             "hash": format!("{hash:#x}"),
             "baseFeePerGas": "0x1"
         })
+    }
+
+    fn sample_live_swap() -> LiveSwap {
+        LiveSwap {
+            user: Address::repeat_byte(0x10),
+            recipient_address: b"recipient-snapshot".to_vec(),
+            eth_principal: U256::from(1_000),
+            best_solver: Address::repeat_byte(0x20),
+            best_xmr_amount: 42,
+            min_payment_height: 123,
+            randomx_difficulty: 456,
+            auction_end_timestamp: U256::from(1_700_000_000_u64),
+            deadline_timestamp: U256::from(1_700_000_600_u64),
+        }
+    }
+
+    fn live_swap_expectation(swap_id: [u8; 32], live: &LiveSwap) -> RpcExpectation {
+        let calldata = IEthXmrIntentSwap::getSwapCall {
+            swapId: B256::from(swap_id),
+        }
+        .abi_encode();
+        let result =
+            IEthXmrIntentSwap::getSwapCall::abi_encode_returns(&IEthXmrIntentSwap::LiveSwapData {
+                user: live.user,
+                recipientAddress: Bytes::from(live.recipient_address.clone()),
+                ethPrincipal: live.eth_principal,
+                bestSolver: live.best_solver,
+                bestXmrAmount: live.best_xmr_amount,
+                minPaymentHeight: live.min_payment_height,
+                randomxDifficulty: live.randomx_difficulty,
+                auctionEndTimestamp: live.auction_end_timestamp,
+                deadlineTimestamp: live.deadline_timestamp,
+            });
+        RpcExpectation {
+            method: "eth_call",
+            params: json!([{
+                "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                "data": format!("0x{}", hex::encode(calldata)),
+            }, "latest"]),
+            result: json!(format!("0x{}", hex::encode(result))),
+        }
     }
 
     fn test_contract(url: Url, confirmations: u64) -> ChainjumpContract {

@@ -44,7 +44,7 @@ enum Command {
         /// Bid amount in XMR, with at most 12 decimal places.
         bid_xmr: String,
     },
-    /// Reserve the exact XMR payment, then sign, record, broadcast, and confirm a bid.
+    /// Resume a bid already signed by `run`; fresh manual bids are prohibited.
     Bid {
         swap_id: String,
         /// Bid amount in XMR, with at most 12 decimal places.

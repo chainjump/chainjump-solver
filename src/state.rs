@@ -19,7 +19,10 @@ use alloy::primitives::Address;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_PROOF_REQUEST_ATTEMPTS, config::StateDomain, ethereum::SignedTransaction};
+use crate::{
+    MAX_PROOF_NETWORK_URI_BYTES, MAX_PROOF_REQUEST_ATTEMPTS, MAX_SIGNED_PROOF_REQUEST_BYTES,
+    PROOF_REQUEST_CLOCK_SKEW_SECONDS, config::StateDomain, ethereum::SignedTransaction,
+};
 
 const MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -149,6 +152,20 @@ pub(crate) struct SharedStagePending {
     ahead: String,
 }
 
+/// Invocation state for one exact signed paid SP1 request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofSubmissionStatus {
+    /// Local recovery proved that the signed request was never invoked.
+    DefinitelyNotSent,
+    /// The exact signed request is durable and has provably not been invoked.
+    Prepared,
+    /// The RPC was invoked but no matching request ID is durable yet.
+    Ambiguous,
+    /// A direct response or requester-history match identified the request.
+    Confirmed,
+}
+
 /// One durable authorization to make exactly one paid SP1 request RPC.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -158,13 +175,12 @@ pub struct ProofSubmissionAttempt {
     pub deadline: u64,
     pub base_fee_wei: u64,
     pub maximum_price_per_pgu_wei: u64,
-    /// False only when requester history and the unchanged next nonce show
-    /// that this precommitted call did not create a request. Such a record does
-    /// not consume the paid-request quota and is replaced by the next durable
-    /// precommit.
-    pub may_have_request: bool,
-    /// True only when the one-shot RPC returned its request ID directly.
-    pub response_received: bool,
+    /// Exact signed protobuf request. Ambiguous recovery may replay only these
+    /// same bytes, never construct a replacement under this attempt.
+    pub signed_request: String,
+    pub status: ProofSubmissionStatus,
+    /// Durable boundary immediately before each invocation of `RequestProof`.
+    pub last_sent_at: Option<u64>,
 }
 
 /// One SP1 request created by a durable submission attempt.
@@ -177,6 +193,67 @@ pub struct ProofRequestCandidate {
     pub deadline: u64,
     /// Set only after the downloaded proof fails deterministic local checks.
     pub locally_rejected: bool,
+    /// Consecutive local/status/artifact processing failures. This controls a
+    /// short bounded retry budget followed by slow recovery polling.
+    pub artifact_retry_count: u32,
+    pub artifact_next_retry_at: Option<u64>,
+    /// A complete malformed body is rejected only after the identical digest
+    /// is observed twice. Cryptographic invalidity rejects immediately.
+    pub malformed_artifact_sha256: Option<String>,
+    pub malformed_artifact_observations: u8,
+}
+
+pub(crate) const fn proof_candidate_timing_is_valid(created_at: u64, deadline: u64) -> bool {
+    created_at != 0 && created_at <= deadline
+}
+
+/// Canonical on-chain evidence that a permissionless caller settled a swap
+/// before this solver's own signed settlement transaction was confirmed.
+///
+/// The event's Monero txid is duplicated here and must equal the record's
+/// existing `payment_txid`, making the terminal binding self-validating after
+/// restart.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSettlementEvidence {
+    pub transaction_hash: String,
+    pub block_number: u64,
+    pub block_hash: String,
+    pub payment_txid: String,
+}
+
+impl ExternalSettlementEvidence {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            is_hash(&self.transaction_hash),
+            "external settlement transaction hash is malformed"
+        );
+        ensure!(
+            self.transaction_hash == self.transaction_hash.to_ascii_lowercase(),
+            "external settlement transaction hash is not canonical lowercase hex"
+        );
+        ensure!(
+            self.block_number != 0,
+            "external settlement block number cannot be zero"
+        );
+        ensure!(
+            is_hash(&self.block_hash),
+            "external settlement block hash is malformed"
+        );
+        ensure!(
+            self.block_hash == self.block_hash.to_ascii_lowercase(),
+            "external settlement block hash is not canonical lowercase hex"
+        );
+        ensure!(
+            is_hash(&self.payment_txid),
+            "external settlement payment txid is malformed"
+        );
+        ensure!(
+            self.payment_txid == self.payment_txid.to_ascii_lowercase(),
+            "external settlement payment txid is not canonical lowercase hex"
+        );
+        Ok(())
+    }
 }
 
 /// Durable state associated with one deployment-local swap ID.
@@ -236,10 +313,12 @@ pub struct SwapRecord {
     pub witness_sha256: Option<String>,
     /// Stable artifact URI shared by every proof attempt for this witness.
     pub proof_stdin_uri: Option<String>,
-    /// Every authorized paid request call. The list is append-only and capped.
+    /// Every authorized paid request. Definitely-unsent diagnostics may be
+    /// replaced; every invoked attempt is retained and the paid count is capped.
     pub proof_submission_attempts: Vec<ProofSubmissionAttempt>,
-    /// True only while the latest one-shot response may have been lost. No
-    /// other swap may allocate the dedicated requester nonce until resolved.
+    /// True while the latest exact request is prepared for invocation or its
+    /// one-shot response may have been lost. No other swap may allocate the
+    /// dedicated requester nonce until this boundary is resolved.
     pub proof_submission_pending: bool,
     /// Every matching request returned directly or recovered from SP1 history.
     pub proof_request_candidates: Vec<ProofRequestCandidate>,
@@ -253,6 +332,10 @@ pub struct SwapRecord {
     /// A canonical receipt proved that the latest settlement attempt consumed
     /// its EVM nonce, whether it succeeded or reverted.
     pub settlement_nonce_consumed: bool,
+    /// Present only when a different, permissionless caller's canonical
+    /// transaction settled the swap. Never place that caller's transaction in
+    /// `settlement_raw_transaction`, which is reserved for this solver's nonce.
+    pub external_settlement_evidence: Option<ExternalSettlementEvidence>,
 }
 
 impl Default for SwapRecord {
@@ -296,6 +379,7 @@ impl Default for SwapRecord {
             settlement_transaction_hash: None,
             settlement_raw_transaction: None,
             settlement_nonce_consumed: false,
+            external_settlement_evidence: None,
         }
     }
 }
@@ -315,11 +399,71 @@ impl SwapRecord {
         self.validate()
     }
 
+    /// Record a canonical permissionless settlement after the caller has
+    /// checked the event txid and final winning solver. Any locally signed EVM
+    /// transaction must already have consumed its nonce; proof artifacts are
+    /// deliberately not required because the contract verified the proof.
+    #[cfg_attr(not(feature = "network-prover"), allow(dead_code))]
+    pub(crate) fn advance_external_settlement(
+        &mut self,
+        evidence: ExternalSettlementEvidence,
+    ) -> Result<()> {
+        ensure!(
+            self.phase >= PaymentPhase::BidBroadcast
+                && !matches!(self.phase, PaymentPhase::Settled | PaymentPhase::Expired),
+            "external settlement cannot advance this workflow phase"
+        );
+        ensure!(
+            self.bid_nonce_consumed,
+            "external settlement cannot retain an outstanding bid nonce"
+        );
+        ensure!(
+            self.payment_txid.as_deref() == Some(evidence.payment_txid.as_str()),
+            "external settlement txid differs from the durable payment"
+        );
+        ensure!(
+            self.settlement_raw_transaction.is_none() || self.settlement_nonce_consumed,
+            "external settlement cannot retain an outstanding local settlement nonce"
+        );
+        ensure!(
+            self.settlement_transaction_hash.as_deref() != Some(evidence.transaction_hash.as_str()),
+            "the canonical settlement transaction is locally signed, not external"
+        );
+        evidence.validate()?;
+        self.external_settlement_evidence = Some(evidence);
+        // A successful contract verification proves the recorded Monero
+        // transaction was included. Frozen bits on its spent inputs cannot
+        // reserve spendable wallet capacity.
+        self.payment_inputs_reserved = false;
+        self.advance(PaymentPhase::Settled)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.intent_created_block_number != Some(0),
             "intent creation block cannot be zero"
         );
+        let externally_settled = self.external_settlement_evidence.is_some();
+        if let Some(evidence) = &self.external_settlement_evidence {
+            evidence.validate()?;
+            ensure!(
+                self.phase == PaymentPhase::Settled,
+                "external settlement evidence is allowed only on a settled swap"
+            );
+            ensure!(
+                self.payment_txid.as_deref() == Some(evidence.payment_txid.as_str()),
+                "external settlement evidence differs from the durable payment txid"
+            );
+            ensure!(
+                !self.payment_inputs_reserved,
+                "externally settled payment still retains input reservations"
+            );
+            ensure!(
+                self.settlement_transaction_hash.as_deref()
+                    != Some(evidence.transaction_hash.as_str()),
+                "external settlement evidence duplicates the local settlement transaction"
+            );
+        }
 
         // Validate every optional durable group before allowing a terminal
         // phase to return early. Terminal records still participate in nonce,
@@ -455,7 +599,12 @@ impl SwapRecord {
             "proof submission has no stdin artifact URI"
         );
         if let Some(stdin_uri) = &self.proof_stdin_uri {
-            ensure!(!stdin_uri.is_empty(), "proof stdin artifact URI is empty");
+            ensure!(
+                !stdin_uri.is_empty()
+                    && stdin_uri.len() <= MAX_PROOF_NETWORK_URI_BYTES
+                    && stdin_uri.is_ascii(),
+                "proof stdin artifact URI exceeds its fixed size or character limit"
+            );
         }
         for attempt in &self.proof_submission_attempts {
             ensure!(
@@ -467,19 +616,66 @@ impl SwapRecord {
                 "proof submission attempt price cap is zero"
             );
             ensure!(
-                !attempt.response_received || attempt.may_have_request,
-                "proof attempt received a response but is marked unsubmitted"
+                is_hex_bytes(&attempt.signed_request)
+                    && attempt.signed_request.len()
+                        <= 2 + MAX_SIGNED_PROOF_REQUEST_BYTES.saturating_mul(2),
+                "durable signed proof request is malformed or oversized"
+            );
+            #[cfg(feature = "network-prover")]
+            {
+                let encoded = hex::decode(
+                    attempt
+                        .signed_request
+                        .strip_prefix("0x")
+                        .expect("validated signed request prefix"),
+                )
+                .context("decoding durable signed proof request")?;
+                crate::proof_network::validate_durable_signed_request(
+                    &encoded,
+                    self.proof_stdin_uri
+                        .as_deref()
+                        .context("proof submission has no stdin artifact URI")?,
+                )?;
+            }
+            ensure!(
+                match attempt.status {
+                    ProofSubmissionStatus::DefinitelyNotSent | ProofSubmissionStatus::Prepared => {
+                        attempt.last_sent_at.is_none()
+                    }
+                    ProofSubmissionStatus::Ambiguous | ProofSubmissionStatus::Confirmed => attempt
+                        .last_sent_at
+                        .is_some_and(|sent| sent >= attempt.started_at && sent < attempt.deadline),
+                },
+                "proof attempt status does not match its invocation boundary"
             );
         }
+        ensure!(
+            self.proof_submission_attempts
+                .iter()
+                .take(self.proof_submission_attempts.len().saturating_sub(1))
+                .all(|attempt| attempt.status != ProofSubmissionStatus::Prepared),
+            "only the latest proof attempt may remain prepared"
+        );
         ensure!(
             !self.proof_submission_pending
                 || self
                     .proof_submission_attempts
                     .last()
                     .is_some_and(|attempt| {
-                        attempt.may_have_request && !attempt.response_received
+                        matches!(
+                            attempt.status,
+                            ProofSubmissionStatus::Prepared | ProofSubmissionStatus::Ambiguous
+                        )
                     }),
             "pending proof submission has no unresolved durable attempt"
+        );
+        ensure!(
+            !self
+                .proof_submission_attempts
+                .last()
+                .is_some_and(|attempt| attempt.status == ProofSubmissionStatus::Prepared)
+                || self.proof_submission_pending,
+            "prepared proof request is not pending invocation"
         );
         let mut candidate_ids = HashSet::new();
         for candidate in &self.proof_request_candidates {
@@ -492,17 +688,66 @@ impl SwapRecord {
                 "proof request candidate ID is duplicated"
             );
             ensure!(
-                candidate.created_at != 0 && candidate.deadline > candidate.created_at,
+                // The exposed SP1 deadline rule does not exclude a history
+                // timestamp exactly at the deadline. Persist that candidate
+                // to resolve its requester nonce, but never count it as timely
+                // for replacement decisions.
+                proof_candidate_timing_is_valid(candidate.created_at, candidate.deadline),
                 "proof request candidate timing is malformed"
             );
             ensure!(
                 self.proof_submission_attempts.iter().any(|attempt| {
-                    attempt.may_have_request
+                    attempt.status == ProofSubmissionStatus::Confirmed
                         && attempt.requester_nonce == candidate.requester_nonce
                         && attempt.deadline == candidate.deadline
-                        && candidate.created_at >= attempt.started_at.saturating_sub(5)
+                        && candidate.created_at
+                            >= attempt
+                                .started_at
+                                .saturating_sub(PROOF_REQUEST_CLOCK_SKEW_SECONDS)
                 }),
                 "proof request candidate has no matching durable attempt"
+            );
+            ensure!(
+                candidate.artifact_next_retry_at != Some(0),
+                "proof artifact retry timestamp is zero"
+            );
+            ensure!(
+                candidate.malformed_artifact_sha256.is_some()
+                    == (candidate.malformed_artifact_observations != 0),
+                "malformed proof artifact digest and observation count disagree"
+            );
+            if let Some(digest) = &candidate.malformed_artifact_sha256 {
+                ensure!(
+                    is_hash_without_prefix(digest) && digest == &digest.to_ascii_lowercase(),
+                    "malformed proof artifact digest is invalid"
+                );
+            }
+            ensure!(
+                candidate.malformed_artifact_observations <= 2
+                    && u32::from(candidate.malformed_artifact_observations)
+                        <= candidate.artifact_retry_count,
+                "malformed proof artifact observations are invalid"
+            );
+            ensure!(
+                candidate.malformed_artifact_observations < 2 || candidate.locally_rejected,
+                "twice-observed malformed proof artifact was not rejected"
+            );
+            ensure!(
+                !candidate.locally_rejected || candidate.artifact_next_retry_at.is_none(),
+                "rejected proof candidate still has a retry scheduled"
+            );
+        }
+        for attempt in self
+            .proof_submission_attempts
+            .iter()
+            .filter(|attempt| attempt.status == ProofSubmissionStatus::Confirmed)
+        {
+            ensure!(
+                self.proof_request_candidates.iter().any(|candidate| {
+                    candidate.requester_nonce == attempt.requester_nonce
+                        && candidate.deadline == attempt.deadline
+                }),
+                "confirmed proof attempt has no request candidate"
             );
         }
         if let Some(request_id) = &self.proof_request_id {
@@ -547,8 +792,14 @@ impl SwapRecord {
         }
         if self.phase == PaymentPhase::Settled {
             ensure!(
-                self.settlement_nonce_consumed,
-                "settled swap has no durable settlement nonce receipt"
+                externally_settled || self.settlement_nonce_consumed,
+                "settled swap has neither a consumed local settlement nor external evidence"
+            );
+            ensure!(
+                !externally_settled
+                    || self.settlement_raw_transaction.is_none()
+                    || self.settlement_nonce_consumed,
+                "externally settled swap retains an outstanding local settlement nonce"
             );
         }
         if self.phase == PaymentPhase::Expired {
@@ -611,7 +862,7 @@ impl SwapRecord {
                 "signed bid transaction is missing or malformed"
             );
         }
-        if self.phase >= PaymentPhase::Awarded {
+        if self.phase >= PaymentPhase::Awarded && !externally_settled {
             ensure!(
                 self.award_anchor_block_number
                     .zip(self.award_confirmation_block)
@@ -665,19 +916,19 @@ impl SwapRecord {
                 "confirmed payment still retains input reservations"
             );
         }
-        if self.phase >= PaymentPhase::PaymentRelayed {
+        if self.phase >= PaymentPhase::PaymentRelayed && !externally_settled {
             ensure!(
                 self.payment_relay_tip.is_some(),
                 "payment relay tip is missing"
             );
         }
-        if self.phase >= PaymentPhase::PaymentConfirmed {
+        if self.phase >= PaymentPhase::PaymentConfirmed && !externally_settled {
             ensure!(
                 self.payment_height.is_some_and(|height| height != 0),
                 "payment height is missing or zero"
             );
         }
-        if self.phase >= PaymentPhase::WitnessBuilt {
+        if self.phase >= PaymentPhase::WitnessBuilt && !externally_settled {
             ensure!(self.witness_path.is_some(), "witness path is missing");
             ensure!(
                 self.witness_sha256
@@ -686,19 +937,19 @@ impl SwapRecord {
                 "witness digest is missing or malformed"
             );
         }
-        if self.phase >= PaymentPhase::ProofSubmitting {
+        if self.phase >= PaymentPhase::ProofSubmitting && !externally_settled {
             ensure!(
                 self.proof_stdin_uri.is_some() && !self.proof_submission_attempts.is_empty(),
                 "proof submission history is missing"
             );
         }
-        if self.phase >= PaymentPhase::ProofRequested {
+        if self.phase >= PaymentPhase::ProofRequested && !externally_settled {
             ensure!(
                 !self.proof_request_candidates.is_empty(),
                 "proof request candidate history is missing"
             );
         }
-        if self.phase >= PaymentPhase::ProofReady {
+        if self.phase >= PaymentPhase::ProofReady && !externally_settled {
             ensure!(
                 self.proof_request_id.as_deref().is_some_and(is_hash),
                 "verified proof request ID is missing or malformed"
@@ -706,7 +957,10 @@ impl SwapRecord {
             ensure!(self.sdk_proof_path.is_some(), "SDK proof path is missing");
             ensure!(self.evm_proof_path.is_some(), "EVM proof path is missing");
         }
-        if self.phase >= PaymentPhase::SettlementBroadcast && self.phase != PaymentPhase::Expired {
+        if self.phase >= PaymentPhase::SettlementBroadcast
+            && self.phase != PaymentPhase::Expired
+            && !externally_settled
+        {
             ensure!(
                 self.settlement_transaction_hash
                     .as_deref()
@@ -1157,14 +1411,15 @@ impl SolverState {
         ensure!(
             !self.swaps.iter().any(|(swap_id, record)| {
                 excluded_swap != Some(swap_id.as_str())
-                    && matches!(
-                        record.phase,
-                        PaymentPhase::PaymentPreparing
-                            | PaymentPhase::PaymentPrepared
-                            | PaymentPhase::BidBroadcast
-                            | PaymentPhase::ProofSubmitting
-                            | PaymentPhase::SettlementBroadcast
-                    )
+                    && (record.proof_submission_pending
+                        || matches!(
+                            record.phase,
+                            PaymentPhase::PaymentPreparing
+                                | PaymentPhase::PaymentPrepared
+                                | PaymentPhase::BidBroadcast
+                                | PaymentPhase::ProofSubmitting
+                                | PaymentPhase::SettlementBroadcast
+                        ))
             }),
             "new bids are disabled while an ambiguous shared-resource operation is pending"
         );
@@ -1478,8 +1733,8 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 mod tests {
     use super::{
         BondLoss, BondLossReason, MAX_STATE_FILE_BYTES, PaymentPhase, ProofRequestCandidate,
-        ProofSubmissionAttempt, SharedStage, SharedStagePending, SolverState, SwapRecord,
-        parent_directory,
+        ProofSubmissionAttempt, ProofSubmissionStatus, SharedStage, SharedStagePending,
+        SolverState, SwapRecord, parent_directory,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -1495,6 +1750,58 @@ mod tests {
     const SWAP: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_SWAP: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const TX: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[cfg(feature = "network-prover")]
+    fn valid_signed_proof_request() -> String {
+        signed_proof_request_with("stdins/test", 32, 65)
+    }
+
+    #[cfg(feature = "network-prover")]
+    fn signed_proof_request_with(
+        stdin_uri: &str,
+        domain_length: usize,
+        signature_length: usize,
+    ) -> String {
+        use prost::Message as _;
+        use sp1_sdk::network::proto::auction_types::{
+            FulfillmentStrategy, MessageFormat, ProofMode, RequestProofRequest,
+            RequestProofRequestBody, TransactionVariant,
+        };
+
+        let request = RequestProofRequest {
+            format: MessageFormat::Binary.into(),
+            signature: vec![0; signature_length],
+            body: Some(RequestProofRequestBody {
+                nonce: 1,
+                vk_hash: vec![0; 32],
+                version: "sp1-test".into(),
+                mode: ProofMode::Groth16.into(),
+                strategy: FulfillmentStrategy::Auction.into(),
+                stdin_uri: stdin_uri.into(),
+                deadline: 2,
+                cycle_limit: 1,
+                gas_limit: 1,
+                min_auction_period: 1,
+                whitelist: Vec::new(),
+                domain: vec![0; domain_length],
+                auctioneer: vec![0; 20],
+                executor: vec![0; 20],
+                verifier: vec![0; 20],
+                public_values_hash: Some(vec![0; 32]),
+                base_fee: "0".into(),
+                max_price_per_pgu: "1".into(),
+                variant: TransactionVariant::RequestVariant.into(),
+                treasury: vec![0; 20],
+                stdin_private: false,
+            }),
+        };
+        format!("0x{}", hex::encode(request.encode_to_vec()))
+    }
+
+    #[cfg(not(feature = "network-prover"))]
+    fn valid_signed_proof_request() -> String {
+        "0x01".into()
+    }
 
     fn out_proof() -> String {
         format!("OutProofV2{}", "1".repeat(132))
@@ -1590,6 +1897,37 @@ mod tests {
         record.bid_transaction_hash = Some(hash);
         record.bid_raw_transaction = Some(raw);
         record.bid_nonce_consumed = true;
+    }
+
+    fn proof_attempt(status: ProofSubmissionStatus) -> ProofSubmissionAttempt {
+        ProofSubmissionAttempt {
+            requester_nonce: 7,
+            started_at: 100,
+            deadline: 200,
+            base_fee_wei: 9,
+            maximum_price_per_pgu_wei: 10,
+            signed_request: valid_signed_proof_request(),
+            status,
+            last_sent_at: matches!(
+                status,
+                ProofSubmissionStatus::Ambiguous | ProofSubmissionStatus::Confirmed
+            )
+            .then_some(100),
+        }
+    }
+
+    fn proof_candidate(request_id: &str, created_at: u64) -> ProofRequestCandidate {
+        ProofRequestCandidate {
+            request_id: request_id.into(),
+            requester_nonce: 7,
+            created_at,
+            deadline: 200,
+            locally_rejected: false,
+            artifact_retry_count: 0,
+            artifact_next_retry_at: None,
+            malformed_artifact_sha256: None,
+            malformed_artifact_observations: 0,
+        }
     }
 
     #[test]
@@ -1744,8 +2082,9 @@ mod tests {
                 deadline: 2,
                 base_fee_wei: 0,
                 maximum_price_per_pgu_wei: 1,
-                may_have_request: true,
-                response_received: true,
+                signed_request: valid_signed_proof_request(),
+                status: ProofSubmissionStatus::Confirmed,
+                last_sent_at: Some(1),
             });
         record.proof_request_candidates.push(ProofRequestCandidate {
             request_id: TX.into(),
@@ -1753,6 +2092,10 @@ mod tests {
             created_at: 1,
             deadline: 2,
             locally_rejected: false,
+            artifact_retry_count: 0,
+            artifact_next_retry_at: None,
+            malformed_artifact_sha256: None,
+            malformed_artifact_observations: 0,
         });
         record.proof_request_id = Some(TX.into());
         record.settlement_transaction_hash = Some(TX.into());
@@ -1785,6 +2128,21 @@ mod tests {
         );
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         drop(store);
+    }
+
+    #[test]
+    fn legacy_state_versions_are_rejected_instead_of_migrated() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        StateStore::open(&path, &domain()).unwrap().save().unwrap();
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .insert("version".into(), serde_json::json!(1));
+        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
+        assert!(StateStore::open(&path, &domain()).is_err());
     }
 
     #[test]
@@ -1922,6 +2280,49 @@ mod tests {
         store.state.record_mut(OTHER_SWAP).unwrap().payment_txid =
             Some(TX.to_ascii_uppercase().replacen("0X", "0x", 1));
         assert!(store.save().is_err());
+    }
+
+    #[test]
+    fn concurrent_reservations_require_disjoint_key_images_but_may_combine_outputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        let first = store.state.record_mut(SWAP).unwrap();
+        populate_payment_for(first, SWAP, 42);
+        first.phase = PaymentPhase::PaymentPrepared;
+        let second = store.state.record_mut(OTHER_SWAP).unwrap();
+        populate_payment_for(second, OTHER_SWAP, 43);
+        second.phase = PaymentPhase::PaymentPrepared;
+
+        let first_key_image = SWAP.trim_start_matches("0x").to_owned();
+        store
+            .state
+            .record_mut(OTHER_SWAP)
+            .unwrap()
+            .payment_input_key_images = vec![first_key_image.clone()];
+        assert!(store.save().is_err());
+
+        store
+            .state
+            .record_mut(OTHER_SWAP)
+            .unwrap()
+            .payment_input_key_images = vec![OTHER_SWAP.trim_start_matches("0x").to_owned()];
+        store
+            .state
+            .record_mut(SWAP)
+            .unwrap()
+            .payment_input_key_images = vec![first_key_image, "cc".repeat(32)];
+        store.save().unwrap();
+        assert_eq!(
+            store
+                .state
+                .record(SWAP)
+                .unwrap()
+                .unwrap()
+                .payment_input_key_images
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -2091,6 +2492,166 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         drop(store);
         StateStore::open(&path, &domain()).unwrap();
+    }
+
+    #[test]
+    fn proof_attempt_status_requires_the_exact_invocation_marker() {
+        let mut record = SwapRecord {
+            proof_stdin_uri: Some("stdins/test".into()),
+            proof_submission_attempts: vec![proof_attempt(ProofSubmissionStatus::Prepared)],
+            proof_submission_pending: true,
+            ..SwapRecord::default()
+        };
+        record.validate().unwrap();
+
+        record.proof_submission_pending = false;
+        assert!(record.validate().is_err());
+        record.proof_submission_pending = true;
+        record.proof_submission_attempts[0].status = ProofSubmissionStatus::Ambiguous;
+        assert!(record.validate().is_err());
+        record.proof_submission_attempts[0].last_sent_at = Some(100);
+        record.validate().unwrap();
+
+        record.proof_submission_attempts[0].status = ProofSubmissionStatus::DefinitelyNotSent;
+        assert!(record.validate().is_err());
+        record.proof_submission_attempts[0].last_sent_at = None;
+        record.proof_submission_pending = false;
+        record.validate().unwrap();
+    }
+
+    #[test]
+    fn only_the_latest_attempt_may_be_prepared_and_total_history_is_bounded() {
+        let mut record = SwapRecord {
+            proof_stdin_uri: Some("stdins/test".into()),
+            proof_submission_attempts: vec![
+                proof_attempt(ProofSubmissionStatus::Prepared),
+                proof_attempt(ProofSubmissionStatus::Prepared),
+            ],
+            proof_submission_pending: true,
+            ..SwapRecord::default()
+        };
+        assert!(record.validate().is_err());
+
+        record.proof_submission_attempts[0] =
+            proof_attempt(ProofSubmissionStatus::DefinitelyNotSent);
+        record.validate().unwrap();
+        record
+            .proof_submission_attempts
+            .push(proof_attempt(ProofSubmissionStatus::DefinitelyNotSent));
+        record
+            .proof_submission_attempts
+            .push(proof_attempt(ProofSubmissionStatus::DefinitelyNotSent));
+        assert!(record.validate().is_err());
+    }
+
+    #[cfg(feature = "network-prover")]
+    #[test]
+    fn durable_proof_uri_and_signed_request_fixed_widths_are_revalidated() {
+        let maximum_uri = "a".repeat(crate::MAX_PROOF_NETWORK_URI_BYTES);
+        let mut record = SwapRecord {
+            proof_stdin_uri: Some(maximum_uri.clone()),
+            proof_submission_attempts: vec![ProofSubmissionAttempt {
+                signed_request: signed_proof_request_with(&maximum_uri, 32, 65),
+                ..proof_attempt(ProofSubmissionStatus::Prepared)
+            }],
+            proof_submission_pending: true,
+            ..SwapRecord::default()
+        };
+        record.validate().unwrap();
+
+        let oversized_uri = "a".repeat(crate::MAX_PROOF_NETWORK_URI_BYTES + 1);
+        record.proof_stdin_uri = Some(oversized_uri.clone());
+        record.proof_submission_attempts[0].signed_request =
+            signed_proof_request_with(&oversized_uri, 32, 65);
+        assert!(record.validate().is_err());
+
+        record.proof_stdin_uri = Some("stdins/test".into());
+        record.proof_submission_attempts[0].signed_request =
+            signed_proof_request_with("stdins/test", 31, 65);
+        assert!(record.validate().is_err());
+        record.proof_submission_attempts[0].signed_request =
+            signed_proof_request_with("stdins/test", 32, 64);
+        assert!(record.validate().is_err());
+    }
+
+    #[test]
+    fn recovered_candidates_bind_to_confirmed_attempt_and_clock_skew() {
+        let mut record = SwapRecord {
+            proof_stdin_uri: Some("stdins/test".into()),
+            proof_submission_attempts: vec![proof_attempt(ProofSubmissionStatus::Confirmed)],
+            proof_request_candidates: vec![proof_candidate(TX, 85)],
+            ..SwapRecord::default()
+        };
+        record.validate().unwrap();
+
+        record.proof_request_candidates[0].created_at = 200;
+        record.validate().unwrap();
+        record.proof_request_candidates[0].created_at = 201;
+        assert!(record.validate().is_err());
+
+        record.proof_request_candidates[0].created_at = 84;
+        assert!(record.validate().is_err());
+        record.proof_request_candidates[0].created_at = 100;
+        record.proof_request_candidates[0].requester_nonce = 8;
+        assert!(record.validate().is_err());
+        record.proof_request_candidates[0].requester_nonce = 7;
+        record.proof_submission_attempts[0].status = ProofSubmissionStatus::Ambiguous;
+        assert!(record.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_requests_from_one_paid_attempt_remain_independently_eligible() {
+        let mut record = SwapRecord {
+            proof_stdin_uri: Some("stdins/test".into()),
+            proof_submission_attempts: vec![proof_attempt(ProofSubmissionStatus::Confirmed)],
+            proof_request_candidates: vec![
+                proof_candidate(TX, 100),
+                proof_candidate(OTHER_SWAP, 101),
+            ],
+            ..SwapRecord::default()
+        };
+        record.validate().unwrap();
+        record.proof_request_candidates[1].request_id = TX.into();
+        assert!(record.validate().is_err());
+    }
+
+    #[test]
+    fn malformed_artifact_retry_metadata_is_crash_consistent() {
+        let mut candidate = proof_candidate(TX, 100);
+        candidate.artifact_retry_count = 1;
+        candidate.artifact_next_retry_at = Some(104);
+        candidate.malformed_artifact_sha256 = Some("ab".repeat(32));
+        candidate.malformed_artifact_observations = 1;
+        let mut record = SwapRecord {
+            proof_stdin_uri: Some("stdins/test".into()),
+            proof_submission_attempts: vec![proof_attempt(ProofSubmissionStatus::Confirmed)],
+            proof_request_candidates: vec![candidate],
+            ..SwapRecord::default()
+        };
+        record.validate().unwrap();
+
+        record.proof_request_candidates[0].malformed_artifact_observations = 2;
+        assert!(record.validate().is_err());
+        record.proof_request_candidates[0].locally_rejected = true;
+        record.proof_request_candidates[0].artifact_next_retry_at = None;
+        record.validate().unwrap();
+        record.proof_request_candidates[0].artifact_next_retry_at = Some(105);
+        assert!(record.validate().is_err());
+    }
+
+    #[test]
+    fn terminal_ambiguous_proof_tombstone_blocks_only_fresh_exposure() {
+        let mut state = SolverState::new(&domain());
+        let record = state.record_mut(SWAP).unwrap();
+        record.phase = PaymentPhase::Expired;
+        record.proof_stdin_uri = Some("stdins/test".into());
+        record.proof_submission_attempts = vec![proof_attempt(ProofSubmissionStatus::Ambiguous)];
+        record.proof_submission_pending = true;
+        record.validate().unwrap();
+        assert!(state.ensure_new_bid_allowed().is_err());
+
+        state.swaps.get_mut(SWAP).unwrap().proof_submission_pending = false;
+        state.ensure_new_bid_allowed().unwrap();
     }
 
     #[test]

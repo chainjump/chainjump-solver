@@ -16,6 +16,8 @@ const WITNESS_SUFFIX: &str = ".witness";
 const SDK_PROOF_SUFFIX: &str = ".proof";
 #[cfg(feature = "network-prover")]
 const EVM_PROOF_SUFFIX: &str = ".evm-proof.hex";
+#[cfg(feature = "network-prover")]
+const DOWNLOADED_PROOF_SUFFIX: &str = ".network-proof";
 
 #[cfg(feature = "network-prover")]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,10 +39,33 @@ impl ArtifactPaths {
         }
     }
 
+    /// Exact request-specific copy of the bounded bytes returned by the proof
+    /// network. It is installed before decoding so every later crash boundary
+    /// remains locally recoverable.
+    pub(crate) fn downloaded_proof(&self, request_id: [u8; 32]) -> PathBuf {
+        let mut name = self
+            .sdk_proof
+            .file_name()
+            .expect("constructed SDK proof path must name a file")
+            .to_os_string();
+        name.push(format!(
+            ".{}{DOWNLOADED_PROOF_SUFFIX}",
+            hex::encode(request_id)
+        ));
+        self.sdk_proof.with_file_name(name)
+    }
+
     /// Remove only this completed swap's known files. Unknown files are never
     /// interpreted or deleted by the solver.
-    pub(crate) fn remove(&self) -> Result<()> {
-        for path in [&self.witness, &self.sdk_proof, &self.evm_proof] {
+    pub(crate) fn remove(&self, proof_request_ids: &[[u8; 32]]) -> Result<()> {
+        let downloaded = proof_request_ids
+            .iter()
+            .map(|request_id| self.downloaded_proof(*request_id))
+            .collect::<Vec<_>>();
+        for path in [&self.witness, &self.sdk_proof, &self.evm_proof]
+            .into_iter()
+            .chain(downloaded.iter())
+        {
             for candidate in [path.to_path_buf(), private_atomic_temporary_path(path)?] {
                 match fs::remove_file(&candidate) {
                     Ok(()) => {}
@@ -238,4 +263,107 @@ fn artifact_directory(config: &Config) -> PathBuf {
         .to_os_string();
     name.push(".artifacts");
     config.storage.state_file.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
+
+    #[cfg(feature = "network-prover")]
+    use super::{ArtifactPaths, create_private_atomic_temporary};
+    use super::{
+        ensure_artifact_capacity_for_new_bid, private_atomic_temporary_path, write_private_atomic,
+    };
+    use crate::Config;
+
+    fn config_with_state(path: &Path) -> Config {
+        let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        config.storage.state_file = path.to_path_buf();
+        config
+    }
+
+    #[test]
+    fn atomic_write_replaces_only_after_complete_private_temporary() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("proof.hex");
+        write_private_atomic(&path, b"first", "test artifact").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert!(!private_atomic_temporary_path(&path).unwrap().exists());
+
+        let partial = private_atomic_temporary_path(&path).unwrap();
+        fs::write(&partial, b"torn replacement").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        write_private_atomic(&path, b"second", "test artifact").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(!partial.exists());
+    }
+
+    #[cfg(feature = "network-prover")]
+    #[test]
+    fn retry_removes_only_the_exact_stale_partial() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("swap.proof");
+        let target_partial = private_atomic_temporary_path(&target).unwrap();
+        let unrelated = directory.path().join("unrelated.partial");
+        fs::write(&target_partial, b"stale").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let temporary = create_private_atomic_temporary(&target, "proof").unwrap();
+        assert_eq!(temporary.path(), target_partial);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+    }
+
+    #[cfg(feature = "network-prover")]
+    #[test]
+    fn terminal_cleanup_preserves_unknown_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_with_state(&directory.path().join("solver.json"));
+        let paths = ArtifactPaths::new(&config, [0x11; 32]);
+        let request_id = [0x22; 32];
+        let downloaded = paths.downloaded_proof(request_id);
+        fs::create_dir_all(paths.witness.parent().unwrap()).unwrap();
+        for path in [
+            &paths.witness,
+            &paths.sdk_proof,
+            &paths.evm_proof,
+            &downloaded,
+        ] {
+            fs::write(path, b"managed").unwrap();
+            fs::write(private_atomic_temporary_path(path).unwrap(), b"partial").unwrap();
+        }
+        let unknown = paths.witness.parent().unwrap().join("operator-note");
+        fs::write(&unknown, b"preserve").unwrap();
+        let unknown_download = paths.downloaded_proof([0x33; 32]);
+        fs::write(&unknown_download, b"preserve").unwrap();
+
+        paths.remove(&[request_id]).unwrap();
+        assert_eq!(fs::read(unknown).unwrap(), b"preserve");
+        assert_eq!(fs::read(unknown_download).unwrap(), b"preserve");
+        for path in [
+            &paths.witness,
+            &paths.sdk_proof,
+            &paths.evm_proof,
+            &downloaded,
+        ] {
+            assert!(!path.exists());
+            assert!(!private_atomic_temporary_path(path).unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn artifact_capacity_blocks_at_the_exact_limit_without_deleting_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_with_state(&directory.path().join("solver.json"));
+        config.storage.maximum_artifact_storage_mib = 1;
+        let artifact_directory = directory.path().join("solver.json.artifacts");
+        fs::create_dir_all(&artifact_directory).unwrap();
+        let artifact = artifact_directory.join("existing");
+        fs::write(&artifact, vec![0_u8; 1024 * 1024 - 1]).unwrap();
+        ensure_artifact_capacity_for_new_bid(&config).unwrap();
+
+        fs::write(&artifact, vec![0_u8; 1024 * 1024]).unwrap();
+        assert!(ensure_artifact_capacity_for_new_bid(&config).is_err());
+        assert_eq!(fs::metadata(artifact).unwrap().len(), 1024 * 1024);
+    }
 }

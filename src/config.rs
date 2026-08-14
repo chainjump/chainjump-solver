@@ -18,6 +18,8 @@ use crate::{ETHEREUM_BLOCK_SECONDS, ETHEREUM_CHAIN_ID, MONERO_BLOCK_SECONDS};
 
 const PICONERO_PER_XMR: u64 = 1_000_000_000_000;
 const MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS: u64 = 60;
+/// Containment limit for the currently serialized SP1 status/artifact client.
+const MAXIMUM_CONCURRENT_SWAPS: usize = 16;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 /// SP1 represents one PROVE token with 18 decimal base units.
 pub const PROVE_WEI_PER_PROVE: u128 = 1_000_000_000_000_000_000;
@@ -141,7 +143,8 @@ pub struct MoneroConfig {
 pub struct PolicyConfig {
     /// Hard cap on admitting fresh exposure. Exact wallet-selected inputs are
     /// durably reserved before each bid; every existing commitment still gets
-    /// a recovery worker if this value is later lowered.
+    /// a recovery worker if this value is later lowered. The implementation
+    /// limit is 16 while SP1 status/artifact calls remain serialized.
     pub maximum_concurrent_swaps: usize,
     /// Whole-XMR maximum payment exposure for one bid.
     pub maximum_xmr: u64,
@@ -416,8 +419,8 @@ impl Config {
         self.monero.fee_reserve_atomic()?;
 
         ensure!(
-            (1..=256).contains(&self.policy.maximum_concurrent_swaps),
-            "maximum concurrent swaps must be within 1..=256"
+            (1..=MAXIMUM_CONCURRENT_SWAPS).contains(&self.policy.maximum_concurrent_swaps),
+            "maximum concurrent swaps must be within 1..={MAXIMUM_CONCURRENT_SWAPS}"
         );
         ensure!(
             self.policy.maximum_xmr != 0,
@@ -832,8 +835,8 @@ fn is_prefixed_address(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE, format_xmr, parse_xmr_amount,
-        read_secret_file,
+        Config, MAXIMUM_CONCURRENT_SWAPS, PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE,
+        format_xmr, parse_xmr_amount, read_secret_file,
     };
     use crate::{ETHEREUM_BLOCK_SECONDS, MONERO_BLOCK_SECONDS};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
@@ -854,6 +857,28 @@ mod tests {
             config.storage.maximum_artifact_storage_bytes().unwrap(),
             1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn removed_legacy_complexity_is_not_silently_accepted() {
+        let example = include_str!("../config/example.toml");
+        for (section, legacy_setting) in [
+            ("[ethereum]", "expected_block_seconds = 12"),
+            ("[monero]", "minimum_daemon_responses = 2"),
+            ("[monero]", "subaddress_indices = []"),
+            ("[monero]", "expected_block_seconds = 120"),
+            ("[policy]", "allow_contract_bidder = false"),
+            (
+                "[proof]",
+                "expected_requester_address = \"0x3333333333333333333333333333333333333333\"",
+            ),
+        ] {
+            let legacy = example.replacen(section, &format!("{section}\n{legacy_setting}"), 1);
+            assert!(
+                toml::from_str::<Config>(&legacy).is_err(),
+                "accepted removed setting {legacy_setting}"
+            );
+        }
     }
 
     #[test]
@@ -1055,7 +1080,11 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.maximum_concurrent_swaps = 257;
+        config.policy.maximum_concurrent_swaps = MAXIMUM_CONCURRENT_SWAPS;
+        assert!(config.validate().is_ok());
+
+        let mut config = valid_config();
+        config.policy.maximum_concurrent_swaps = MAXIMUM_CONCURRENT_SWAPS + 1;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();

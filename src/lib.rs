@@ -27,7 +27,10 @@ pub use config::Config;
 pub use ethereum::{ChainjumpContract, LiveSwap};
 pub use monero::{PreparedWitness, WitnessBuilder};
 pub use preflight::{PreflightReport, preflight};
-pub use state::{BondLoss, BondLossReason, PaymentPhase, SolverState, StateStore, SwapRecord};
+pub use state::{
+    BondLoss, BondLossReason, ExternalSettlementEvidence, PaymentPhase, SolverState, StateStore,
+    SwapRecord,
+};
 
 /// Ethereum mainnet slot duration used for conservative timing budgets.
 pub const ETHEREUM_BLOCK_SECONDS: u64 = 12;
@@ -40,8 +43,20 @@ pub const PAYMENT_REBROADCAST_DELAY_BLOCKS: u64 = 2;
 /// plus one further block in which the repropagated transaction can be mined.
 pub const PAYMENT_PROPAGATION_RESERVE_BLOCKS: u64 = PAYMENT_REBROADCAST_DELAY_BLOCKS + 1;
 /// Maximum number of paid SP1 submissions permitted for one committed swap.
-/// Each attempt is durable before its single fixed-nonce RPC is sent.
+/// Each exact signed fixed-nonce request is durable before its RPC is invoked.
 pub const MAX_PROOF_REQUEST_ATTEMPTS: usize = 3;
+/// Maximum accepted clock skew between the solver host and Succinct's
+/// server-assigned proof-request timestamps during requester-history recovery.
+pub(crate) const PROOF_REQUEST_CLOCK_SKEW_SECONDS: u64 = 15;
+/// Maximum byte length of any SP1 artifact resource identifier or download URL
+/// accepted from the proof network.
+pub(crate) const MAX_PROOF_NETWORK_URI_BYTES: usize = 4 * 1024;
+/// The auction request domain separator has one fixed protocol width.
+#[cfg(feature = "network-prover")]
+pub(crate) const PROOF_REQUEST_DOMAIN_BYTES: usize = 32;
+/// Maximum protobuf size of one exact signed SP1 request before hex encoding in
+/// durable state. The fixed request with a maximum-length URI is well below it.
+pub(crate) const MAX_SIGNED_PROOF_REQUEST_BYTES: usize = 8 * 1024;
 /// The only EVM chain supported by this release.
 pub const ETHEREUM_CHAIN_ID: u64 = 1;
 /// Fixed execution-cycle ceiling for this guest release.

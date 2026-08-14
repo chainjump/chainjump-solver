@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 #[cfg(not(feature = "network-prover"))]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -34,7 +34,9 @@ use crate::{
     },
     pricing::FiatQuote,
     rpc::{MoneroDaemon, MoneroWallet, TransferRequest},
-    state::{BondLoss, PaymentPhase, SharedStage, StateSession, StateStore},
+    state::{
+        BondLoss, ExternalSettlementEvidence, PaymentPhase, SharedStage, StateSession, StateStore,
+    },
 };
 
 #[cfg(feature = "network-prover")]
@@ -77,6 +79,7 @@ pub struct SwapStatus {
     pub proof_request_id: Option<String>,
     pub evm_proof_path: Option<String>,
     pub settlement_transaction_hash: Option<String>,
+    pub external_settlement_evidence: Option<ExternalSettlementEvidence>,
 }
 
 /// Result of explicitly acknowledging one investigated bond loss.
@@ -112,9 +115,9 @@ pub async fn check_preflight(
     preflight(config, clients, swap_id, bid).await
 }
 
-/// Reserve the exact unrelayed Monero payment, persist a signed bid before
-/// broadcast, then wait for canonical confirmations. Re-running resumes the
-/// same raw bid and payment transaction.
+/// Resume broadcast and confirmation of a bid already signed and persisted by
+/// the autonomous runner. A fresh call is rejected because this interface has
+/// no transient `IntentCreated` anchor.
 pub async fn place_bid(
     config: &Config,
     clients: &ProcessClients,
@@ -125,10 +128,12 @@ pub async fn place_bid(
     place_bid_inner(config, clients, state, swap_id, bid, None, None).await
 }
 
-/// Autonomous entry point which binds calculation and preflight to one fully
-/// validated exchange snapshot. Resuming an already signed bid never consults
-/// pricing, so an oracle outage cannot strand an existing commitment.
+/// Autonomous entry point which binds discovery, calculation, and preflight to
+/// one fully validated exchange and creation-block snapshot. Resuming an
+/// already signed bid never consults pricing, so an oracle outage cannot
+/// strand an existing commitment.
 #[cfg(feature = "network-prover")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn place_bid_with_quote(
     config: &Config,
     clients: &ProcessClients,
@@ -137,6 +142,7 @@ pub(crate) async fn place_bid_with_quote(
     bid: u64,
     fiat_quote: &FiatQuote,
     creation_block: u64,
+    creation_block_hash: B256,
 ) -> Result<ConfirmedReceipt> {
     place_bid_inner(
         config,
@@ -145,7 +151,7 @@ pub(crate) async fn place_bid_with_quote(
         swap_id,
         bid,
         Some(fiat_quote),
-        Some(creation_block),
+        Some((creation_block, creation_block_hash)),
     )
     .await
 }
@@ -157,7 +163,7 @@ async fn place_bid_inner(
     swap_id: [u8; 32],
     bid: u64,
     supplied_quote: Option<&FiatQuote>,
-    creation_block: Option<u64>,
+    creation_anchor: Option<(u64, B256)>,
 ) -> Result<ConfirmedReceipt> {
     let contract = &clients.ethereum;
     let key = format_bytes32(swap_id);
@@ -173,6 +179,7 @@ async fn place_bid_inner(
         }
         phase
     };
+    ensure_fresh_bid_has_creation_anchor(existing_phase, creation_anchor)?;
     if existing_phase.is_none() {
         ensure_artifact_capacity_for_new_bid(config)?;
         // A wallet-cache restart can restore an old freeze which is absent
@@ -266,6 +273,11 @@ async fn place_bid_inner(
     } else {
         let (live, bond, bond_bps, fiat_quote) =
             fresh.context("new bid lost its preflight context")?;
+        let (creation_block, creation_block_hash) =
+            creation_anchor.context("fresh bid omitted its transient creation anchor")?;
+        let successor = creation_block
+            .checked_add(1)
+            .context("intent creation successor height overflow")?;
         let admission = acquire_bid_admission().await;
         {
             let store = open_state(state)?;
@@ -285,10 +297,25 @@ async fn place_bid_inner(
             state,
             swap_id,
             bid,
-            creation_block,
+            Some(creation_block),
             &live,
         )
         .await
+        {
+            let cleanup = discard_uncommitted_payment_reservation(clients, state, &key).await;
+            drop(admission);
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(error.context(format!(
+                    "also failed to release the uncommitted Monero reservation: {cleanup_error:#}"
+                ))),
+            };
+        }
+
+        if let Err(error) = contract
+            .wait_until_block(successor)
+            .await
+            .context("waiting for the intent creation block's canonical successor")
         {
             let cleanup = discard_uncommitted_payment_reservation(clients, state, &key).await;
             drop(admission);
@@ -327,14 +354,9 @@ async fn place_bid_inner(
                 );
                 (store.state.clone(), next_local_evm_nonce(&store.state))
             };
-            let current = contract.live_swap(swap_id).await?;
-            ensure!(
-                current == live,
-                "intent terms changed after payment reservation"
-            );
             fiat_quote.ensure_fresh()?;
             ensure!(
-                fiat_quote.bid_xmr_atomic(&config.pricing, current.eth_principal)? >= bid,
+                fiat_quote.bid_xmr_atomic(&config.pricing, live.eth_principal)? >= bid,
                 "fiat-derived bid changed before signing"
             );
             let bidder_balance = contract.account_balance(contract.signer_address()?);
@@ -347,6 +369,14 @@ async fn place_bid_inner(
                 requester_balance_wei: requester_balance,
             };
             ensure_non_monero_capacity(config, &state_snapshot, &key, bond_bps, capacity)?;
+            contract
+                .validate_intent_creation_anchor(
+                    swap_id,
+                    creation_block,
+                    creation_block_hash,
+                    &live,
+                )
+                .await?;
             let transaction = contract
                 .sign_bid(swap_id, bid, bond, local_next_nonce)
                 .await?;
@@ -426,6 +456,19 @@ async fn place_bid_inner(
     }
     ensure!(receipt.succeeded, "bid transaction reverted");
     Ok(receipt)
+}
+
+fn ensure_fresh_bid_has_creation_anchor(
+    existing_phase: Option<PaymentPhase>,
+    creation_anchor: Option<(u64, B256)>,
+) -> Result<()> {
+    if existing_phase.is_none() {
+        ensure!(
+            creation_anchor.is_some(),
+            "fresh manual bidding is prohibited because it has no canonical IntentCreated anchor; use the autonomous run command"
+        );
+    }
+    Ok(())
 }
 
 async fn prepare_bid_payment_reservation(
@@ -706,6 +749,14 @@ pub(crate) async fn discard_uncommitted_payment_reservation(
     state: &StateStore,
     key: &str,
 ) -> Result<()> {
+    discard_uncommitted_payment_reservation_with_wallet(&clients.wallet, state, key).await
+}
+
+async fn discard_uncommitted_payment_reservation_with_wallet(
+    wallet: &MoneroWallet,
+    state: &StateStore,
+    key: &str,
+) -> Result<()> {
     let record = {
         let store = open_state(state)?;
         store.state.record(key)?.cloned()
@@ -728,7 +779,7 @@ pub(crate) async fn discard_uncommitted_payment_reservation(
         .state
         .ensure_shared_stage_turn(key, SharedStage::MoneroWallet)?;
     if record.payment_inputs_reserved {
-        thaw_payment_inputs_locked(&clients.wallet, &record.payment_input_key_images).await?;
+        thaw_payment_inputs_locked(wallet, &record.payment_input_key_images).await?;
     }
     let mut store = open_state(state)?;
     let current = store
@@ -1151,11 +1202,6 @@ pub async fn confirm_payment(
     state: &StateStore,
     swap_id: [u8; 32],
 ) -> Result<u64> {
-    let contract = &clients.ethereum;
-    let daemon = &clients.monero;
-    let wallet = &clients.wallet;
-    let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
-    ensure_wallet_ready(wallet, trusted_tip).await?;
     let key = format_bytes32(swap_id);
     let record = {
         let store = open_state(state)?;
@@ -1165,15 +1211,19 @@ pub async fn confirm_payment(
             .cloned()
             .context("swap has no local state")?
     };
-    ensure!(
-        record.phase >= PaymentPhase::PaymentRelayed,
-        "payment is not relayed"
-    );
-    if record.phase >= PaymentPhase::PaymentConfirmed {
-        return record
-            .payment_height
-            .context("payment state omitted height");
+    if let Some(payment_height) = durable_confirmed_payment_height(&record)? {
+        return Ok(payment_height);
     }
+
+    // Only an unconfirmed PaymentRelayed record needs wallet readiness and
+    // transaction-proof RPCs. Once PaymentConfirmed is durable, wallet state
+    // is irrelevant: the inputs are spent under the supported finality model,
+    // and witness construction independently reads the trusted daemon.
+    let contract = &clients.ethereum;
+    let daemon = &clients.monero;
+    let wallet = &clients.wallet;
+    let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    ensure_wallet_ready(wallet, trusted_tip).await?;
     let txid = record
         .payment_txid
         .as_deref()
@@ -1288,18 +1338,41 @@ pub async fn confirm_payment(
     let mut store = open_state(state)?;
     let record = store.state.record_mut(&key)?;
     if record.phase < PaymentPhase::PaymentConfirmed {
-        ensure!(
-            record.phase == PaymentPhase::PaymentRelayed
-                && record.payment_inputs_reserved
-                && record.payment_input_key_images == transaction_key_images,
-            "payment state changed during confirmation"
-        );
-        record.payment_height = Some(payment_height);
-        record.payment_inputs_reserved = false;
-        record.advance(PaymentPhase::PaymentConfirmed)?;
+        apply_verified_payment_inclusion(record, &transaction_key_images, payment_height)?;
         store.save()?;
     }
     Ok(payment_height)
+}
+
+fn durable_confirmed_payment_height(record: &crate::state::SwapRecord) -> Result<Option<u64>> {
+    ensure!(
+        record.phase >= PaymentPhase::PaymentRelayed,
+        "payment is not relayed"
+    );
+    if record.phase >= PaymentPhase::PaymentConfirmed {
+        return record
+            .payment_height
+            .context("payment state omitted height")
+            .map(Some);
+    }
+    Ok(None)
+}
+
+fn apply_verified_payment_inclusion(
+    record: &mut crate::state::SwapRecord,
+    transaction_key_images: &[String],
+    payment_height: u64,
+) -> Result<()> {
+    ensure!(payment_height != 0, "verified payment height is zero");
+    ensure!(
+        record.phase == PaymentPhase::PaymentRelayed
+            && record.payment_inputs_reserved
+            && record.payment_input_key_images == transaction_key_images,
+        "payment state changed during confirmation"
+    );
+    record.payment_height = Some(payment_height);
+    record.payment_inputs_reserved = false;
+    record.advance(PaymentPhase::PaymentConfirmed)
 }
 
 /// Construct and save the canonical private guest vector. RandomX is not run
@@ -1570,6 +1643,7 @@ pub fn status(state: &StateStore, swap_id: [u8; 32]) -> Result<SwapStatus> {
         proof_request_id: record.proof_request_id,
         evm_proof_path: record.evm_proof_path.map(|path| path.display().to_string()),
         settlement_transaction_hash: record.settlement_transaction_hash,
+        external_settlement_evidence: record.external_settlement_evidence,
     })
 }
 
@@ -1993,21 +2067,167 @@ fn ensure_payment_relay_deadline(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
     use super::{
-        BidCapacity, ensure_before_settlement_deadline, ensure_non_monero_capacity,
-        ensure_payment_deadline_reserve, ensure_payment_relay_deadline, parse_bytes32,
-        payment_rebroadcast_due, read_hex_file, resume_bidding,
+        BidCapacity, apply_verified_payment_inclusion,
+        discard_uncommitted_payment_reservation_with_wallet, durable_confirmed_payment_height,
+        ensure_before_settlement_deadline, ensure_fresh_bid_has_creation_anchor,
+        ensure_non_monero_capacity, ensure_payment_deadline_reserve, ensure_payment_relay_deadline,
+        parse_bytes32, payment_rebroadcast_due, read_hex_file,
+        reconcile_wallet_payment_reservations_locked, resume_bidding,
     };
     use crate::{
         Config,
-        state::{PaymentPhase, StateStore},
+        rpc::MoneroWallet,
+        state::{PaymentPhase, StateStore, SwapRecord},
     };
     use alloy::primitives::{Address, U256};
+    use serde_json::{Value, json};
 
     const TEST_BOND_BPS: u32 = 1_000;
 
     fn state_domain(config: &Config) -> crate::config::StateDomain {
         config.state_domain_for_signer(Address::repeat_byte(0x44))
+    }
+
+    const RESERVED_KEY_IMAGE: &str =
+        "1111111111111111111111111111111111111111111111111111111111111111";
+    const ORPHAN_KEY_IMAGE: &str =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn out_proof() -> String {
+        format!("OutProofV2{}", "1".repeat(132))
+    }
+
+    fn populate_payment_reservation(record: &mut SwapRecord) {
+        record.phase = PaymentPhase::PaymentPrepared;
+        record.bid_xmr_amount = Some(42);
+        record.intent_recipient_address = Some("A".repeat(95));
+        record.intent_eth_principal_wei = Some("1000".into());
+        record.intent_min_payment_height = Some(1);
+        record.intent_randomx_difficulty = Some(1);
+        record.intent_auction_end_timestamp = Some(10);
+        record.intent_deadline_timestamp = Some(20);
+        record.payment_txid = Some(format!("0x{}", "33".repeat(32)));
+        record.payment_tx_metadata = Some("aabb".into());
+        record.payment_tx_blob = Some("ccdd".into());
+        record.payment_out_proof = Some(out_proof());
+        record.payment_input_key_images = vec![RESERVED_KEY_IMAGE.into()];
+        record.payment_inputs_reserved = true;
+    }
+
+    fn reservation_state() -> (tempfile::TempDir, StateStore, String) {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let state =
+            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+        let key = format!("0x{}", "44".repeat(32));
+        let mut session = state.session().unwrap();
+        populate_payment_reservation(session.state.record_mut(&key).unwrap());
+        session.save().unwrap();
+        drop(session);
+        (directory, state, key)
+    }
+
+    enum WalletReply {
+        Result(Value),
+        Error(&'static str),
+    }
+
+    struct WalletExpectation {
+        method: &'static str,
+        key_image: Option<String>,
+        reply: WalletReply,
+    }
+
+    fn wallet_result(
+        method: &'static str,
+        key_image: Option<&str>,
+        result: Value,
+    ) -> WalletExpectation {
+        WalletExpectation {
+            method,
+            key_image: key_image.map(str::to_owned),
+            reply: WalletReply::Result(result),
+        }
+    }
+
+    fn serve_wallet_rpc(
+        expectations: Vec<WalletExpectation>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for expectation in expectations {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "wallet client closed before headers");
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                };
+                let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(str::trim)
+                            .map(str::parse::<usize>)
+                    })
+                    .unwrap()
+                    .unwrap();
+                while request.len() < header_end + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "wallet client closed before request body");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&request[header_end..header_end + content_length])
+                        .unwrap();
+                assert_eq!(body["method"], expectation.method);
+                if let Some(key_image) = expectation.key_image {
+                    assert_eq!(body["params"]["key_image"], key_image);
+                }
+                let response = match expectation.reply {
+                    WalletReply::Result(result) => json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": result,
+                    }),
+                    WalletReply::Error(message) => json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "error": {"code": -1, "message": message},
+                    }),
+                }
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{address}").parse().unwrap(), server)
     }
 
     #[test]
@@ -2153,5 +2373,148 @@ mod tests {
         assert!(payment_rebroadcast_due(100, 102).unwrap());
         assert!(payment_rebroadcast_due(100, 103).unwrap());
         assert!(payment_rebroadcast_due(u64::MAX, u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn uncommitted_cleanup_persists_thaw_before_deleting_solver_state() {
+        let (directory, state, key) = reservation_state();
+        drop(state);
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let state =
+            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+        let (url, server) = serve_wallet_rpc(vec![
+            wallet_result("thaw", Some(RESERVED_KEY_IMAGE), json!({})),
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": false})),
+            wallet_result("store", None, json!({})),
+        ]);
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        discard_uncommitted_payment_reservation_with_wallet(&wallet, &state, &key)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            state
+                .session()
+                .unwrap()
+                .state
+                .record(&key)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_wallet_store_retains_logical_reservation_and_refreezes_input() {
+        let (_directory, state, key) = reservation_state();
+        let (url, server) = serve_wallet_rpc(vec![
+            wallet_result("thaw", Some(RESERVED_KEY_IMAGE), json!({})),
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": false})),
+            WalletExpectation {
+                method: "store",
+                key_image: None,
+                reply: WalletReply::Error("wallet cache unavailable"),
+            },
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": false})),
+            wallet_result("freeze", Some(RESERVED_KEY_IMAGE), json!({})),
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": true})),
+        ]);
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        assert!(
+            discard_uncommitted_payment_reservation_with_wallet(&wallet, &state, &key)
+                .await
+                .is_err()
+        );
+        server.join().unwrap();
+        let session = state.session().unwrap();
+        let record = session.state.record(&key).unwrap().unwrap();
+        assert_eq!(record.phase, PaymentPhase::PaymentPrepared);
+        assert!(record.payment_inputs_reserved);
+        assert_eq!(
+            record.payment_input_key_images,
+            vec![RESERVED_KEY_IMAGE.to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_replays_active_freezes_and_persists_orphan_thaw() {
+        let (directory, state, key) = reservation_state();
+        drop(state);
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let state =
+            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+        let transfers = json!({"transfers": [
+            {"spent": false, "key_image": RESERVED_KEY_IMAGE, "frozen": true},
+            {"spent": false, "key_image": ORPHAN_KEY_IMAGE, "frozen": true}
+        ]});
+        let (url, server) = serve_wallet_rpc(vec![
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": false})),
+            wallet_result("freeze", Some(RESERVED_KEY_IMAGE), json!({})),
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": true})),
+            wallet_result("incoming_transfers", None, transfers),
+            wallet_result("thaw", Some(ORPHAN_KEY_IMAGE), json!({})),
+            wallet_result("frozen", Some(ORPHAN_KEY_IMAGE), json!({"frozen": false})),
+            wallet_result("store", None, json!({})),
+        ]);
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        reconcile_wallet_payment_reservations_locked(&wallet, &state)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        let session = state.session().unwrap();
+        let record = session.state.record(&key).unwrap().unwrap();
+        assert!(record.payment_inputs_reserved);
+        assert_eq!(
+            record.payment_input_key_images,
+            vec![RESERVED_KEY_IMAGE.to_owned()]
+        );
+    }
+
+    #[test]
+    fn verified_inclusion_releases_only_logical_spent_inputs_without_wallet_io() {
+        let mut record = SwapRecord::default();
+        populate_payment_reservation(&mut record);
+        record.phase = PaymentPhase::PaymentRelayed;
+        record.bid_transaction_hash = Some(format!("0x{}", "55".repeat(32)));
+        record.bid_raw_transaction = Some("0x01".into());
+        record.bid_nonce_consumed = true;
+        record.award_anchor_block_number = Some(10);
+        record.award_anchor_block_hash = Some(format!("0x{}", "66".repeat(32)));
+        record.award_confirmation_block = Some(12);
+        record.payment_relay_tip = Some(100);
+
+        apply_verified_payment_inclusion(&mut record, &[RESERVED_KEY_IMAGE.into()], 101).unwrap();
+        assert_eq!(record.phase, PaymentPhase::PaymentConfirmed);
+        assert_eq!(record.payment_height, Some(101));
+        assert!(!record.payment_inputs_reserved);
+    }
+
+    #[test]
+    fn durable_confirmed_payment_recovery_needs_no_rpc_context() {
+        let mut record = SwapRecord {
+            phase: PaymentPhase::PaymentRelayed,
+            ..SwapRecord::default()
+        };
+        assert_eq!(durable_confirmed_payment_height(&record).unwrap(), None);
+
+        record.phase = PaymentPhase::PaymentConfirmed;
+        record.payment_height = Some(101);
+        assert_eq!(
+            durable_confirmed_payment_height(&record).unwrap(),
+            Some(101)
+        );
+
+        record.payment_height = None;
+        assert!(durable_confirmed_payment_height(&record).is_err());
+    }
+
+    #[test]
+    fn manual_entry_cannot_create_a_fresh_unanchored_bid_but_recovery_can_resume() {
+        assert!(ensure_fresh_bid_has_creation_anchor(None, None).is_err());
+        ensure_fresh_bid_has_creation_anchor(
+            None,
+            Some((100, alloy::primitives::B256::repeat_byte(0x11))),
+        )
+        .unwrap();
+        ensure_fresh_bid_has_creation_anchor(Some(PaymentPhase::BidBroadcast), None).unwrap();
     }
 }

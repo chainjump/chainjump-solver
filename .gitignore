@@ -8,6 +8,8 @@
 *.password
 *.secret
 *.proof
+*.network-proof
+*.network-proof.partial
 *.witness
 *.evm-proof.hex
 *.request-id

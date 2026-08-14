@@ -1040,6 +1040,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_payment_may_reserve_multiple_wallet_inputs_without_batching_destinations() {
+        let (url, server) = serve_once(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "transfer");
+            assert_eq!(body["params"]["destinations"].as_array().unwrap().len(), 1);
+            assert_eq!(body["params"]["do_not_relay"], true);
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "amount": 42,
+                    "fee": 3,
+                    "tx_hash": "11".repeat(32),
+                    "tx_key": "22".repeat(32),
+                    "tx_metadata": "aabb",
+                    "tx_blob": "ccdd",
+                    "spent_key_images": {"key_images": [
+                        "33".repeat(32),
+                        "44".repeat(32)
+                    ]}
+                }
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let prepared = wallet
+            .prepare_transfer(&TransferRequest {
+                address: &"4".repeat(95),
+                amount: 42,
+                priority: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(prepared.spent_key_images.key_images.len(), 2);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn wallet_output_reservation_uses_official_key_image_methods() {
         let key_image = "33".repeat(32);
         for (method, result) in [
@@ -1064,6 +1103,89 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn wallet_enumerates_only_frozen_available_account_zero_outputs() {
+        let frozen = "33".repeat(32);
+        let available = "44".repeat(32);
+        let response_frozen = frozen.clone();
+        let response_available = available.clone();
+        let (url, server) = serve_once(move |request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "incoming_transfers");
+            assert_eq!(body["params"]["transfer_type"], "available");
+            assert_eq!(body["params"]["account_index"], 0);
+            assert_eq!(body["params"]["subaddr_indices"], json!([]));
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"transfers": [
+                    {"spent": false, "key_image": response_frozen, "frozen": true},
+                    {"spent": false, "key_image": response_available, "frozen": false}
+                ]}
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        assert_eq!(
+            wallet.frozen_unspent_output_key_images().await.unwrap(),
+            vec![frozen]
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_rejects_inconsistent_available_output_inventory() {
+        for transfers in [
+            json!([{
+                "spent": true,
+                "key_image": "33".repeat(32),
+                "frozen": true
+            }]),
+            json!([{
+                "spent": false,
+                "key_image": "AA".repeat(32),
+                "frozen": true
+            }]),
+            json!([
+                {"spent": false, "key_image": "33".repeat(32), "frozen": true},
+                {"spent": false, "key_image": "33".repeat(32), "frozen": true}
+            ]),
+        ] {
+            let (url, server) = serve_once(move |request| {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"transfers": transfers}
+                })
+                .to_string()
+            });
+            assert!(
+                MoneroWallet::new(url, None)
+                    .unwrap()
+                    .frozen_unspent_output_key_images()
+                    .await
+                    .is_err()
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_store_uses_the_explicit_cache_persistence_rpc() {
+        let (url, server) = serve_once(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "store");
+            assert_eq!(body["params"], json!({}));
+            json!({"jsonrpc": "2.0", "id": body["id"], "result": {}}).to_string()
+        });
+        MoneroWallet::new(url, None).unwrap().store().await.unwrap();
+        server.join().unwrap();
     }
 
     #[tokio::test]

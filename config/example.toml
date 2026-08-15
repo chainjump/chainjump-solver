@@ -208,11 +208,11 @@ maximum_bond_eth = "0.1"
 #
 # The proposed bid is rejected unless modeled profit is at least this value.
 # XMR is valued at the current conservative XMR/ETH rate, and the resulting
-# maximum affordable bid is also capped by maximum_xmr. Thus "0.01" requires
-# at least 0.01 ETH of modeled profit. It does not lock 0.01 ETH separately or
-# guarantee realized profit if actual costs or prices differ from the estimates
-# and admission-time rate.
-minimum_profit_eth = "0.01"
+# maximum affordable bid is also capped by maximum_xmr. The default "0" adds
+# no profit margin beyond the configured cost estimates; set a positive value
+# to require one. This is only an admission-time model and does not guarantee
+# realized profit if actual costs or prices differ.
+minimum_profit_eth = "0"
 
 # Conservative ETH valuation of one proof, used in bid profitability policy.
 # This is an accounting estimate, not the SP1 payment cap; PROVE-denominated

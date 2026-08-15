@@ -1253,10 +1253,7 @@ mod tests {
             config.policy.maximum_bond_wei().unwrap(),
             100_000_000_000_000_000
         );
-        assert_eq!(
-            config.policy.minimum_profit_wei().unwrap(),
-            10_000_000_000_000_000
-        );
+        assert_eq!(config.policy.minimum_profit_wei().unwrap(), 0);
         assert_eq!(
             config.policy.estimated_proof_cost_wei().unwrap(),
             10_000_000_000_000_000
@@ -1328,7 +1325,7 @@ mod tests {
             ),
             ("maximum_xmr = \"5\"", "maximum_xmr = 5"),
             ("maximum_bond_eth = \"0.1\"", "maximum_bond_eth = 0.1"),
-            ("minimum_profit_eth = \"0.01\"", "minimum_profit_eth = 0.01"),
+            ("minimum_profit_eth = \"0\"", "minimum_profit_eth = 0"),
             (
                 "estimated_proof_cost_eth = \"0.01\"",
                 "estimated_proof_cost_eth = 0.01",

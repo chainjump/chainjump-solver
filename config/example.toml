@@ -46,8 +46,8 @@ signer_key_file = "state/ethereum.key"
 # common tip, and bid signing waits for exactly one canonical successor to the
 # creation block regardless of this value. Within intent discovery, this value
 # only adds padding to the rescan lookback. The inclusion block counts as
-# confirmation one, so 3 also requires two successors. Minimum: 3; raising it
-# also raises the required timing budgets.
+# confirmation one: 1 waits for no successor, while 3 requires two successors.
+# Minimum: 1; raising it also raises the required timing budgets.
 confirmations = 3
 
 # Gas limit placed on each bid transaction. It is also reserved in balance and

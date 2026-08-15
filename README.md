@@ -222,8 +222,9 @@ PROVE decimals per billion PGU. The other PROVE values accept all 18 token decim
 must be at least one maximum-cost request and is never allocated to new bid exposure. The solver
 performs checked conversion to SP1 base units only at the SDK boundary.
 
-The example and minimum accepted EVM finality depth are three blocks. Raising `confirmations` is
-supported; lowering it below three is rejected.
+The example selects an EVM confirmation depth of three blocks. Any nonzero depth is accepted:
+`confirmations = 1` accepts a receipt or anchor in its inclusion block without waiting for a
+successor, while larger values wait for that many blocks including the inclusion block.
 
 Validate local configuration without network access:
 

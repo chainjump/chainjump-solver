@@ -64,6 +64,8 @@ pub struct EthereumConfig {
     pub contract_address: String,
     pub contract_code_keccak: String,
     pub signer_key_file: PathBuf,
+    /// Canonical depth for EVM receipts and post-auction/terminal anchors.
+    /// One accepts the inclusion/anchor block without waiting for a successor.
     pub confirmations: u64,
     pub bid_gas_limit: u64,
     pub settle_gas_limit: u64,
@@ -322,8 +324,8 @@ impl Config {
             "contract code Keccak must be a 0x-prefixed bytes32 value"
         );
         ensure!(
-            self.ethereum.confirmations >= 3,
-            "production Ethereum confirmation depth must be at least 3 blocks"
+            self.ethereum.confirmations >= 1,
+            "Ethereum confirmation depth must be at least 1 block"
         );
         ensure!(
             self.ethereum.bid_gas_limit >= 150_000,
@@ -977,8 +979,12 @@ mod tests {
     #[test]
     fn rejects_optimistic_consensus_and_timing_assumptions() {
         let mut config = valid_config();
-        config.ethereum.confirmations = 2;
+        config.ethereum.confirmations = 0;
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.confirmations = 1;
+        config.validate().unwrap();
 
         let mut config = valid_config();
         config.monero.maximum_tip_skew_blocks = 4;

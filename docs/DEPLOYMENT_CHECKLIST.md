@@ -171,9 +171,9 @@ Therefore the fresh-proof/measurement gate is open.
 - Review `maximum_xmr`, `maximum_bond_eth`, the independent derived economic check,
   aggregate worst-case requester funding and its extra one-request-or-larger PROVE cushion,
   fee/proof/EVM reserves, the three-block Monero propagation/inclusion budget, the enforced
-  three-block Ethereum floor, the concurrency-derived settlement reserve and window, the
-  configured difficulty multiplier, the enforced 99.9% qualification policy, confirmation depths,
-  and all timeouts as explicit loss limits.
+  nonzero Ethereum confirmation depth (the example selects three), the concurrency-derived
+  settlement reserve and window, the configured difficulty multiplier, the enforced 99.9%
+  qualification policy, confirmation depths, and all timeouts as explicit loss limits.
 - Review `minimum_seconds_before_payment` as an explicit bond-versus-XMR loss decision. Rehearse
   that exactly the configured boundary permits pre-bid reservation/relay, one second less refuses both,
   restart does not bypass it before a relay attempt, an interrupted first relay is treated as

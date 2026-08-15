@@ -118,7 +118,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   wallet preparation and relay; regressions accept the exact 600-second example boundary, reject
   one second less before the first relay attempt, recover a durably ambiguous relay against only the
   actual deadline, and retain actual-deadline-only behavior after payment relay.
-  Configuration additionally enforces three Ethereum confirmations, hardcoded conservative
+  Configuration additionally enforces a nonzero Ethereum confirmation depth, hardcoded conservative
   12/120-second Ethereum/Monero timing, at most three blocks of remote-daemon tip skew,
   60-second payment polling, and a 99.9% qualification floor. Ethereum mocks also require
   secondary-provider agreement, canonical success/revert nonce-consumption recovery for terminal bids,

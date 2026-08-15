@@ -248,9 +248,11 @@ has become impossible.
 The code fixes Ethereum timing at 12-second mainnet slots and Monero timing at the 120-second target
 interval. The configurable minimum settlement window covers the common Monero/proof path, one
 safety margin, and one serialized EVM confirmation budget per configured concurrent slot.
-Configuration cannot weaken the model below three Ethereum confirmations, a 99.9% qualification
-probability, one Monero block of safety margin, or set a zero difficulty multiplier, remote-daemon
-skew above three blocks, a zero pre-payment deadline cutoff, or payment polling above 60 seconds.
+Configuration requires a nonzero Ethereum confirmation depth but permits one, which provides no
+successor-block reorganization buffer for receipts or post-auction/terminal anchors. It still cannot
+weaken the model below a 99.9% qualification probability or one Monero block of safety margin, or set
+a zero difficulty multiplier, remote-daemon skew above three blocks, a zero pre-payment deadline
+cutoff, or payment polling above 60 seconds.
 The full award
 receipt timeout plus that cutoff must fit within the deployment's maximum settlement window. There
 is no solver-imposed upper bound on the

@@ -174,10 +174,11 @@ independent admission limits.
 `1000000`. The example gives each three-confirmation Ethereum receipt 120 seconds; a timeout enters
 recoverable exact-transaction rebroadcast rather than abandoning or replacing the transaction.
 `minimum_seconds_before_payment` is the hard runtime cutoff for starting XMR payment;
-the example uses 600 seconds. Preparation and the first relay attempt require the provider-agreed
-EVM timestamp to leave at least that many seconds before `deadlineTimestamp`, so exactly 600 seconds
-is accepted and 599 is rejected with the example. The award receipt timeout plus this cutoff must
-fit within the solver's minimum accepted settlement window. Validation accepts
+the example uses 600 seconds. Pre-bid preparation uses the strict provider-agreed EVM clock; after
+the bid is durable, the first relay attempt uses the freshest reachable agreeing provider cohort.
+That clock must leave at least the configured time before `deadlineTimestamp`, so exactly 600
+seconds is accepted and 599 is rejected with the example. The award receipt timeout plus this cutoff
+must fit within the solver's minimum accepted settlement window. Validation accepts
 `maximum_concurrent_swaps` from 1 through 16; the example selects 4. Sixteen is an implementation
 containment ceiling, not a throughput target. Every existing commitment gets
 a recovery worker even if the operator later lowers the limit.
@@ -234,12 +235,19 @@ cargo run --locked -p chainjump-solver-sp1 -- --config config/solver.toml check-
 ```
 
 `ethereum.secondary_rpc_urls` is mandatory. Contract calls, canonical block identities, account
-reads, simulations, and receipts fail closed on disagreement. A new state domain initializes the
-dedicated signer's nonce from provider-agreed confirmed state at the common block. After that, the
-durable local nonce sequence is authoritative; provider mempools are not consulted. The solver
-offers each persisted raw EVM transaction to every configured provider and proceeds when at least
-one accepts or already knows its exact local hash. Confirmation depth uses the lowest agreed
-provider height; deadline and fee checks use the greatest observed timestamp and base fee.
+reads, simulations, and receipts use strict full-provider agreement before a new bid is signed. A
+new state domain initializes the dedicated signer's nonce from provider-agreed confirmed state at
+the common block. After that, the durable local nonce sequence is authoritative; provider mempools
+are not consulted. From `bid_broadcast` onward, every swap selects the reachable providers at the
+highest tip. Equally fresh providers must agree on that block, and each responsive lagging
+provider's exact tip must be on every fresher provider's chain; an unavailable provider is excluded.
+This freshest view applies to bid and settlement receipts, award/relay decisions, deadline checks,
+proof context, terminal logs, and cleanup. It may contain one provider under the documented recovery
+risk model.
+New intent work continues using the strict view and stops when tip skew exceeds
+`maximum_provider_block_skew`. The solver offers each persisted raw EVM transaction to every
+configured provider, including providers excluded from reads, and proceeds when at least one accepts
+or already knows its exact local hash.
 Every one of those primary and secondary endpoints must provide private, MEV-protected
 `eth_sendRawTransaction` submission for initial broadcasts and exact-byte recovery rebroadcasts. It
 must keep the transaction out of the public mempool and withhold its bytes and calldata from third
@@ -389,8 +397,8 @@ the solver does not reserve a new payment or initiate relay of XMR when settleme
 unlikely. Immediately before the first relay call, the
 solver durably records that relay may have started. From that point the cutoff no longer applies,
 because a lost RPC response may hide a sent transaction; exact-transaction relay recovery,
-confirmation, proof generation/recovery, and settlement continue while the provider-agreed EVM
-timestamp is strictly below the immutable `deadlineTimestamp`.
+confirmation, proof generation/recovery, and settlement continue while the freshest in-progress
+EVM view remains strictly below the immutable `deadlineTimestamp`.
 
 Bid admission additionally verifies the reviewed ELF/vkey, exact requester key, program
 registration, current prover quote/caps, and live requester balance immediately before the locked
@@ -447,8 +455,8 @@ the same stored raw bytes to every configured `rebroadcast_daemon_urls` endpoint
 clearly accept them. A lost response is retried safely because the bytes cannot change; no new
 transaction is constructed. Admission and relay timing reserve the two-block detection delay plus
 one further inclusion block before proof and EVM reserves. These three blocks are deadline budget
-for a stalled payment, not a pre-payment delay. The provider-agreed EVM timestamp is checked before
-rebroadcast processing and again immediately before every remote relay call. Once the immutable
+for a stalled payment, not a pre-payment delay. The freshest in-progress EVM timestamp is checked
+before rebroadcast processing and again immediately before every remote relay call. Once the immutable
 settlement deadline is reached, the solver sends the stalled payment to no additional Monero daemon.
 
 Proof recovery is automatic too. Stdin is uploaded before the paid boundary, then every attempt

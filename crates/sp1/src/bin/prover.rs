@@ -94,7 +94,10 @@ async fn main() -> Result<()> {
             evm_proof,
         } => {
             let service = Sp1ProofService::new()?;
-            let clients = ProcessClients::new(&config).await?;
+            let clients = ProcessClients::new(&config)
+                .await?
+                .for_in_progress_swap()
+                .await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             let request = submit(
@@ -110,7 +113,10 @@ async fn main() -> Result<()> {
             evm_proof,
         } => {
             let service = Sp1ProofService::new()?;
-            let clients = ProcessClients::new(&config).await?;
+            let clients = ProcessClients::new(&config)
+                .await?
+                .for_in_progress_swap()
+                .await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             let request = resume(

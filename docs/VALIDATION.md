@@ -10,14 +10,13 @@ On 2026-08-15, the solver simplification and the subsequent restart, concurrency
 proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
 cache was preserved. The current results are:
 
-- `cargo test --locked -p chainjump-solver`: 151 core library tests and one public-values
+- `cargo test --locked -p chainjump-solver`: 155 core library tests and one public-values
   integration test passed. This package has no `sp1-sdk`, SP1 prover, or SP1 JIT dependency.
 - `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests and one CLI
-  test passed. Together the split packages retain the same 180-test corpus.
-- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 180 tests passed again
+  test passed. Together the split packages retain the same 184-test corpus.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 184 tests passed again
   serially across the exact production composition.
-- `cargo check --locked -p chainjump-solver --lib --tests`,
-  `cargo check --locked -p chainjump-solver-sp1 --all-targets`, and
+- `cargo check --locked --workspace --all-targets` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
 - `cargo build --release --locked -p chainjump-solver-sp1 --bins` produced both stripped
   production executables. The first split release build completed in 8 minutes 45 seconds; ordinary
@@ -54,7 +53,7 @@ one-base-unit boundaries, overflow, noncanonical syntax, per-PGU integral-base-u
 round-trip preservation of every previous example value. The real `check-config` CLI accepts the
 revised example.
 
-The 67 regression tests added across the recent fixes now provide executed offline coverage for:
+The 71 regression tests added across the recent fixes now provide executed offline coverage for:
 
 - fresh-intent `N + 1` anchoring, changed creation hashes, complete live-snapshot changes, manual
   fresh-bid prohibition, and speculative-reservation cleanup;
@@ -74,8 +73,10 @@ The 67 regression tests added across the recent fixes now provide executed offli
   durable thaw-before-state-delete ordering, store-failure re-freezing, restart reconciliation of
   active and orphan freezes, and confirmed-payment progress/recovery without daemon or wallet I/O;
 - awarded-payment priority over uncommitted cleanup, no-bid expiry before a deleted live-state read,
-  restart recovery-hold classification, active terminal tombstone workers, provider-skew boundaries,
-  remote-relay height admission boundaries, the exact two-block Monero rebroadcast threshold,
+  restart recovery-hold classification, active terminal tombstone workers, strict new-work provider
+  skew, freshest common-chain recovery beyond that skew, only-reachable attested-provider startup,
+  visible-fork rejection, post-bid phase routing and full broadcast fanout, remote-relay height
+  admission boundaries, the exact two-block Monero rebroadcast threshold,
   permissionless settlement before proof download/signing and after local signing, distinct local
   and external origins, consumed local nonce retention, restart persistence, exact txid matching,
   and canonical event refetch/reorg rejection.

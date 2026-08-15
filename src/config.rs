@@ -51,15 +51,19 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EthereumConfig {
-    /// Primary endpoint. Signed transactions are offered to this endpoint and
-    /// every secondary endpoint. The operating model requires every one to be
-    /// a private, MEV-protected submission service with no public fallback.
+    /// Primary endpoint. Fresh bids use the strict full-provider view; durable
+    /// swaps may select this or a secondary as part of the freshest cohort.
+    /// Signed transactions are always offered to every endpoint. The operating
+    /// model requires every one to be a private, MEV-protected submission
+    /// service with no public fallback.
     pub rpc_url: Url,
-    /// Independent read endpoints which must agree with the primary before
-    /// the solver trusts contract state or canonical block identities. They
-    /// also receive every raw transaction and must preserve the same private
-    /// submission guarantee as the primary.
+    /// Independent read endpoints which must agree before new exposure. A
+    /// durable swap uses the freshest reachable agreeing cohort after checking
+    /// every responsive lagging tip against all fresher providers. Every
+    /// endpoint still receives every raw transaction and must preserve the
+    /// same private submission guarantee as the primary.
     pub secondary_rpc_urls: Vec<Url>,
+    /// New-exposure tip-skew limit. It does not gate post-bid recovery.
     pub maximum_provider_block_skew: u64,
     pub contract_address: String,
     pub contract_code_keccak: String,

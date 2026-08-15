@@ -8,20 +8,35 @@
 # ETH and PROVE support at most 18 fractional digits; XMR supports at most 12.
 
 [ethereum]
-# Primary Ethereum mainnet JSON-RPC endpoint. It supplies integrity-critical
-# reads and receives every signed raw transaction. A remote URL must use HTTPS,
-# and the operator must verify private, MEV-protected eth_sendRawTransaction
-# submission with no public-mempool fallback, including exact-byte retries.
+# Primary Ethereum mainnet JSON-RPC endpoint. Before a bid is signed, it joins
+# every secondary in the strict integrity-critical read view. For a swap whose
+# bid bytes are already durable, its role is symmetric with the secondaries:
+# the solver reads from whichever reachable provider cohort has the freshest
+# agreeing tip. It always receives every signed raw transaction. A remote URL
+# must use HTTPS, and the operator must verify private, MEV-protected
+# eth_sendRawTransaction submission with no public-mempool fallback, including
+# exact-byte retries.
 rpc_url = "https://ethereum.example.invalid"
 
-# One or more independent Ethereum RPCs used to cross-check the primary. Every
-# URL must have a distinct host, must agree on critical reads, receives the same
-# raw transactions, and requires the same private-submission guarantee.
+# One or more independent Ethereum RPCs used to cross-check the primary before
+# new exposure. For a durable in-progress swap, responsive providers which lag
+# are excluded from reads after proving the fresher cohorts share each lagging
+# provider's exact tip block; an unreachable provider is also excluded.
+# Providers tied at the freshest height must agree on that exact block. Every
+# URL must have a distinct host, receives the same raw transactions even while
+# excluded from reads, and requires the same private-submission guarantee.
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 
 # Largest permitted difference between the highest and lowest provider tip,
-# in Ethereum blocks. A larger spread stops trusted reads and new work. Allowed
-# range: 1..=4; agreement is checked at the lowest common height.
+# in Ethereum blocks, for fresh intent discovery, preflight, and bid creation.
+# A larger spread stops new exposure. It does not strand a swap after its bid
+# transaction is durably recorded: every post-bid phase, including bid receipt,
+# auction award and first XMR relay, proof/deadline checks, settlement receipt,
+# terminal-event reconciliation, and nonce cleanup, uses the highest reachable
+# agreeing provider cohort. Every responsive lagging provider's exact tip block
+# must remain on the fresher providers' chain; equal-height disagreement stops.
+# Exact signed EVM bytes are broadcast to all configured providers regardless
+# of the selected read cohort. Allowed range: 1..=4.
 maximum_provider_block_skew = 2
 
 # Nonzero Ethereum mainnet address of the reviewed Chainjump settlement
@@ -29,8 +44,10 @@ maximum_provider_block_skew = 2
 contract_address = "0x1111111111111111111111111111111111111111"
 
 # Keccak-256 of the deployed runtime bytecode, including constructor
-# immutables. Each provider must return code with this hash at startup; use the
-# independently reviewed deployment hash, not a source-build artifact hash.
+# immutables. A provider must return mainnet chain ID and code with this hash
+# before it may serve reads. A provider which cannot be attested blocks fresh
+# work, but a durable swap may omit it and use another attested provider. Use
+# the independently reviewed deployment hash, not a source-build artifact hash.
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
 
 # File containing the dedicated Ethereum signer's 32-byte secp256k1 private key

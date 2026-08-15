@@ -80,6 +80,7 @@ pub(crate) async fn preflight_with_quote(
 ) -> Result<PreflightReport> {
     config.validate()?;
     fiat_quote.ensure_fresh()?;
+    clients.ensure_new_exposure_provider_agreement().await?;
     let contract = &clients.ethereum;
     let daemon = &clients.monero;
     let remote_daemons = &clients.monero_relays;

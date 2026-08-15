@@ -90,9 +90,10 @@ pub struct Deployment {
     pub minimum_gas_before_refund: U256,
 }
 
-/// Conservative EVM clock across providers. `number` and `hash` identify the
-/// lowest common tip, while timestamp and base fee use the greatest safe value
-/// observed within the configured tip-skew bound.
+/// EVM clock for the current provider view. In the strict new-exposure view,
+/// `number` and `hash` identify the lowest common tip while timestamp and base
+/// fee use the greatest safe value within the configured skew bound. A durable
+/// swap's narrowed view instead returns its freshest selected cohort tip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainClock {
     pub number: u64,
@@ -218,6 +219,7 @@ struct EthereumRpc {
     client: Client,
     url: Url,
     request_lock: Arc<Mutex<()>>,
+    attested: Arc<Mutex<bool>>,
 }
 
 impl EthereumRpc {
@@ -230,7 +232,40 @@ impl EthereumRpc {
                 .context("building Ethereum RPC client")?,
             url,
             request_lock: Arc::new(Mutex::new(())),
+            attested: Arc::new(Mutex::new(false)),
         })
+    }
+
+    async fn attest(&self, address: Address, expected_code_hash: B256) -> Result<()> {
+        let mut attested = self.attested.lock().await;
+        if *attested {
+            return Ok(());
+        }
+        let chain_id = parse_quantity_u64(
+            &self
+                .request::<String>("eth_chainId", json!([]))
+                .await
+                .context("checking Ethereum provider chain")?,
+        )?;
+        ensure!(
+            chain_id == ETHEREUM_CHAIN_ID,
+            "Ethereum provider is on chain {chain_id}, expected {ETHEREUM_CHAIN_ID}"
+        );
+        let code: String = self
+            .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+            .await
+            .context("checking settlement contract code through Ethereum provider")?;
+        let code = decode_data(&code)?;
+        ensure!(
+            !code.is_empty(),
+            "settlement address has no contract code through Ethereum provider"
+        );
+        ensure!(
+            keccak256(&code) == expected_code_hash,
+            "settlement contract runtime hash is not approved through Ethereum provider"
+        );
+        *attested = true;
+        Ok(())
     }
 
     async fn request<T: for<'de> Deserialize<'de>>(
@@ -282,10 +317,16 @@ impl EthereumRpc {
 
 /// Client bound to one configured chain and contract. The signer is loaded from
 /// an owner-only file and never sent to an RPC endpoint.
+#[derive(Clone)]
 pub struct ChainjumpContract {
-    /// Every configured RPC must agree on integrity-critical reads and is
-    /// offered identical, already-signed transaction bytes.
+    /// RPCs used for reads in this view. The ordinary view contains every
+    /// configured provider; an in-progress view contains only the agreeing
+    /// providers at the freshest reachable tip.
     rpcs: Vec<EthereumRpc>,
+    /// Every configured RPC remains a broadcast target even when reads have
+    /// been narrowed to the freshest provider cohort.
+    broadcast_rpcs: Vec<EthereumRpc>,
+    expected_code_hash: B256,
     maximum_provider_block_skew: u64,
     chain_id: u64,
     address: Address,
@@ -299,7 +340,9 @@ pub struct ChainjumpContract {
 }
 
 impl ChainjumpContract {
-    /// Connect read-only or load the local signer for transaction commands.
+    /// Construct the provider set and optionally load the local signer.
+    /// Providers are network-attested lazily before their first read so a
+    /// durable swap can start while another configured endpoint is offline.
     pub async fn connect(config: &EthereumConfig, load_signer: bool) -> Result<Self> {
         let rpcs = std::iter::once(&config.rpc_url)
             .chain(config.secondary_rpc_urls.iter())
@@ -314,37 +357,15 @@ impl ChainjumpContract {
             .context("parsing settlement contract address")?;
         let expected_code_hash = B256::from_str(&config.contract_code_keccak)
             .context("parsing configured contract code Keccak")?;
-        for (index, rpc) in rpcs.iter().enumerate() {
-            let chain_id = parse_quantity_u64(
-                &rpc.request::<String>("eth_chainId", json!([]))
-                    .await
-                    .with_context(|| format!("checking Ethereum provider {index}"))?,
-            )?;
-            ensure!(
-                chain_id == ETHEREUM_CHAIN_ID,
-                "Ethereum provider {index} is on chain {chain_id}, expected {ETHEREUM_CHAIN_ID}"
-            );
-            let code: String = rpc
-                .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
-                .await
-                .with_context(|| format!("checking contract code through provider {index}"))?;
-            let code = decode_data(&code)?;
-            ensure!(
-                !code.is_empty(),
-                "settlement address has no contract code through provider {index}"
-            );
-            ensure!(
-                keccak256(&code) == expected_code_hash,
-                "settlement contract runtime hash is not approved through provider {index}"
-            );
-        }
         let signer = if load_signer {
             Some(config.load_signer()?)
         } else {
             None
         };
         Ok(Self {
-            rpcs,
+            rpcs: rpcs.clone(),
+            broadcast_rpcs: rpcs,
+            expected_code_hash,
             maximum_provider_block_skew: config.maximum_provider_block_skew,
             chain_id: ETHEREUM_CHAIN_ID,
             address,
@@ -366,30 +387,16 @@ impl ChainjumpContract {
         self.confirmations
     }
 
+    pub(crate) fn has_full_provider_view(&self) -> bool {
+        self.rpcs.len() == self.broadcast_rpcs.len()
+    }
+
     async fn request_all<T>(&self, method: &str, params: Value) -> Result<Vec<T>>
     where
         T: DeserializeOwned + Send + 'static,
     {
-        let mut requests = tokio::task::JoinSet::new();
-        for (index, rpc) in self.rpcs.iter().cloned().enumerate() {
-            let method = method.to_owned();
-            let params = params.clone();
-            requests.spawn(async move { (index, rpc.request::<T>(&method, params).await) });
-        }
-        let mut values = Vec::with_capacity(self.rpcs.len());
-        while let Some(result) = requests.join_next().await {
-            let (index, value) = result.context("joining Ethereum provider request")?;
-            values.push((
-                index,
-                value.with_context(|| format!("Ethereum provider {index} failed {method}"))?,
-            ));
-        }
-        values.sort_by_key(|(index, _)| *index);
-        ensure!(
-            values.len() == self.rpcs.len(),
-            "Ethereum provider response count mismatch"
-        );
-        Ok(values.into_iter().map(|(_, value)| value).collect())
+        attest_all(&self.rpcs, self.address, self.expected_code_hash).await?;
+        request_all_from(&self.rpcs, method, params).await
     }
 
     async fn request_consensus<T>(&self, method: &str, params: Value) -> Result<T>
@@ -405,6 +412,137 @@ impl ChainjumpContract {
             "Ethereum providers disagree on {method}"
         );
         Ok(values.remove(0))
+    }
+
+    /// Build the Ethereum view used after a bid has become durable.
+    ///
+    /// Provider skew and an unavailable endpoint must stop new exposure, but
+    /// must not strand a committed swap. This view therefore selects the
+    /// highest reachable provider cohort, while still rejecting an ambiguous
+    /// highest block or a fork visible at any responsive lagging tip.
+    /// Signed transaction bytes continue to be offered to every configured
+    /// provider, including lagging providers outside the read cohort.
+    pub(crate) async fn freshest_provider_view(&self) -> Result<Self> {
+        let mut requests = tokio::task::JoinSet::new();
+        for (index, rpc) in self.broadcast_rpcs.iter().cloned().enumerate() {
+            let address = self.address;
+            let expected_code_hash = self.expected_code_hash;
+            requests.spawn(async move {
+                let result = async {
+                    rpc.attest(address, expected_code_hash).await?;
+                    rpc.request::<RpcBlock>("eth_getBlockByNumber", json!(["latest", false]))
+                        .await
+                }
+                .await;
+                (index, result)
+            });
+        }
+
+        let mut responsive = Vec::with_capacity(self.broadcast_rpcs.len());
+        let mut failures = Vec::new();
+        while let Some(result) = requests.join_next().await {
+            let (index, result) = result.context("joining Ethereum provider tip request")?;
+            match result {
+                Ok(block) => responsive.push((
+                    index,
+                    parse_clock(block, &format!("provider {index} latest"))?,
+                )),
+                Err(error) => failures.push(format!("provider {index}: {error:#}")),
+            }
+        }
+        responsive.sort_by_key(|(index, _)| *index);
+        ensure!(
+            !responsive.is_empty(),
+            "no configured Ethereum provider returned a usable latest block: {}",
+            failures.join("; ")
+        );
+
+        let lowest = responsive
+            .iter()
+            .map(|(_, clock)| clock.number)
+            .min()
+            .context("responsive Ethereum provider set returned no clock")?;
+        let highest = responsive
+            .iter()
+            .map(|(_, clock)| clock.number)
+            .max()
+            .context("responsive Ethereum provider set returned no clock")?;
+        let mut highest_clocks = responsive
+            .iter()
+            .filter(|(_, clock)| clock.number == highest);
+        let (_, selected) = highest_clocks
+            .next()
+            .context("responsive Ethereum provider set omitted its highest clock")?;
+        ensure!(
+            highest_clocks.all(|(_, clock)| clock == selected),
+            "freshest Ethereum providers disagree on the highest observed block"
+        );
+        ensure!(
+            responsive.iter().all(|(_, clock)| {
+                clock.number == highest || clock.timestamp <= selected.timestamp
+            }),
+            "Ethereum provider timestamps are not monotonic across the observed tip range"
+        );
+
+        // A provider which is merely behind must expose the same canonical
+        // block through every provider at or beyond its own tip. Checking each
+        // distinct lagging height catches a visible intermediate fork even
+        // with three or more providers, without applying the new-work skew
+        // bound to an already committed swap.
+        let mut lagging_heights = responsive
+            .iter()
+            .filter_map(|(_, clock)| (clock.number < highest).then_some(clock.number))
+            .collect::<Vec<_>>();
+        lagging_heights.sort_unstable();
+        lagging_heights.dedup();
+        for height in lagging_heights {
+            let ancestor_rpcs = responsive
+                .iter()
+                .filter(|(_, clock)| clock.number >= height)
+                .map(|(index, _)| self.broadcast_rpcs[*index].clone())
+                .collect::<Vec<_>>();
+            let blocks = request_all_from::<RpcBlock>(
+                &ancestor_rpcs,
+                "eth_getBlockByNumber",
+                json!([format!("0x{height:x}"), false]),
+            )
+            .await?;
+            let ancestors = blocks
+                .into_iter()
+                .enumerate()
+                .map(|(index, block)| {
+                    parse_clock(
+                        block,
+                        &format!("responsive provider {index} lagging-tip ancestor"),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                ancestors.iter().all(|clock| clock.number == height),
+                "Ethereum provider returned the wrong lagging-tip block"
+            );
+            ensure!(
+                ancestors.iter().skip(1).all(|clock| clock == &ancestors[0]),
+                "responsive Ethereum providers do not share a lagging provider block"
+            );
+        }
+
+        let selected_rpcs = responsive
+            .iter()
+            .filter(|(_, clock)| clock.number == highest)
+            .map(|(index, _)| self.broadcast_rpcs[*index].clone())
+            .collect::<Vec<_>>();
+        if selected_rpcs.len() != self.broadcast_rpcs.len() || !failures.is_empty() {
+            eprintln!(
+                "warning: freshest Ethereum view is using {}/{} provider(s) at block {highest}; lowest responsive block {lowest}; unavailable or unattested providers: {}. Fresh intent admission remains on the strict all-provider view",
+                selected_rpcs.len(),
+                self.broadcast_rpcs.len(),
+                failures.len(),
+            );
+        }
+        let mut view = self.clone();
+        view.rpcs = selected_rpcs;
+        Ok(view)
     }
 
     pub async fn wait_until_block(&self, minimum: u64) -> Result<ChainClock> {
@@ -936,7 +1074,7 @@ impl ChainjumpContract {
     /// liveness operation over immutable bytes, not an integrity vote.
     pub async fn broadcast(&self, transaction: &SignedTransaction) -> Result<B256> {
         let mut attempts = tokio::task::JoinSet::new();
-        for (index, rpc) in self.rpcs.iter().cloned().enumerate() {
+        for (index, rpc) in self.broadcast_rpcs.iter().cloned().enumerate() {
             let raw = transaction.raw.clone();
             let expected = transaction.hash;
             attempts
@@ -960,7 +1098,7 @@ impl ChainjumpContract {
             eprintln!(
                 "warning: persisted Ethereum transaction {:#x} reached {accepted}/{} providers; {}",
                 transaction.hash,
-                self.rpcs.len(),
+                self.broadcast_rpcs.len(),
                 failures.join("; ")
             );
         }
@@ -1070,6 +1208,48 @@ impl ChainjumpContract {
         let output = self.call(call.abi_encode(), None, None).await?;
         C::abi_decode_returns(&output).context("decoding immutable getter")
     }
+}
+
+async fn attest_all(
+    rpcs: &[EthereumRpc],
+    address: Address,
+    expected_code_hash: B256,
+) -> Result<()> {
+    let mut attestations = tokio::task::JoinSet::new();
+    for (index, rpc) in rpcs.iter().cloned().enumerate() {
+        attestations.spawn(async move { (index, rpc.attest(address, expected_code_hash).await) });
+    }
+    while let Some(result) = attestations.join_next().await {
+        let (index, result) = result.context("joining Ethereum provider attestation")?;
+        result.with_context(|| format!("attesting Ethereum provider {index}"))?;
+    }
+    Ok(())
+}
+
+async fn request_all_from<T>(rpcs: &[EthereumRpc], method: &str, params: Value) -> Result<Vec<T>>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    let mut requests = tokio::task::JoinSet::new();
+    for (index, rpc) in rpcs.iter().cloned().enumerate() {
+        let method = method.to_owned();
+        let params = params.clone();
+        requests.spawn(async move { (index, rpc.request::<T>(&method, params).await) });
+    }
+    let mut values = Vec::with_capacity(rpcs.len());
+    while let Some(result) = requests.join_next().await {
+        let (index, value) = result.context("joining Ethereum provider request")?;
+        values.push((
+            index,
+            value.with_context(|| format!("Ethereum provider {index} failed {method}"))?,
+        ));
+    }
+    values.sort_by_key(|(index, _)| *index);
+    ensure!(
+        values.len() == rpcs.len(),
+        "Ethereum provider response count mismatch"
+    );
+    Ok(values.into_iter().map(|(_, value)| value).collect())
 }
 
 async fn broadcast_via_provider(rpc: &EthereumRpc, raw: &[u8], expected_hash: B256) -> Result<()> {
@@ -1916,6 +2096,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_view_uses_freshest_common_chain_beyond_new_work_skew() {
+        let common_hash = B256::repeat_byte(0xb7);
+        let freshest_hash = B256::repeat_byte(0xb8);
+        let raw = vec![0x02, 0x12, 0x34];
+        let transaction_hash = keccak256(&raw);
+        let raw_text = format!("0x{}", hex::encode(&raw));
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, freshest_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, freshest_hash),
+            },
+            RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([raw_text.clone()]),
+                result: json!(format!("{transaction_hash:#x}")),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([raw_text]),
+                result: json!(format!("{transaction_hash:#x}")),
+            },
+        ]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        let committed = contract.freshest_provider_view().await.unwrap();
+        assert_eq!(committed.rpcs.len(), 1);
+        assert_eq!(committed.broadcast_rpcs.len(), 2);
+        assert_eq!(committed.latest_clock().await.unwrap().number, 13);
+        let transaction = SignedTransaction {
+            hash: transaction_hash,
+            nonce: 0,
+            chain_id: Some(1),
+            to: Some(Address::repeat_byte(0x88)),
+            signer: Address::repeat_byte(0x77),
+            value: U256::ZERO,
+            input: Vec::new(),
+            raw,
+        };
+        assert_eq!(
+            committed.broadcast(&transaction).await.unwrap(),
+            transaction_hash
+        );
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_view_rejects_a_visible_fork() {
+        let common_hash = B256::repeat_byte(0xba);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, B256::repeat_byte(0xb9)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xc", false]),
+                result: rpc_block(12, B256::repeat_byte(0xbb)),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(12, B256::repeat_byte(0xbc)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xc", false]),
+                result: rpc_block(12, B256::repeat_byte(0xbc)),
+            },
+        ]);
+        let (tertiary_url, tertiary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(10, common_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, common_hash),
+            },
+        ]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url, tertiary_url], 2);
+        let error = contract.freshest_provider_view().await.err().unwrap();
+        assert!(error.to_string().contains("lagging provider block"));
+        primary.join().unwrap();
+        secondary.join().unwrap();
+        tertiary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_view_can_use_the_only_reachable_provider() {
+        let runtime = vec![0x60, 0x00];
+        let expected_code_hash = keccak256(&runtime);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_chainId",
+                params: json!([]),
+                result: json!("0x1"),
+            },
+            RpcExpectation {
+                method: "eth_getCode",
+                params: json!([format!("{:#x}", Address::repeat_byte(0x88)), "latest"]),
+                result: json!(format!("0x{}", hex::encode(runtime))),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, B256::repeat_byte(0xbc)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, B256::repeat_byte(0xbc)),
+            },
+        ]);
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unavailable_url: Url = format!("http://{}", unavailable.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        drop(unavailable);
+        let mut contract = test_contract_with_urls(vec![primary_url, unavailable_url], 2);
+        contract.expected_code_hash = expected_code_hash;
+        for rpc in &mut contract.broadcast_rpcs {
+            rpc.attested = Arc::new(Mutex::new(false));
+        }
+        let committed = contract.freshest_provider_view().await.unwrap();
+        assert_eq!(committed.rpcs.len(), 1);
+        assert_eq!(committed.latest_clock().await.unwrap().number, 13);
+        primary.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn secondary_receipt_disagreement_fails_closed() {
         let transaction_hash = B256::repeat_byte(0xc1);
         let receipt = |block_hash: B256| RpcExpectation {
@@ -2070,12 +2418,19 @@ mod tests {
     }
 
     fn test_contract_with_urls(urls: Vec<Url>, confirmations: u64) -> ChainjumpContract {
+        let rpcs = urls
+            .into_iter()
+            .map(|url| {
+                let mut rpc = EthereumRpc::new(url)?;
+                rpc.attested = Arc::new(Mutex::new(true));
+                Ok(rpc)
+            })
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
         ChainjumpContract {
-            rpcs: urls
-                .into_iter()
-                .map(EthereumRpc::new)
-                .collect::<Result<Vec<_>>>()
-                .unwrap(),
+            rpcs: rpcs.clone(),
+            broadcast_rpcs: rpcs,
+            expected_code_hash: B256::ZERO,
             maximum_provider_block_skew: 2,
             chain_id: 1,
             address: Address::repeat_byte(0x88),

@@ -195,6 +195,7 @@ async fn discover_intents(
     state: &StateStore,
     maximum: usize,
 ) -> Result<Vec<IntentCandidate>> {
+    clients.ensure_new_exposure_provider_agreement().await?;
     let contract = &clients.ethereum;
     let clock = contract.latest_clock().await?;
     if clock.number < config.ethereum.deployment_block {
@@ -299,6 +300,33 @@ async fn run_swap(
             last_phase = Some(current.phase);
             last_error = None;
         }
+
+        // New intent discovery, payment preparation, and the final pre-bid
+        // signing boundary retain the strict all-provider view. Once the bid
+        // bytes are durable, liveness protects both the bond and any relayed
+        // XMR: every remaining phase reads from the freshest provider cohort.
+        let in_progress_clients = if uses_freshest_provider_view(current.phase) {
+            match clients.for_in_progress_swap().await {
+                Ok(clients) => Some(clients),
+                Err(error) => {
+                    set_recovery_required(state, swap_id, true)?;
+                    let rendered = format!("selecting freshest Ethereum provider: {error:#}");
+                    if last_error.as_deref() != Some(rendered.as_str()) {
+                        eprintln!(
+                            "swap {} phase {:?} failed: {rendered}; retrying",
+                            format_swap_id(swap_id),
+                            current.phase
+                        );
+                        last_error = Some(rendered);
+                    }
+                    sleep(retry_delay).await;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let clients = in_progress_clients.as_ref().unwrap_or(clients);
 
         let (operation, exit_on_success) = match next_action(current.phase) {
             NextAction::DetermineBid => (
@@ -536,8 +564,8 @@ async fn reconcile_committed_terminal_state(
             if clock.timestamp < deadline {
                 return Ok(false);
             }
-            // `latest_clock` may conservatively combine slightly skewed tips.
-            // Use one exact provider-agreed block as permanent loss evidence.
+            // Use one exact block from the selected in-progress provider view
+            // as permanent loss evidence rather than its derived clock fields.
             let anchor = contract.block_clock(clock.number).await?;
             if anchor.timestamp < deadline {
                 return Ok(false);
@@ -1060,6 +1088,10 @@ const fn next_action(phase: PaymentPhase) -> NextAction {
     }
 }
 
+fn uses_freshest_provider_view(phase: PaymentPhase) -> bool {
+    phase >= PaymentPhase::BidBroadcast
+}
+
 fn format_swap_id(swap_id: [u8; 32]) -> String {
     format!("0x{}", hex::encode(swap_id))
 }
@@ -1089,7 +1121,7 @@ mod tests {
         cleanup_finished_swaps, ensure_terminal_event_confirmed, forget_terminal_swap,
         format_swap_id, intent_scan_range, mark_settled_from_event, next_action,
         prioritized_active_swap_ids, should_arm_recovery_after_restart,
-        validate_transient_candidate_before_live_read,
+        uses_freshest_provider_view, validate_transient_candidate_before_live_read,
     };
     use crate::{
         Config, ETHEREUM_CHAIN_ID, SP1_GROTH16_SELECTOR,
@@ -1343,6 +1375,33 @@ mod tests {
         );
         assert_eq!(next_action(PaymentPhase::Settled), NextAction::Complete);
         assert_eq!(next_action(PaymentPhase::Expired), NextAction::Expired);
+    }
+
+    #[test]
+    fn every_post_bid_phase_uses_the_freshest_provider_view() {
+        for phase in [
+            PaymentPhase::Observed,
+            PaymentPhase::PaymentPreparing,
+            PaymentPhase::PaymentPrepared,
+        ] {
+            assert!(!uses_freshest_provider_view(phase), "{phase:?}");
+        }
+        for phase in [
+            PaymentPhase::BidBroadcast,
+            PaymentPhase::BidConfirmed,
+            PaymentPhase::Awarded,
+            PaymentPhase::PaymentRelayed,
+            PaymentPhase::PaymentConfirmed,
+            PaymentPhase::WitnessBuilt,
+            PaymentPhase::ProofSubmitting,
+            PaymentPhase::ProofRequested,
+            PaymentPhase::ProofReady,
+            PaymentPhase::SettlementBroadcast,
+            PaymentPhase::Settled,
+            PaymentPhase::Expired,
+        ] {
+            assert!(uses_freshest_provider_view(phase), "{phase:?}");
+        }
     }
 
     #[test]

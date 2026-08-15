@@ -21,7 +21,7 @@ recover safely from a process or machine being killed at any instruction or RPC-
 | State and artifacts are on one durable local filesystem with normal atomic-rename and `fsync` semantics. The OS, root user, solver account, installed binary, configuration, and local paths are trusted. | A local JSON state file is sufficient; no database, consensus log, network filesystem protocol, or defense against a malicious administrator is required. Atomic persistence and validation remain necessary for crashes, torn writes, disk faults, and operator mistakes. |
 | One state file belongs to one mainnet contract deployment and one set of identities. | There is no multi-network, multi-contract, multi-wallet, or multi-tenant abstraction inside one process. Run a separately configured installation only after the first instance is stopped and with completely separate state and keys. |
 | The Ethereum EOA, Monero wallet account, and SP1 requester are dedicated to this solver. | No other process sends Ethereum transactions, creates outgoing Monero transfers, or submits SP1 requests with those identities. The operator may add funds, but must not consume their nonce, wallet outputs, or requester nonce elsewhere while the solver is active. |
-| The independently operated Ethereum RPC providers never all stall on the same stale canonical tip at once; at least one provider continues following canonical mainnet. | An individually stalled provider may make provider agreement fail closed, but the solver does not need a separate wall-clock freshness oracle to detect a mutually stale provider set. |
+| The independently operated Ethereum RPC providers never all stall on the same stale canonical tip at once; at least one reachable provider continues following canonical mainnet. Provider lag or outage is materially more likely than a malicious provider fabricating a fresher chain which still contains every responsive lagging tip. | Strict full-provider agreement protects new exposure. After a bid is durable, the solver may use a single freshest provider for every remaining EVM read if no equally fresh peer is reachable. Every responsive lagging tip is checked against all fresher providers, and an equal-height or visible-fork disagreement still fails closed. No separate wall-clock freshness oracle is needed. |
 | An Ethereum reorganization may replace the current tip block, but cannot replace a block after it has one canonical successor. Reorganizations replacing two or more blocks are unsupported. | A fresh bid carries its transient `IntentCreated` block hash through speculative pricing, preflight, and Monero transaction preparation. Immediately before signing, the solver requires provider-agreed height `N + 1`, the original hash at `N`, and the complete live intent snapshot. The anchor need not be persisted after the bid is signed. |
 | Every configured primary and secondary Ethereum RPC is an operator-approved private, MEV-protected submission endpoint. Each keeps every initial and repeated `eth_sendRawTransaction` submission out of the public mempool and exposes it only through a protected builder/validator delivery path which does not permit copying or front-running before inclusion. | The solver may fan the same persisted transaction out to every configured provider without supporting ordinary public-mempool copying or front-running. The public-witness assigned prover may still settle independently; a confirmed matching event is reconciled as an external settlement because the contract pays the recorded winner. MEV protection is an external service guarantee which configuration syntax cannot attest; there is no public-broadcast fallback in the supported deployment. |
 | Every persisted solver EVM transaction, using the configured fee caps, is included and reaches the configured confirmation depth within `ethereum.receipt_timeout_seconds`. | A receipt timeout is a recovery guard rather than an expected inclusion outcome. Exact-byte rebroadcast is sufficient; the solver does not need same-nonce fee replacement or an unbounded EVM inclusion model. |
@@ -44,10 +44,13 @@ validation remain useful protection against ordinary mistakes.
 The single-owner model does not make inputs trustworthy unless the table above explicitly says so.
 Individual Ethereum RPC providers, Monero relays, exchange APIs, intent creators, and ordinary
 network transport may return errors, stale data, malformed data, or inconsistent data. The current
-design either cross-checks them, verifies their output locally, or stops new exposure. The aggregate
-deployment liveness and timing bounds above still hold despite individual failures: the entire
-Ethereum provider set does not stall, EVM transactions confirm within their receipt timeout, short
-shared stages fit the safety margin, and one proof completes within the proof budget. The configured
+design either cross-checks them, verifies their output locally, or stops new exposure. A committed
+swap instead uses the freshest reachable Ethereum cohort after the common-anchor checks described
+above, accepting the documented single-provider recovery risk rather than allowing a lagging peer to
+cause bond or XMR loss. The aggregate deployment liveness and timing bounds above still hold despite
+individual failures: at least one Ethereum provider remains current and reachable, EVM transactions
+confirm within their receipt timeout, short shared stages fit the safety margin, and one proof
+completes within the proof budget. The configured
 Ethereum submission services are additionally trusted to preserve the explicit pre-inclusion
 privacy guarantee above even though their read results remain fallible. Succinct RPC
 metadata has the explicit trust grant above, but every proof and its public values remain untrusted
@@ -88,9 +91,11 @@ by the accepted risk.
 - The mutating phase commands and `chainjump-prover` remain as stopped-service diagnostic tools.
   Removing them would make the runner the only state-transition entry point, but is not required for
   the one-process operating model.
-- Ethereum RPCs remain independently fallible. If the operator later runs and trusts one fully
-  validated execution/consensus node, a separate design decision could remove multi-provider
-  agreement, skew, and broadcast fanout. One-person operation alone does not justify that change.
+- Ethereum RPCs remain independently fallible. Strict multi-provider agreement remains the
+  new-exposure boundary, while durable swaps deliberately prioritize the freshest common-chain view.
+  If the operator later runs and trusts one fully validated execution/consensus node, a separate
+  design decision could remove the strict admission quorum, skew setting, and broadcast fanout.
+  One-person operation alone does not justify that change.
 
 ## Assumptions we explicitly do not make
 

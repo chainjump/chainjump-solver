@@ -8,9 +8,10 @@
 2. Verify the sibling protocol revision and clean worktree.
 3. Reproduce or checksum the reviewed guest artifact.
 4. Confirm the configured primary and secondary Ethereum providers are independently operated. The
-   solver itself requires them to agree on chain ID, runtime hash, contract reads, canonical blocks,
-   simulations, and receipts. Provider hostnames must be distinct and every non-loopback RPC URL
-   must use HTTPS. Separately confirm that every provider offers private, MEV-protected
+   solver requires strict full-provider agreement before accepting new exposure. Once a bid is
+   durable, it uses the freshest reachable agreeing cohort so a lagging or unavailable endpoint
+   cannot strand an existing commitment. Provider hostnames must be distinct and every non-loopback
+   RPC URL must use HTTPS. Separately confirm that every provider offers private, MEV-protected
    `eth_sendRawTransaction` submission, including exact-byte retries, with no public-mempool fallback
    or pre-inclusion disclosure outside its protected builder/validator path. A single public endpoint
    invalidates this property.
@@ -100,6 +101,26 @@ that client before sleeping, so a swap waiting for a later Ethereum or Monero bl
 or a proof result does not retain a client lock. Separate Ethereum providers and Monero relay
 endpoints have separate locks.
 
+Ethereum has two deliberate read modes. Transient intent discovery, preflight, payment preparation,
+and the last checks before signing a new bid use every configured provider and enforce
+`ethereum.maximum_provider_block_skew`. A provider error, excessive skew, or critical-read
+disagreement stops new exposure. Starting at `bid_broadcast`, every durable phase obtains all
+reachable tips and selects the providers at the highest height. Providers tied at that height must
+report the same complete block. For every distinct lagging tip height, all providers at or beyond
+that height must return the same exact block; otherwise the solver has observed a fork and retries
+without advancing. An unreachable provider is omitted from this in-progress read view. Thus bid
+confirmation, auction-close/award anchoring, the first XMR relay decision, deadline
+and terminal-event anchoring, proof-context checks, settlement, receipt confirmation, and terminal
+nonce cleanup follow the freshest validated view. This deliberately favors recovery liveness under
+the operating assumption that lag or outage is more likely than a malicious provider.
+
+The read selection never changes transaction identity or propagation. Bid and settlement bytes are
+signed and persisted before their first send, and every initial or recovery broadcast offers those
+same bytes to every configured provider, including endpoints currently excluded from reads. A
+freshest cohort may contain only one provider. If the freshest providers disagree at equal height,
+responsive providers do not share a lagging anchor, or no provider responds, committed work waits
+and remains durable. New intent admission continues using the strict view throughout.
+
 Once a bid is signed, estimated processing/proof durations no longer gate progress. The dedicated
 `policy.minimum_seconds_before_payment` cutoff gates pre-bid payment reservation and the first relay
 attempt; with the example value, exactly 600 seconds remaining is accepted and 599 is rejected.
@@ -108,9 +129,9 @@ and refuses to risk XMR even though the bond may be lost. Before the first relay
 records that relay may have started. That ambiguous marker bypasses the cutoff after a crash because
 XMR may already have been broadcast; recovery resends/reconciles only the exact stored transaction
 until the actual deadline. Once XMR is durably relayed, payment confirmation, proof
-submission/recovery, and settlement signing likewise continue until the provider-agreed EVM
-timestamp reaches the immutable intent `deadlineTimestamp`. Dependency, identity, proof-validity,
-and canonical-chain checks still fail closed and retry.
+submission/recovery, and settlement signing likewise continue until the freshest in-progress EVM
+view reaches the immutable intent `deadlineTimestamp`. Dependency, identity, proof-validity, and
+canonical-chain checks still fail closed and retry.
 
 A pending bid retains its exact frozen Monero inputs and its aggregate ETH/PROVE admission
 reservation. Once the canonical award check establishes that it lost, the unspent inputs are durably
@@ -198,9 +219,10 @@ checks the live winner and bid-time snapshot. Re-running it revalidates that anc
 does the same check immediately before sending the prepared Monero transaction.
 
 If the anchor hash is no longer canonical, stop. Do not edit the state file or relay wallet metadata.
-Reconcile the old and new chains through independent Ethereum providers. Changing the configured
-confirmation count during an active swap is also rejected because it would change the recorded
-finality policy.
+Reconcile the old and new chains operationally before changing providers; the automatic recovery
+view will not choose between equally fresh conflicting heads or providers which visibly disagree at
+a lagging anchor. Changing the configured confirmation count during an active swap is also
+rejected because it would change the recorded finality policy.
 
 ## Fail-closed boundaries
 
@@ -271,7 +293,7 @@ recorded tip, the solver:
 
 1. checks the trusted daemon once more for inclusion;
 2. sends the stored `tx_blob` to every URL in `monero.rebroadcast_daemon_urls` using the official
-   `send_raw_transaction` endpoint, but only after checking the provider-agreed EVM timestamp
+   `send_raw_transaction` endpoint, but only after checking the freshest in-progress EVM timestamp
    immediately before each individual relay call; and
 3. requires at least one clear acceptance before recording the first accepting URL and trusted tip.
 
@@ -402,10 +424,10 @@ At `block.timestamp >= deadlineTimestamp`, settlement is invalid. Do not spend p
 a proof that cannot be included. The contract's permissionless `expire` path transfers the
 principal and bond to the user; the solver has no recovery claim.
 
-The runner treats the bond as lost as soon as an exact provider-agreed deadline block reaches the
-configured confirmation depth while the configured signer remains the live winner. It also
-reconstructs deleted swap state from provider-agreed `SwapExpired` and `BestBidChanged` logs, waits
-for the terminal block's confirmation depth, and compares the final bidder with the configured
+The runner treats the bond as lost as soon as an exact deadline block in the freshest in-progress
+view reaches the configured confirmation depth while the configured signer remains the live winner.
+It also reconstructs deleted swap state from that view's `SwapExpired` and `BestBidChanged` logs,
+waits for the terminal block's confirmation depth, and compares the final bidder with the configured
 signer. Either form of evidence is written atomically with the swap's terminal state. The resulting
 bid halt is separate from `recoveryRequired`, is reported by `status`, survives restart, and cannot
 be cleared by later successful recovery.

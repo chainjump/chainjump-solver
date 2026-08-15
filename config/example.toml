@@ -198,9 +198,20 @@ maximum_xmr = "5"
 # expressed in ETH. A swap is rejected if its computed bond exceeds this cap.
 maximum_bond_eth = "0.1"
 
-# Minimum ETH profit retained when deriving the maximum economic XMR bid.
-# Along with the estimated costs and the XMR fee reserve, it is subtracted from
-# the intent's ETH principal before the affordable payment is calculated.
+# Required modeled profit for one accepted swap, in ETH. Before bidding, the
+# solver calculates:
+#
+# modeled profit = intent ETH principal
+#                - ETH value of (proposed XMR bid + fee_reserve_xmr)
+#                - estimated_proof_cost_eth
+#                - estimated_evm_cost_eth
+#
+# The proposed bid is rejected unless modeled profit is at least this value.
+# XMR is valued at the current conservative XMR/ETH rate, and the resulting
+# maximum affordable bid is also capped by maximum_xmr. Thus "0.01" requires
+# at least 0.01 ETH of modeled profit. It does not lock 0.01 ETH separately or
+# guarantee realized profit if actual costs or prices differ from the estimates
+# and admission-time rate.
 minimum_profit_eth = "0.01"
 
 # Conservative ETH valuation of one proof, used in bid profitability policy.

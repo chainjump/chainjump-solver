@@ -158,7 +158,8 @@ pub struct PolicyConfig {
     pub maximum_xmr: String,
     /// Exact nominal ETH maximum bond exposure for one bid.
     pub maximum_bond_eth: String,
-    /// Exact nominal ETH profit required after all estimated costs.
+    /// Exact nominal ETH which the admission model must leave from principal
+    /// after valuing the XMR payment/fee and estimated proof/EVM costs.
     pub minimum_profit_eth: String,
     /// Exact nominal ETH valuation reserved for proof cost.
     pub estimated_proof_cost_eth: String,

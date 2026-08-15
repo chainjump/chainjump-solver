@@ -6,10 +6,10 @@ that exact transaction only after the award is final, constructs
 the fixed guest witness, submits a resumable SP1 Groth16 request, and settles the immutable
 Ethereum contract.
 
-This implementation is not yet an approval to use real funds. The current concurrency changes have
-not been test-run, and the pinned protocol release has no proof for its current ELF/vkey and still
-requires independent cryptographic, Solidity, economic, privacy, and operational review. No
-network proof was generated while implementing or testing this solver. See
+This implementation is not yet an approval to use real funds. The current offline Rust and
+solver-owned Solidity suites pass, but the pinned protocol release has no proof for its current
+ELF/vkey and still requires independent cryptographic, Solidity, economic, privacy, and operational
+review. No network proof was generated while implementing or testing this solver. See
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
 [docs/VALIDATION.md](docs/VALIDATION.md) for local evidence. The solver-facing specification mapping
 is recorded in [docs/SPEC_TRACEABILITY.md](docs/SPEC_TRACEABILITY.md). The intentionally narrow
@@ -42,6 +42,18 @@ SP1 SDK for the Groth16 request, and the pinned Chainjump protocol types and gue
 witness/proof binding. The individual phase commands and `chainjump-prover` binary remain available
 only as stopped-service diagnostic tools; `bid` can resume a bid already signed by `run` but cannot
 create a fresh bid without the transient discovery anchor.
+
+The Cargo workspace has a deliberate dependency boundary. The root `chainjump-solver` package is
+the solver core: configuration, durable state, Ethereum, Monero, pricing, workflow, scheduling, and
+the small `ProofService` interface. It has no dependency on `sp1-sdk`. The
+`chainjump-solver-sp1` package under `crates/sp1` implements that interface and owns all SP1 SDK,
+gRPC, artifact-decoding, and local-proof-verification code, as well as the two production binaries.
+The production adapter is still process-scoped and shared by every swap; this split changes build
+boundaries, not runtime concurrency, state, RPC ordering, proof policy, or CLI behavior.
+
+Plain `cargo test --locked` intentionally tests only the default root core package and therefore
+does not compile or link the SP1 proving stack. Use the explicit workspace or adapter commands in
+the Tests section when changing proof behavior or preparing a release.
 
 ## Source and release pins
 
@@ -117,6 +129,15 @@ principal `P` ETH, multiplier `M`, and fixed subtraction `S` XMR, the bid is
 `pricing.bid_price_multiplier = "0.99"` and `pricing.bid_fixed_subtraction_xmr = "0.003"`.
 Both are strings so parsing remains exact and no floating-point value enters bid arithmetic.
 
+Every token-valued configuration parameter is likewise a quoted canonical decimal in the nominal
+token, never a base-unit integer. ETH settings use names such as `max_fee_per_gas_eth`,
+`maximum_bond_eth`, and `minimum_profit_eth`; the example 10 gwei gas cap is therefore written as
+`max_fee_per_gas_eth = "0.00000001"`. XMR and PROVE settings follow the same rule. Leading zeros,
+trailing fractional zeros, excess precision, signs, exponents, and unquoted TOML numbers are
+rejected so conversion to wei, piconero, or SP1 base units is exact.
+Existing configurations must be edited to this schema; there are no legacy aliases or automatic
+unit migration because interpreting an old integer under a nominal-token key would be unsafe.
+
 Each executable price must be within 10% of its one-hour TWAP, defined as the equal-time average of
 OHLC4 over exactly 60 completed one-minute candles. Each provider-local ETH/XMR ratio must also be
 within 10% of the ratio implied by those component TWAPs. KuCoin's and Kraken's executable ETH/XMR
@@ -132,8 +153,8 @@ price. A missing minute still blocks bidding because neither exchange documents 
 which to fill it (KuCoin explicitly may omit no-tick intervals). The next bid requires a newly
 complete, healthy window; won swaps continue independently of market-data health.
 
-`maximum_bond_wei` and `maximum_xmr` are independent loss-exposure caps. The example XMR cap is
-`maximum_xmr = 5`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
+`maximum_bond_eth` and `maximum_xmr` are independent loss-exposure caps. The example XMR cap is
+`maximum_xmr = "5"`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
 strings. Three proof-request timeout windows must leave at least 60 seconds inside
 `proof_latency_seconds` for local steps. The example therefore reserves 1,860 seconds for the
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
@@ -194,10 +215,12 @@ witness/proof files; the example permits 1,024 MiB. Existing recovery continues 
 threshold. Runner artifacts live in a directory derived from the exact state filename, and terminal
 cleanup removes only the three exact files belonging to that swap. Unknown files are never deleted.
 Proof monetary configuration uses operator-facing PROVE units:
-`maximum_price_per_billion_pgu_prove` is whole PROVE per 1,000,000,000 PGU, while
-`maximum_total_cost_prove` and `requester_balance_cushion_prove` are whole PROVE balances. The
-cushion must be at least one maximum-cost request and is never allocated to new bid exposure. The
-solver performs checked conversion to SP1's 18-decimal base units only at the SDK boundary.
+`maximum_price_per_billion_pgu_prove` is exact decimal PROVE per 1,000,000,000 PGU, while
+`maximum_total_cost_prove` and `requester_balance_cushion_prove` are exact decimal PROVE balances.
+The price must resolve to an integer SP1 base-unit amount per PGU, so its effective precision is nine
+PROVE decimals per billion PGU. The other PROVE values accept all 18 token decimals. The cushion
+must be at least one maximum-cost request and is never allocated to new bid exposure. The solver
+performs checked conversion to SP1 base units only at the SDK boundary.
 
 The example and minimum accepted EVM finality depth are three blocks. Raising `confirmations` is
 supported; lowering it below three is rejected.
@@ -205,7 +228,7 @@ supported; lowering it below three is rejected.
 Validate local configuration without network access:
 
 ```bash
-cargo run --locked -- --config config/solver.toml check-config
+cargo run --locked -p chainjump-solver-sp1 -- --config config/solver.toml check-config
 ```
 
 `ethereum.secondary_rpc_urls` is mandatory. Contract calls, canonical block identities, account
@@ -246,7 +269,7 @@ network's block production.
 Build once, then start the solver with one command:
 
 ```bash
-cargo build --release --locked
+cargo build --release --locked -p chainjump-solver-sp1 --bins
 ./target/release/chainjump-solver run
 ```
 
@@ -528,9 +551,12 @@ oracle. Read [SECURITY.md](SECURITY.md) and the sibling protocol specification b
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked
-cargo check --all-features --locked
-cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked -p chainjump-solver
+cargo test --locked -p chainjump-solver-sp1 --all-targets
+cargo test --locked --workspace --all-targets -- --test-threads=1
+cargo check --locked -p chainjump-solver-sp1 --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --release --locked -p chainjump-solver-sp1 --bins
 cargo audit
 forge fmt --check
 forge lint

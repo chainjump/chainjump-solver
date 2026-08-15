@@ -2,31 +2,30 @@
 
 #![forbid(unsafe_code)]
 
-mod artifacts;
+#[doc(hidden)]
+pub mod artifacts;
 pub mod clients;
-mod operation;
-#[cfg(feature = "network-prover")]
-mod proof_network;
+#[doc(hidden)]
+pub mod operation;
 
 pub mod config;
 pub mod ethereum;
 pub mod monero;
 pub mod preflight;
 pub mod pricing;
+pub mod proof;
+mod proof_wire;
 pub mod rpc;
+pub mod runner;
 pub mod state;
 pub mod workflow;
-
-#[cfg(feature = "network-prover")]
-pub mod prover;
-#[cfg(feature = "network-prover")]
-pub mod runner;
 
 pub use clients::ProcessClients;
 pub use config::Config;
 pub use ethereum::{ChainjumpContract, LiveSwap};
 pub use monero::{PreparedWitness, WitnessBuilder};
 pub use preflight::{PreflightReport, preflight};
+pub use proof::ProofService;
 pub use state::{
     BondLoss, BondLossReason, ExternalSettlementEvidence, PaymentPhase, SolverState, StateStore,
     SwapRecord,
@@ -47,16 +46,15 @@ pub const PAYMENT_PROPAGATION_RESERVE_BLOCKS: u64 = PAYMENT_REBROADCAST_DELAY_BL
 pub const MAX_PROOF_REQUEST_ATTEMPTS: usize = 3;
 /// Maximum accepted clock skew between the solver host and Succinct's
 /// server-assigned proof-request timestamps during requester-history recovery.
-pub(crate) const PROOF_REQUEST_CLOCK_SKEW_SECONDS: u64 = 15;
+pub const PROOF_REQUEST_CLOCK_SKEW_SECONDS: u64 = 15;
 /// Maximum byte length of any SP1 artifact resource identifier or download URL
 /// accepted from the proof network.
-pub(crate) const MAX_PROOF_NETWORK_URI_BYTES: usize = 4 * 1024;
+pub const MAX_PROOF_NETWORK_URI_BYTES: usize = 4 * 1024;
 /// The auction request domain separator has one fixed protocol width.
-#[cfg(feature = "network-prover")]
-pub(crate) const PROOF_REQUEST_DOMAIN_BYTES: usize = 32;
+pub const PROOF_REQUEST_DOMAIN_BYTES: usize = 32;
 /// Maximum protobuf size of one exact signed SP1 request before hex encoding in
 /// durable state. The fixed request with a maximum-length URI is well below it.
-pub(crate) const MAX_SIGNED_PROOF_REQUEST_BYTES: usize = 8 * 1024;
+pub const MAX_SIGNED_PROOF_REQUEST_BYTES: usize = 8 * 1024;
 /// The only EVM chain supported by this release.
 pub const ETHEREUM_CHAIN_ID: u64 = 1;
 /// Fixed execution-cycle ceiling for this guest release.

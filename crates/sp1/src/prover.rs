@@ -54,6 +54,7 @@ use crate::{
     },
     workflow::{ensure_before_settlement_deadline, parse_bytes32},
 };
+use chainjump_solver::{ProofService, proof::ProofFuture};
 
 const AMBIGUOUS_REQUEST_REPLAY_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_SUBMISSION_HISTORY_PAGES: u32 = 100;
@@ -77,8 +78,8 @@ pub struct NetworkQuote {
     pub configured_price_per_pgu_wei: u64,
     pub pgu_limit: u64,
     pub maximum_cost_wei: u128,
-    pub maximum_total_cost_cap_prove: u128,
-    pub requester_balance_cushion_prove: u128,
+    pub maximum_total_cost_cap_wei: u128,
+    pub requester_balance_cushion_wei: u128,
     auctioneer: Address,
     executor: Address,
     verifier: Address,
@@ -123,7 +124,28 @@ struct ProofOutputPaths<'a> {
     managed: &'a ArtifactPaths,
 }
 
-pub(crate) struct ProverClients {
+/// Process-owned SP1 client set implementing the core proof boundary.
+pub struct Sp1ProofService {
+    clients: OnceCell<ProverClients>,
+}
+
+impl Sp1ProofService {
+    /// Construct the adapter without contacting the network.
+    pub fn new() -> Result<Self> {
+        ensure_release_circuit_mode()?;
+        Ok(Self {
+            clients: OnceCell::new(),
+        })
+    }
+
+    async fn prover(&self, config: &Config) -> Result<&ProverClients> {
+        self.clients
+            .get_or_try_init(|| ProverClients::new(config))
+            .await
+    }
+}
+
+struct ProverClients {
     requester: Address,
     client: Mutex<NetworkClient>,
     one_shot: Mutex<OneShotProofClient>,
@@ -186,6 +208,7 @@ struct NetworkProofContext<'a> {
 /// with a swap. This is the state-driven entry point used by the runner.
 pub async fn advance_proof(
     config: &Config,
+    service: &Sp1ProofService,
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
@@ -205,6 +228,7 @@ pub async fn advance_proof(
         PaymentPhase::WitnessBuilt => {
             submit(
                 config,
+                service,
                 clients,
                 state,
                 swap_id,
@@ -216,6 +240,7 @@ pub async fn advance_proof(
         PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested => {
             resume(
                 config,
+                service,
                 clients,
                 state,
                 swap_id,
@@ -240,8 +265,8 @@ pub async fn advance_proof(
 }
 
 /// Read-only account and request-cap check.
-pub async fn account(config: &Config, clients: &ProcessClients) -> Result<NetworkQuote> {
-    let prover = clients.prover(config).await?;
+pub async fn account(config: &Config, service: &Sp1ProofService) -> Result<NetworkQuote> {
+    let prover = service.prover(config).await?;
     query_quote(config, prover, format!("{:#x}", prover.requester)).await
 }
 
@@ -250,9 +275,9 @@ pub async fn account(config: &Config, clients: &ProcessClients) -> Result<Networ
 /// program registration is safe to repeat and no proof request is created.
 pub(crate) async fn ensure_prebid_ready(
     config: &Config,
-    clients: &ProcessClients,
+    service: &Sp1ProofService,
 ) -> Result<NetworkQuote> {
-    let prover = clients.prover(config).await?;
+    let prover = service.prover(config).await?;
     ensure_program_registered(prover).await?;
     query_quote(config, prover, format!("{:#x}", prover.requester)).await
 }
@@ -261,6 +286,7 @@ pub(crate) async fn ensure_prebid_ready(
 /// verification. Every paid RPC is precommitted to durable state.
 pub async fn submit(
     config: &Config,
+    service: &Sp1ProofService,
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
@@ -281,6 +307,7 @@ pub async fn submit(
     }
     drive_proof(
         config,
+        service,
         clients,
         state,
         swap_id,
@@ -358,13 +385,14 @@ impl CandidatePoll {
 
 async fn drive_proof(
     config: &Config,
+    service: &Sp1ProofService,
     process_clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
     sdk_proof_path: &Path,
     evm_proof_path: &Path,
 ) -> Result<B256> {
-    let context = network_proof_context(process_clients.prover(config).await?, state, swap_id)?;
+    let context = network_proof_context(service.prover(config).await?, state, swap_id)?;
     ensure_context_program_registered(&context).await?;
     ensure_stdin_uri(state, swap_id, &context).await?;
     let managed_artifacts = ArtifactPaths::new(config, swap_id);
@@ -518,7 +546,7 @@ async fn request_new_proof_attempt(
         );
     }
 
-    ensure_live_proof_context(&process_clients.ethereum, &context.job).await?;
+    ensure_live_proof_context(process_clients.ethereum(), &context.job).await?;
     let requester = format!("{:#x}", context.clients.requester);
     // Acquire the exact RPC client before defining the signed request window.
     // Status/download and history-detail work shares this mutex, so releasing
@@ -527,7 +555,7 @@ async fn request_new_proof_attempt(
     let mut one_shot = context.clients.one_shot.lock().await;
     // Queueing may have consumed material wall time. Refresh every live and
     // economic boundary only after client ownership, before authorizing cost.
-    ensure_live_proof_context(&process_clients.ethereum, &context.job).await?;
+    ensure_live_proof_context(process_clients.ethereum(), &context.job).await?;
     let quote = query_quote(config, context.clients, requester).await?;
     let nonce = context.clients.client.lock().await.get_nonce().await?;
     let started_at = unix_time()?;
@@ -1207,7 +1235,8 @@ fn ambiguous_submission_action(
 /// nonce advancement, or its immutable request deadline resolves it.
 pub(crate) async fn resolve_terminal_proof_submission(
     config: &Config,
-    process_clients: &ProcessClients,
+    service: &Sp1ProofService,
+    _process_clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
 ) -> Result<bool> {
@@ -1261,7 +1290,7 @@ pub(crate) async fn resolve_terminal_proof_submission(
 
     let now = unix_time()?;
     if now < latest.deadline {
-        let clients = process_clients.prover(config).await?;
+        let clients = service.prover(config).await?;
         refresh_candidates(config, state, swap_id, clients).await?;
         if !open_state(state)?
             .state
@@ -2000,6 +2029,7 @@ fn unix_time() -> Result<u64> {
 /// can still produce a timely proof.
 pub async fn resume(
     config: &Config,
+    service: &Sp1ProofService,
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
@@ -2021,6 +2051,7 @@ pub async fn resume(
     );
     drive_proof(
         config,
+        service,
         clients,
         state,
         swap_id,
@@ -2245,8 +2276,8 @@ async fn query_quote(
         configured_price_per_pgu_wei: maximum_price_per_pgu_wei,
         pgu_limit: CHAINJUMP_PGU_LIMIT,
         maximum_cost_wei: maximum_cost,
-        maximum_total_cost_cap_prove: config.proof.maximum_total_cost_prove,
-        requester_balance_cushion_prove: config.proof.requester_balance_cushion_prove,
+        maximum_total_cost_cap_wei: config.proof.maximum_total_cost_wei()?,
+        requester_balance_cushion_wei: config.proof.requester_balance_cushion_wei()?,
         auctioneer,
         executor,
         verifier,
@@ -2328,9 +2359,55 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-pub(crate) fn ensure_release_circuit_mode() -> Result<()> {
+pub fn ensure_release_circuit_mode() -> Result<()> {
     let mode = std::env::var("SP1_CIRCUIT_MODE").ok();
     ensure_release_circuit_mode_value(mode.as_deref())
+}
+
+impl ProofService for Sp1ProofService {
+    fn ensure_prebid_ready<'a>(&'a self, config: &'a Config) -> ProofFuture<'a, u128> {
+        Box::pin(async move {
+            Ok(crate::prover::ensure_prebid_ready(config, self)
+                .await?
+                .balance_wei)
+        })
+    }
+
+    fn requester_balance<'a>(&'a self, config: &'a Config) -> ProofFuture<'a, u128> {
+        Box::pin(async move { Ok(account(config, self).await?.balance_wei) })
+    }
+
+    fn advance_proof<'a>(
+        &'a self,
+        config: &'a Config,
+        clients: &'a ProcessClients,
+        state: &'a StateStore,
+        swap_id: [u8; 32],
+        sdk_proof_path: &'a Path,
+        evm_proof_path: &'a Path,
+    ) -> ProofFuture<'a, B256> {
+        Box::pin(crate::prover::advance_proof(
+            config,
+            self,
+            clients,
+            state,
+            swap_id,
+            sdk_proof_path,
+            evm_proof_path,
+        ))
+    }
+
+    fn resolve_terminal_submission<'a>(
+        &'a self,
+        config: &'a Config,
+        clients: &'a ProcessClients,
+        state: &'a StateStore,
+        swap_id: [u8; 32],
+    ) -> ProofFuture<'a, bool> {
+        Box::pin(resolve_terminal_proof_submission(
+            config, self, clients, state, swap_id,
+        ))
+    }
 }
 
 fn ensure_release_circuit_mode_value(mode: Option<&str>) -> Result<()> {
@@ -2375,7 +2452,7 @@ mod tests {
     const STDIN_URI: &str = "stdins/chainjump-test";
 
     fn config() -> Config {
-        toml::from_str(include_str!("../config/example.toml")).unwrap()
+        toml::from_str(include_str!("../../../config/example.toml")).unwrap()
     }
 
     #[test]
@@ -2503,9 +2580,10 @@ mod tests {
     #[test]
     fn reviewed_elf_and_vkey_are_fail_closed() {
         assert!(
-            load_approved_elf(std::path::Path::new(
-                "../chainjump/artifacts/chainjump-program"
-            ))
+            load_approved_elf(std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../chainjump/artifacts/chainjump-program"
+            )))
             .is_ok()
         );
         assert!(load_approved_elf(std::path::Path::new("Cargo.toml")).is_err());

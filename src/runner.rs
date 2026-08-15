@@ -18,7 +18,7 @@ use crate::{
     ethereum::{ChainjumpContract, SignedTransaction, SwapTerminalEvent, SwapTerminalOutcome},
     monero::QualifyingWorkPending,
     operation::acquire_ethereum_operation,
-    prover::{advance_proof, resolve_terminal_proof_submission},
+    proof::ProofService,
     state::{
         BondLoss, BondLossReason, ExternalSettlementEvidence, PaymentPhase, SharedStagePending,
         StateSession, StateStore, SwapRecord,
@@ -59,7 +59,7 @@ enum NextAction {
 
 /// Discover intents forever and run a bounded set of nonterminal swaps.
 /// Committed work is never pruned and remains resumable across Ctrl-C/restart.
-pub async fn run(config: &Config) -> Result<()> {
+pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Result<()> {
     let clients = Arc::new(ProcessClients::new(config).await?);
     let state = Arc::new(StateStore::open(
         &config.storage.state_file,
@@ -81,6 +81,7 @@ pub async fn run(config: &Config) -> Result<()> {
                 let worker_config = config.clone();
                 let worker_clients = Arc::clone(&clients);
                 let worker_state = Arc::clone(&state);
+                let worker_proof_service = Arc::clone(&proof_service);
                 let task = workers.spawn(async move {
                     (
                         swap_id,
@@ -88,6 +89,7 @@ pub async fn run(config: &Config) -> Result<()> {
                             &worker_config,
                             &worker_clients,
                             &worker_state,
+                            worker_proof_service.as_ref(),
                             swap_id,
                             None,
                         )
@@ -122,6 +124,7 @@ pub async fn run(config: &Config) -> Result<()> {
                             let worker_config = config.clone();
                             let worker_clients = Arc::clone(&clients);
                             let worker_state = Arc::clone(&state);
+                            let worker_proof_service = Arc::clone(&proof_service);
                             let swap_id = candidate.swap_id;
                             let task = workers.spawn(async move {
                                 (
@@ -130,6 +133,7 @@ pub async fn run(config: &Config) -> Result<()> {
                                         &worker_config,
                                         &worker_clients,
                                         &worker_state,
+                                        worker_proof_service.as_ref(),
                                         swap_id,
                                         Some(candidate),
                                     )
@@ -275,6 +279,7 @@ async fn run_swap(
     config: &Config,
     clients: &ProcessClients,
     state: &StateStore,
+    proof_service: &dyn ProofService,
     swap_id: [u8; 32],
     candidate: Option<IntentCandidate>,
 ) -> Result<()> {
@@ -297,7 +302,8 @@ async fn run_swap(
 
         let (operation, exit_on_success) = match next_action(current.phase) {
             NextAction::DetermineBid => (
-                determine_and_place_bid(config, clients, state, swap_id, candidate).await,
+                determine_and_place_bid(config, clients, state, proof_service, swap_id, candidate)
+                    .await,
                 false,
             ),
             NextAction::DiscardReservation => (
@@ -340,21 +346,22 @@ async fn run_swap(
                 false,
             ),
             NextAction::Prove => (
-                advance_proof(
-                    config,
-                    clients,
-                    state,
-                    swap_id,
-                    &artifacts.sdk_proof,
-                    &artifacts.evm_proof,
-                )
-                .await
-                .map(|_| ()),
+                proof_service
+                    .advance_proof(
+                        config,
+                        clients,
+                        state,
+                        swap_id,
+                        &artifacts.sdk_proof,
+                        &artifacts.evm_proof,
+                    )
+                    .await
+                    .map(|_| ()),
                 false,
             ),
             NextAction::Settle => (settle(clients, state, swap_id).await.map(|_| ()), false),
             NextAction::Complete | NextAction::Expired => (
-                finalize_terminal_swap(config, clients, state, swap_id).await,
+                finalize_terminal_swap(config, clients, state, proof_service, swap_id).await,
                 true,
             ),
         };
@@ -424,6 +431,7 @@ async fn determine_and_place_bid(
     config: &Config,
     clients: &ProcessClients,
     state: &StateStore,
+    proof_service: &dyn ProofService,
     swap_id: [u8; 32],
     candidate: Option<IntentCandidate>,
 ) -> Result<()> {
@@ -469,6 +477,7 @@ async fn determine_and_place_bid(
         &quote,
         candidate.creation_block,
         candidate.creation_block_hash,
+        proof_service,
     )
     .await
     .map(|_| ())
@@ -875,6 +884,7 @@ async fn finalize_terminal_swap(
     config: &Config,
     clients: &ProcessClients,
     state: &StateStore,
+    proof_service: &dyn ProofService,
     swap_id: [u8; 32],
 ) -> Result<()> {
     loop {
@@ -907,7 +917,10 @@ async fn finalize_terminal_swap(
         .record(&format_swap_id(swap_id))?
         .is_some_and(|record| record.proof_submission_pending)
     {
-        if resolve_terminal_proof_submission(config, clients, state, swap_id).await? {
+        if proof_service
+            .resolve_terminal_submission(config, clients, state, swap_id)
+            .await?
+        {
             break;
         }
         sleep(Duration::from_secs(2)).await;
@@ -1069,14 +1082,6 @@ mod tests {
         primitives::{Address, B256, Bytes, TxKind, U256, keccak256},
         rpc::types::AccessList,
         signers::{SignerSync as _, local::PrivateKeySigner},
-    };
-    use prost::Message as _;
-    use sp1_sdk::{
-        SP1_CIRCUIT_VERSION,
-        network::proto::auction_types::{
-            FulfillmentStrategy, MessageFormat, ProofMode, RequestProofRequest,
-            RequestProofRequestBody, TransactionVariant,
-        },
     };
 
     use super::{
@@ -1271,34 +1276,7 @@ mod tests {
     }
 
     fn signed_proof_request(stdin_uri: &str) -> String {
-        let request = RequestProofRequest {
-            format: MessageFormat::Binary.into(),
-            signature: vec![0; 65],
-            body: Some(RequestProofRequestBody {
-                nonce: 7,
-                vk_hash: vec![0; 32],
-                version: format!("sp1-{SP1_CIRCUIT_VERSION}"),
-                mode: ProofMode::Groth16.into(),
-                strategy: FulfillmentStrategy::Auction.into(),
-                stdin_uri: stdin_uri.into(),
-                deadline: 200,
-                cycle_limit: 1,
-                gas_limit: 1,
-                min_auction_period: 1,
-                whitelist: Vec::new(),
-                domain: vec![0; 32],
-                auctioneer: vec![0; 20],
-                executor: vec![0; 20],
-                verifier: vec![0; 20],
-                public_values_hash: Some(vec![0; 32]),
-                base_fee: "0".into(),
-                max_price_per_pgu: "1".into(),
-                variant: TransactionVariant::RequestVariant.into(),
-                treasury: vec![0; 20],
-                stdin_private: false,
-            }),
-        };
-        format!("0x{}", hex::encode(request.encode_to_vec()))
+        crate::proof_wire::signed_test_request(stdin_uri, 32, 65)
     }
 
     fn add_terminal_proof_tombstone(state: &StateStore, swap_id: [u8; 32]) {

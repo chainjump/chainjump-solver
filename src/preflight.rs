@@ -135,7 +135,7 @@ pub(crate) async fn preflight_with_quote(
 
     let bond = ChainjumpContract::solver_bond(swap.eth_principal, deployment.bond_bps)?;
     ensure!(
-        bond <= U256::from(config.policy.maximum_bond_wei),
+        bond <= U256::from(config.policy.maximum_bond_wei()?),
         "required solver bond exceeds configured exposure cap"
     );
     let bidder = contract.signer_address()?;
@@ -150,7 +150,7 @@ pub(crate) async fn preflight_with_quote(
             .checked_add(config.ethereum.settle_gas_limit)
             .context("configured gas limit sum overflow")?,
     )
-    .checked_mul(U256::from(config.ethereum.max_fee_per_gas_wei))
+    .checked_mul(U256::from(config.ethereum.max_fee_per_gas_wei()?))
     .context("configured EVM gas reserve overflows uint256")?;
     let required_eth = bond
         .checked_add(gas_reserve)
@@ -421,11 +421,12 @@ fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u1
     let fee_cost = u128::from(config.monero.fee_reserve_atomic()?)
         .checked_mul(wei_per_atomic_xmr)
         .context("Monero fee reserve cost overflow")?;
-    let fixed_costs = config
-        .policy
-        .minimum_profit_wei
-        .checked_add(config.policy.estimated_proof_cost_wei)
-        .and_then(|value| value.checked_add(config.policy.estimated_evm_cost_wei))
+    let minimum_profit_wei = config.policy.minimum_profit_wei()?;
+    let estimated_proof_cost_wei = config.policy.estimated_proof_cost_wei()?;
+    let estimated_evm_cost_wei = config.policy.estimated_evm_cost_wei()?;
+    let fixed_costs = minimum_profit_wei
+        .checked_add(estimated_proof_cost_wei)
+        .and_then(|value| value.checked_add(estimated_evm_cost_wei))
         .and_then(|value| value.checked_add(fee_cost))
         .context("solver fixed costs overflow")?;
     ensure!(
@@ -707,13 +708,13 @@ mod tests {
             "bid does not strictly improve",
         );
 
-        config.policy.maximum_xmr = 1;
+        config.policy.maximum_xmr = "1".to_owned();
         assert_error(
             validate_intent_policy(&config, &swap, 999, 1_000_000_000_001, u64::MAX, 50_000),
             "bid exceeds configured XMR exposure",
         );
 
-        config.policy.maximum_xmr = u64::MAX / 1_000_000_000_000;
+        config.policy.maximum_xmr = "18446744.073709551615".to_owned();
         assert_error(
             validate_intent_policy(&config, &swap, 999, 100, 99, 50_000),
             "exceeds the current fiat-derived amount",
@@ -727,9 +728,9 @@ mod tests {
         );
 
         let mut uneconomic = live_swap();
-        let fixed_costs = config.policy.minimum_profit_wei
-            + config.policy.estimated_proof_cost_wei
-            + config.policy.estimated_evm_cost_wei
+        let fixed_costs = config.policy.minimum_profit_wei().unwrap()
+            + config.policy.estimated_proof_cost_wei().unwrap()
+            + config.policy.estimated_evm_cost_wei().unwrap()
             + u128::from(config.monero.fee_reserve_atomic().unwrap()) * 50_000;
         uneconomic.eth_principal = U256::from(fixed_costs);
         assert_error(
@@ -835,9 +836,9 @@ mod tests {
     #[test]
     fn maximum_bid_preserves_every_configured_cost() {
         let config = config();
-        let fixed = config.policy.minimum_profit_wei
-            + config.policy.estimated_proof_cost_wei
-            + config.policy.estimated_evm_cost_wei
+        let fixed = config.policy.minimum_profit_wei().unwrap()
+            + config.policy.estimated_proof_cost_wei().unwrap()
+            + config.policy.estimated_evm_cost_wei().unwrap()
             + u128::from(config.monero.fee_reserve_atomic().unwrap()) * 50_000;
         let principal = fixed + 123 * 50_000 + 7;
         assert_eq!(
@@ -882,7 +883,10 @@ mod tests {
         let mut config = config();
         config.policy.minimum_qualification_probability_ppm = 1;
         let timing = qualification_timing(&config, 7_200, 1, 1).unwrap();
-        assert_eq!(timing.candidate_blocks, 35);
+        let expected = 1
+            + (7_200 - config.settlement_reserve_seconds().unwrap()) / crate::MONERO_BLOCK_SECONDS;
+        assert_eq!(timing.candidate_blocks, expected as usize);
+        assert_eq!(timing.candidate_blocks, 32);
     }
 
     #[test]

@@ -1,8 +1,6 @@
 //! Process-owned network clients shared by every active swap.
 
 use anyhow::Result;
-#[cfg(feature = "network-prover")]
-use tokio::sync::OnceCell;
 
 use crate::{
     Config,
@@ -20,15 +18,11 @@ pub struct ProcessClients {
     pub(crate) monero_relays: Vec<MoneroDaemon>,
     pub(crate) wallet: MoneroWallet,
     pub(crate) prices: PriceOracle,
-    #[cfg(feature = "network-prover")]
-    prover: OnceCell<crate::prover::ProverClients>,
 }
 
 impl ProcessClients {
     /// Construct and attest every ordinary solver client once for this process.
     pub async fn new(config: &Config) -> Result<Self> {
-        #[cfg(feature = "network-prover")]
-        crate::prover::ensure_release_circuit_mode()?;
         let ethereum = ChainjumpContract::connect(&config.ethereum, true).await?;
         let deployment = ethereum.verify_reviewed_deployment().await?;
         let monero = MoneroDaemon::new(config.monero.daemon_url.clone())?;
@@ -56,15 +50,21 @@ impl ProcessClients {
             monero_relays,
             wallet,
             prices,
-            #[cfg(feature = "network-prover")]
-            prover: OnceCell::new(),
         })
     }
 
-    #[cfg(feature = "network-prover")]
-    pub(crate) async fn prover(&self, config: &Config) -> Result<&crate::prover::ProverClients> {
-        self.prover
-            .get_or_try_init(|| crate::prover::ProverClients::new(config))
-            .await
+    /// The process-owned Ethereum client.
+    pub fn ethereum(&self) -> &ChainjumpContract {
+        &self.ethereum
+    }
+
+    /// Reviewed deployment parameters attested during client construction.
+    pub fn deployment(&self) -> &Deployment {
+        &self.deployment
+    }
+
+    /// The process-owned price oracle.
+    pub fn prices(&self) -> &PriceOracle {
+        &self.prices
     }
 }

@@ -1,25 +1,60 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-13 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-15 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
-## Current worktree static validation
+## Current worktree validation
 
-The solver simplification and subsequent restart/concurrency/artifact changes have not been
-test-run, per the review request. No test executable was run. On 2026-08-13, the current test sources
-were compile-checked in both supported feature shapes:
+On 2026-08-15, the solver simplification and the subsequent restart, concurrency, settlement, and
+proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
+cache was preserved. The current results are:
 
-- `cargo check --tests --locked`
-- `cargo check --tests --no-default-features --locked`
-- `cargo fmt --all` followed by `git diff --check`
+- `cargo test --locked -p chainjump-solver`: 151 core library tests and one public-values
+  integration test passed. This package has no `sp1-sdk`, SP1 prover, or SP1 JIT dependency.
+- `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests and one CLI
+  test passed. Together the split packages retain the same 180-test corpus.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 180 tests passed again
+  serially across the exact production composition.
+- `cargo check --locked -p chainjump-solver --lib --tests`,
+  `cargo check --locked -p chainjump-solver-sp1 --all-targets`, and
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+- `cargo build --release --locked -p chainjump-solver-sp1 --bins` produced both stripped
+  production executables. The first split release build completed in 8 minutes 45 seconds; ordinary
+  core tests completed without entering that SP1 thin-LTO link.
+- `cargo fmt --all -- --check`, `git diff --check`, the real example `check-config`, and `--help`
+  smoke tests for both release executables passed. Both binary names, commands, and prior help text
+  are unchanged.
+- `forge fmt --check`, `forge lint`, and `forge test --force` passed; all 7 solver-owned tests ran
+  against the actual sibling production contract. Solc repeated the known warning in that assumed-
+  correct sibling contract about an intentionally unchecked low-level refund call.
 
-The existing dependency cache in `target/` was preserved. Both compile-only checks completed without
-a solver warning; the default-feature graph emitted only the recorded future-incompatibility notice
-for `proc-macro-error2`.
+The earlier monolithic test execution found five failures. One exposed an inaccurate error message
+for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
+wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero
+timing expectation predated the three-block propagation reserve, a concurrency fixture violated the
+single-unresolved-preparation invariant and failed to restore a deliberately invalid mutation, the
+malformed-artifact fixture omitted its matching retry count, and the oversized-state fixture used an
+invalid `Observed` record that was rejected before serialization. The fixtures were corrected
+without weakening any production invariant, and the complete matrix above passed afterward.
 
-Sixty-seven regression tests were added in the current worktree. They are source and compilation
-evidence only until they are executed. The added coverage includes:
+The subsequent package separation moved all SDK, gRPC, proof-artifact decoding, and local SP1
+verification into `crates/sp1`. The core retains workflow and scheduling through a four-method
+`ProofService` interface plus a lightweight protobuf shape check for crash-recovery state. The
+production adapter owns one lazy process-scoped SP1 client set and implements those same boundaries,
+so request ordering, retry policy, durable state, proof verification, and worker concurrency did not
+change. Validation found and fixed one test-only path that had assumed the old package working
+directory and restored the exact prior CLI description after the release help smoke test exposed
+Cargo package metadata leaking into Clap output.
+
+The subsequent monetary-configuration refactor was validated with the same matrix. Every ETH, XMR,
+and PROVE setting is now a quoted canonical nominal-token decimal; old wei-named settings and
+unquoted TOML numbers are rejected. Tests cover 18-decimal ETH/PROVE and 12-decimal XMR conversion,
+one-base-unit boundaries, overflow, noncanonical syntax, per-PGU integral-base-unit alignment, and
+round-trip preservation of every previous example value. The real `check-config` CLI accepts the
+revised example.
+
+The 67 regression tests added across the recent fixes now provide executed offline coverage for:
 
 - fresh-intent `N + 1` anchoring, changed creation hashes, complete live-snapshot changes, manual
   fresh-bid prohibition, and speculative-reservation cleanup;
@@ -45,17 +80,17 @@ evidence only until they are executed. The added coverage includes:
   and external origins, consumed local nonce retention, restart persistence, exact txid matching,
   and canonical event refetch/reorg rejection.
 
-Before deployment, these tests still need to be executed. Process-level fault-injection rehearsals
-must additionally hard-kill the solver/wallet at each durable state, artifact, freeze, thaw, signed
-request, and RPC-invocation boundary. A wallet-backed rehearsal must reproduce the numerical
-10 XMR/4 XMR/4 XMR single-output case, and transport fixtures must exercise genuinely delayed or
-truncated HTTP/gRPC bodies. Those are runtime and external-component gates, not claims established by
-the compile-only work recorded here.
+This establishes readiness for a no-real-funds preliminary deployment. It does not replace the
+process-level fault-injection rehearsals that hard-kill the solver/wallet at each durable state,
+artifact, freeze, thaw, signed-request, and RPC-invocation boundary. A wallet-backed rehearsal must
+still reproduce the numerical 10 XMR/4 XMR/4 XMR single-output case, and transport fixtures must
+exercise genuinely delayed or truncated HTTP/gRPC bodies. Those are runtime and external-component
+gates, not claims established by the offline suite.
 
 ## Preceding validation baseline
 
-The detailed results below predate the simplification and current fixes. They must not be read as
-test validation of the current worktree.
+The detailed results below predate the simplification and current fixes. They remain historical
+context; the current-worktree results above supersede their solver test counts.
 
 The recorded toolchains are Rust/Cargo 1.97.1 and Foundry 1.7.1 commit
 `4072e48705af9d93e3c0f6e29e93b5e9a40caed8`; Solidity is pinned to 0.8.35 with the Prague EVM,
@@ -140,17 +175,23 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 
 ## Dependency audit
 
-`cargo audit` scanned 760 lockfile packages and reported no vulnerability-class advisory. It
-reported informational unmaintained warnings in the SP1/transitive graph and one soundness advisory,
-RUSTSEC-2026-0002, for SP1 6.3.1's `lru 0.12.5`. The affected API is `LruCache::IterMut`; source
-inspection found SP1's cache use limited to `get`, `put`, and `push`. The solver's previously pinned
-`anyhow 1.0.100` was affected by RUSTSEC-2026-0190 and was upgraded to patched `1.0.103`.
+On 2026-08-14, `cargo audit` refreshed RustSec, scanned 759 lockfile packages, and reported no
+vulnerability-class advisory. It reported 12 allowed informational warnings: nine unmaintained
+packages and three findings across two `lru` versions. RUSTSEC-2026-0002 affects `IterMut` in SP1
+6.3.1's `lru 0.12.5`; source inspection found SP1's cache use limited to `get`, `put`, and `push`.
+RUSTSEC-2026-0253 affects `pop` in both SP1's `lru 0.12.5` and Alloy's `lru 0.16.4`, but requires a
+panicking key destructor plus unwind recovery. The observed SP1 keys are ordinary value structs or
+`Artifact(String)`, and Alloy uses numeric/hash keys, so that precondition is absent. These upstream
+soundness advisories are therefore not reachable through the inspected uses, but remain explicit
+upgrade-review items. The solver's previously pinned `anyhow 1.0.100` was affected by
+RUSTSEC-2026-0190 and was upgraded to patched `1.0.103`.
 
 The remaining informational findings still require explicit release review as described in
 `DEPLOYMENT_CHECKLIST.md`.
 
 Rust 1.97.1 also reports a future-incompatibility warning in `proc-macro-error2 2.0.1`, reached only
-through `dynasm -> sp1-jit -> sp1-sdk` in the default prover graph. The exact pinned toolchain
+through `dynasm -> sp1-jit -> sp1-sdk` in the explicit `chainjump-solver-sp1` adapter graph. The root
+core graph does not contain it. The exact pinned toolchain
 still builds it; any Rust/SP1 upgrade must resolve or independently accept this upstream warning
 before release.
 

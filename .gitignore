@@ -13,3 +13,9 @@
 *.witness
 *.evm-proof.hex
 *.request-id
+
+# GNU nano backup, lock, and emergency-save files.
+*~
+.*.swp
+*.save
+*.save.[0-9]*

@@ -200,6 +200,7 @@ impl SignedProofRequest {
 
 /// Repeat proof-request storage bounds while validating every durable state
 /// snapshot, not only when the request is initially constructed.
+#[cfg(test)]
 pub(crate) fn validate_durable_signed_request(
     encoded: &[u8],
     expected_stdin_uri: &str,

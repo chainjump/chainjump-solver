@@ -126,9 +126,9 @@ pub enum PaymentPhase {
 
 /// Irreversible single-domain work which must be ordered across swaps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SharedStage {
+#[doc(hidden)]
+pub enum SharedStage {
     MoneroWallet,
-    #[cfg_attr(not(feature = "network-prover"), allow(dead_code))]
     Prover,
     EthereumSigner,
 }
@@ -147,7 +147,7 @@ impl SharedStage {
 /// retries after the earlier durable obligation advances.
 #[derive(Debug, thiserror::Error)]
 #[error("{stage} work is reserved for higher-priority swap {ahead}")]
-pub(crate) struct SharedStagePending {
+pub struct SharedStagePending {
     stage: &'static str,
     ahead: String,
 }
@@ -203,7 +203,8 @@ pub struct ProofRequestCandidate {
     pub malformed_artifact_observations: u8,
 }
 
-pub(crate) const fn proof_candidate_timing_is_valid(created_at: u64, deadline: u64) -> bool {
+#[doc(hidden)]
+pub const fn proof_candidate_timing_is_valid(created_at: u64, deadline: u64) -> bool {
     created_at != 0 && created_at <= deadline
 }
 
@@ -403,7 +404,6 @@ impl SwapRecord {
     /// checked the event txid and final winning solver. Any locally signed EVM
     /// transaction must already have consumed its nonce; proof artifacts are
     /// deliberately not required because the contract verified the proof.
-    #[cfg_attr(not(feature = "network-prover"), allow(dead_code))]
     pub(crate) fn advance_external_settlement(
         &mut self,
         evidence: ExternalSettlementEvidence,
@@ -621,22 +621,19 @@ impl SwapRecord {
                         <= 2 + MAX_SIGNED_PROOF_REQUEST_BYTES.saturating_mul(2),
                 "durable signed proof request is malformed or oversized"
             );
-            #[cfg(feature = "network-prover")]
-            {
-                let encoded = hex::decode(
-                    attempt
-                        .signed_request
-                        .strip_prefix("0x")
-                        .expect("validated signed request prefix"),
-                )
-                .context("decoding durable signed proof request")?;
-                crate::proof_network::validate_durable_signed_request(
-                    &encoded,
-                    self.proof_stdin_uri
-                        .as_deref()
-                        .context("proof submission has no stdin artifact URI")?,
-                )?;
-            }
+            let encoded = hex::decode(
+                attempt
+                    .signed_request
+                    .strip_prefix("0x")
+                    .expect("validated signed request prefix"),
+            )
+            .context("decoding durable signed proof request")?;
+            crate::proof_wire::validate_durable_signed_request(
+                &encoded,
+                self.proof_stdin_uri
+                    .as_deref()
+                    .context("proof submission has no stdin artifact URI")?,
+            )?;
             ensure!(
                 match attempt.status {
                     ProofSubmissionStatus::DefinitelyNotSent | ProofSubmissionStatus::Prepared => {
@@ -1014,7 +1011,8 @@ impl SolverState {
     /// merely waiting for chain data or a proof never blocks an unrelated
     /// resource operation. Ethereum transactions already signed to durable
     /// state are additionally ordered by nonce.
-    pub(crate) fn ensure_shared_stage_turn(&self, swap_id: &str, stage: SharedStage) -> Result<()> {
+    #[doc(hidden)]
+    pub fn ensure_shared_stage_turn(&self, swap_id: &str, stage: SharedStage) -> Result<()> {
         let selected = match stage {
             SharedStage::MoneroWallet => self
                 .earliest_deadline_swap(|record| record.phase == PaymentPhase::Awarded)?
@@ -1497,9 +1495,10 @@ pub struct StateStore {
 /// A short, synchronous state access guard.
 ///
 /// Callers must drop this value before awaiting network I/O.
-pub(crate) struct StateSession<'a> {
+#[doc(hidden)]
+pub struct StateSession<'a> {
     store: &'a StateStore,
-    pub(crate) state: MutexGuard<'a, SolverState>,
+    pub state: MutexGuard<'a, SolverState>,
     original: SolverState,
 }
 
@@ -1534,7 +1533,8 @@ impl StateStore {
         })
     }
 
-    pub(crate) fn session(&self) -> Result<StateSession<'_>> {
+    #[doc(hidden)]
+    pub fn session(&self) -> Result<StateSession<'_>> {
         let state = self.lock()?;
         let original = state.clone();
         Ok(StateSession {
@@ -1751,56 +1751,16 @@ mod tests {
     const OTHER_SWAP: &str = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     const TX: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    #[cfg(feature = "network-prover")]
     fn valid_signed_proof_request() -> String {
         signed_proof_request_with("stdins/test", 32, 65)
     }
 
-    #[cfg(feature = "network-prover")]
     fn signed_proof_request_with(
         stdin_uri: &str,
         domain_length: usize,
         signature_length: usize,
     ) -> String {
-        use prost::Message as _;
-        use sp1_sdk::network::proto::auction_types::{
-            FulfillmentStrategy, MessageFormat, ProofMode, RequestProofRequest,
-            RequestProofRequestBody, TransactionVariant,
-        };
-
-        let request = RequestProofRequest {
-            format: MessageFormat::Binary.into(),
-            signature: vec![0; signature_length],
-            body: Some(RequestProofRequestBody {
-                nonce: 1,
-                vk_hash: vec![0; 32],
-                version: "sp1-test".into(),
-                mode: ProofMode::Groth16.into(),
-                strategy: FulfillmentStrategy::Auction.into(),
-                stdin_uri: stdin_uri.into(),
-                deadline: 2,
-                cycle_limit: 1,
-                gas_limit: 1,
-                min_auction_period: 1,
-                whitelist: Vec::new(),
-                domain: vec![0; domain_length],
-                auctioneer: vec![0; 20],
-                executor: vec![0; 20],
-                verifier: vec![0; 20],
-                public_values_hash: Some(vec![0; 32]),
-                base_fee: "0".into(),
-                max_price_per_pgu: "1".into(),
-                variant: TransactionVariant::RequestVariant.into(),
-                treasury: vec![0; 20],
-                stdin_private: false,
-            }),
-        };
-        format!("0x{}", hex::encode(request.encode_to_vec()))
-    }
-
-    #[cfg(not(feature = "network-prover"))]
-    fn valid_signed_proof_request() -> String {
-        "0x01".into()
+        crate::proof_wire::signed_test_request(stdin_uri, domain_length, signature_length)
     }
 
     fn out_proof() -> String {
@@ -2288,11 +2248,12 @@ mod tests {
         let path = directory.path().join("solver.json");
         let mut store = StateStore::open(&path, &domain()).unwrap();
         let first = store.state.record_mut(SWAP).unwrap();
-        populate_payment_for(first, SWAP, 42);
-        first.phase = PaymentPhase::PaymentPrepared;
+        populate_bid_for(first, SWAP, 42, 0);
+        first.phase = PaymentPhase::BidBroadcast;
         let second = store.state.record_mut(OTHER_SWAP).unwrap();
-        populate_payment_for(second, OTHER_SWAP, 43);
-        second.phase = PaymentPhase::PaymentPrepared;
+        populate_bid_for(second, OTHER_SWAP, 43, 1);
+        second.phase = PaymentPhase::BidBroadcast;
+        store.save().unwrap();
 
         let first_key_image = SWAP.trim_start_matches("0x").to_owned();
         store
@@ -2300,7 +2261,12 @@ mod tests {
             .record_mut(OTHER_SWAP)
             .unwrap()
             .payment_input_key_images = vec![first_key_image.clone()];
-        assert!(store.save().is_err());
+        let error = store.save().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("payment input key image is assigned to multiple swaps")
+        );
 
         store
             .state
@@ -2311,7 +2277,7 @@ mod tests {
             .state
             .record_mut(SWAP)
             .unwrap()
-            .payment_input_key_images = vec![first_key_image, "cc".repeat(32)];
+            .payment_input_key_images = vec![first_key_image, "dd".repeat(32)];
         store.save().unwrap();
         assert_eq!(
             store
@@ -2486,7 +2452,9 @@ mod tests {
         let before = fs::read(&path).unwrap();
 
         let record = store.state.record_mut(SWAP).unwrap();
-        record.intent_recipient_address = Some("x".repeat(MAX_STATE_FILE_BYTES));
+        populate_payment_for(record, SWAP, 42);
+        record.phase = PaymentPhase::PaymentPrepared;
+        record.payment_tx_blob = Some("aa".repeat(MAX_STATE_FILE_BYTES / 2));
         let error = store.save().unwrap_err();
         assert!(error.to_string().contains("16 MiB durable limit"));
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -2544,7 +2512,6 @@ mod tests {
         assert!(record.validate().is_err());
     }
 
-    #[cfg(feature = "network-prover")]
     #[test]
     fn durable_proof_uri_and_signed_request_fixed_widths_are_revalidated() {
         let maximum_uri = "a".repeat(crate::MAX_PROOF_NETWORK_URI_BYTES);
@@ -2632,6 +2599,7 @@ mod tests {
 
         record.proof_request_candidates[0].malformed_artifact_observations = 2;
         assert!(record.validate().is_err());
+        record.proof_request_candidates[0].artifact_retry_count = 2;
         record.proof_request_candidates[0].locally_rejected = true;
         record.proof_request_candidates[0].artifact_next_retry_at = None;
         record.validate().unwrap();

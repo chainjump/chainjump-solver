@@ -2165,9 +2165,7 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "anyhow",
- "bincode",
  "chainjump-protocol",
- "clap",
  "curve25519-dalek",
  "getrandom 0.3.4",
  "hex",
@@ -2176,19 +2174,40 @@ dependencies = [
  "proptest",
  "prost",
  "reqwest 0.13.3",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
- "sp1-sdk",
  "tempfile",
  "thiserror 2.0.17",
  "tiny-keccak",
  "tokio",
  "toml",
- "tonic",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "chainjump-solver-sp1"
+version = "0.1.0"
+dependencies = [
+ "alloy",
+ "anyhow",
+ "bincode",
+ "chainjump-protocol",
+ "chainjump-solver",
+ "clap",
+ "hex",
+ "prost",
+ "reqwest 0.13.3",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "sp1-sdk",
+ "tempfile",
+ "thiserror 2.0.17",
+ "tokio",
+ "toml",
+ "tonic",
  "zstd",
 ]
 

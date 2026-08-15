@@ -351,8 +351,8 @@ impl ChainjumpContract {
             signer,
             bid_gas_limit: config.bid_gas_limit,
             settle_gas_limit: config.settle_gas_limit,
-            max_fee_per_gas: config.max_fee_per_gas_wei,
-            max_priority_fee_per_gas: config.max_priority_fee_per_gas_wei,
+            max_fee_per_gas: config.max_fee_per_gas_wei()?,
+            max_priority_fee_per_gas: config.max_priority_fee_per_gas_wei()?,
             confirmations: config.confirmations,
             receipt_timeout: Duration::from_secs(config.receipt_timeout_seconds),
         })
@@ -538,7 +538,7 @@ impl ChainjumpContract {
         let clock = self.latest_clock().await?;
         ensure!(
             clock.number >= successor,
-            "Ethereum providers no longer agree on an intent creation successor"
+            "Ethereum providers have not reached the canonical successor of the intent creation block"
         );
         let canonical_creation = self.block_clock(creation_block).await?;
         ensure!(

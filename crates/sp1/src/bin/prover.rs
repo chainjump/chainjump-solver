@@ -5,14 +5,19 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use chainjump_solver::{
-    Config, MAX_PROOF_REQUEST_ATTEMPTS, ProcessClients,
+    Config, MAX_PROOF_REQUEST_ATTEMPTS, ProcessClients, state::StateStore, workflow::parse_bytes32,
+};
+use chainjump_solver_sp1::{
+    Sp1ProofService,
     prover::{account, adopt_request, format_prove, format_prove_per_billion_pgu, resume, submit},
-    state::StateStore,
-    workflow::parse_bytes32,
 };
 
 #[derive(Parser)]
-#[command(name = "chainjump-prover", version, about)]
+#[command(
+    name = "chainjump-prover",
+    version,
+    about = "Deployment-candidate solver for Chainjump bonded ETH-to-XMR intent swaps"
+)]
 struct Cli {
     #[arg(long, default_value = "config/solver.toml")]
     config: PathBuf,
@@ -50,8 +55,9 @@ async fn main() -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
         Command::Account => {
-            let clients = ProcessClients::new(&config).await?;
-            let quote = account(&config, &clients).await?;
+            let service = Sp1ProofService::new()?;
+            let _clients = ProcessClients::new(&config).await?;
+            let quote = account(&config, &service).await?;
             println!("requester: {}", quote.requester);
             println!("balance (PROVE): {}", format_prove(quote.balance_wei));
             println!(
@@ -74,12 +80,12 @@ async fn main() -> Result<()> {
             );
             println!(
                 "per-attempt request cap (PROVE): {}",
-                quote.maximum_total_cost_cap_prove
+                format_prove(quote.maximum_total_cost_cap_wei)
             );
             println!("maximum attempts per swap: {MAX_PROOF_REQUEST_ATTEMPTS}");
             println!(
                 "admission cushion (PROVE): {}",
-                quote.requester_balance_cushion_prove
+                format_prove(quote.requester_balance_cushion_wei)
             );
         }
         Command::Submit {
@@ -87,11 +93,14 @@ async fn main() -> Result<()> {
             sdk_proof,
             evm_proof,
         } => {
+            let service = Sp1ProofService::new()?;
             let clients = ProcessClients::new(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let request =
-                submit(&config, &clients, &state, swap_id, &sdk_proof, &evm_proof).await?;
+            let request = submit(
+                &config, &service, &clients, &state, swap_id, &sdk_proof, &evm_proof,
+            )
+            .await?;
             println!("request ID: {request:#x}");
             println!("local verification: passed");
         }
@@ -100,11 +109,14 @@ async fn main() -> Result<()> {
             sdk_proof,
             evm_proof,
         } => {
+            let service = Sp1ProofService::new()?;
             let clients = ProcessClients::new(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let request =
-                resume(&config, &clients, &state, swap_id, &sdk_proof, &evm_proof).await?;
+            let request = resume(
+                &config, &service, &clients, &state, swap_id, &sdk_proof, &evm_proof,
+            )
+            .await?;
             println!("request ID: {request:#x}");
             println!("local verification: passed");
         }

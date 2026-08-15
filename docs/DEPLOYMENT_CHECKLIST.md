@@ -35,8 +35,8 @@ a gate that calls for independent evidence.
   limits plus the configured latency, price, and total-cost caps. Do not use the current constants as
   measurement evidence.
 
-No network proof was generated as part of this solver implementation because the task explicitly
-forbade it. Therefore the fresh-proof/measurement gate is open.
+No network proof was generated as part of this solver implementation or offline validation.
+Therefore the fresh-proof/measurement gate is open.
 
 ## 3. Deploy and bind the immutable contract
 
@@ -168,7 +168,7 @@ forbade it. Therefore the fresh-proof/measurement gate is open.
   keeps retrying rather than abandoning proof/settlement. Verify restart re-arms interrupted
   ambiguous-operation phases, does not classify ordinary confirmation/qualifying-PoW/known-proof
   waits as failures, and clears a persisted hold after recovery progress.
-- Review `maximum_xmr`, `maximum_bond_wei`, the independent derived economic check,
+- Review `maximum_xmr`, `maximum_bond_eth`, the independent derived economic check,
   aggregate worst-case requester funding and its extra one-request-or-larger PROVE cushion,
   fee/proof/EVM reserves, the three-block Monero propagation/inclusion budget, the enforced
   three-block Ethereum floor, the concurrency-derived settlement reserve and window, the

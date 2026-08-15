@@ -67,8 +67,10 @@ pub struct EthereumConfig {
     pub confirmations: u64,
     pub bid_gas_limit: u64,
     pub settle_gas_limit: u64,
-    pub max_fee_per_gas_wei: u128,
-    pub max_priority_fee_per_gas_wei: u128,
+    /// Exact nominal ETH paid per unit of gas.
+    pub max_fee_per_gas_eth: String,
+    /// Exact nominal ETH priority fee paid per unit of gas.
+    pub max_priority_fee_per_gas_eth: String,
     pub receipt_timeout_seconds: u64,
     /// First block which can contain an `IntentCreated` event for this exact
     /// deployment. The autonomous runner scans forward from here.
@@ -146,12 +148,16 @@ pub struct PolicyConfig {
     /// a recovery worker if this value is later lowered. The implementation
     /// limit is 16 while SP1 status/artifact calls remain serialized.
     pub maximum_concurrent_swaps: usize,
-    /// Whole-XMR maximum payment exposure for one bid.
-    pub maximum_xmr: u64,
-    pub maximum_bond_wei: u128,
-    pub minimum_profit_wei: u128,
-    pub estimated_proof_cost_wei: u128,
-    pub estimated_evm_cost_wei: u128,
+    /// Exact nominal XMR maximum payment exposure for one bid.
+    pub maximum_xmr: String,
+    /// Exact nominal ETH maximum bond exposure for one bid.
+    pub maximum_bond_eth: String,
+    /// Exact nominal ETH profit required after all estimated costs.
+    pub minimum_profit_eth: String,
+    /// Exact nominal ETH valuation reserved for proof cost.
+    pub estimated_proof_cost_eth: String,
+    /// Exact nominal ETH valuation reserved for EVM transaction cost.
+    pub estimated_evm_cost_eth: String,
     pub maximum_min_height_lag_blocks: u64,
     /// Minimum user-selected interval from auction close to settlement deadline.
     /// Validation derives its lower bound from configured concurrency and
@@ -186,9 +192,23 @@ impl MoneroConfig {
 
 impl PolicyConfig {
     pub fn maximum_xmr_atomic(&self) -> Result<u64> {
-        self.maximum_xmr
-            .checked_mul(PICONERO_PER_XMR)
-            .context("maximum XMR exposure exceeds the protocol uint64 domain")
+        parse_xmr_amount(&self.maximum_xmr, "maximum XMR exposure")
+    }
+
+    pub fn maximum_bond_wei(&self) -> Result<u128> {
+        parse_eth_amount(&self.maximum_bond_eth, "maximum solver bond")
+    }
+
+    pub fn minimum_profit_wei(&self) -> Result<u128> {
+        parse_eth_amount(&self.minimum_profit_eth, "minimum profit")
+    }
+
+    pub fn estimated_proof_cost_wei(&self) -> Result<u128> {
+        parse_eth_amount(&self.estimated_proof_cost_eth, "estimated proof cost")
+    }
+
+    pub fn estimated_evm_cost_wei(&self) -> Result<u128> {
+        parse_eth_amount(&self.estimated_evm_cost_eth, "estimated EVM cost")
     }
 }
 
@@ -203,31 +223,37 @@ pub struct ProofConfig {
     pub auction_timeout_seconds: u64,
     pub minimum_auction_period_seconds: u64,
     pub maximum_market_price_age_seconds: u64,
-    /// Whole PROVE tokens paid per one billion PGU.
-    pub maximum_price_per_billion_pgu_prove: u128,
-    /// Whole PROVE tokens reserved as the maximum cost of one request.
-    pub maximum_total_cost_prove: u128,
-    /// PROVE balance kept above the worst-case funding reserved for every
-    /// committed swap. This is admission accounting, not an SP1-side lock.
-    pub requester_balance_cushion_prove: u128,
+    /// Exact nominal PROVE paid per one billion PGU.
+    pub maximum_price_per_billion_pgu_prove: String,
+    /// Exact nominal PROVE reserved as the maximum cost of one request.
+    pub maximum_total_cost_prove: String,
+    /// Exact nominal PROVE balance kept above the worst-case funding reserved
+    /// for every committed swap. This is admission accounting, not an
+    /// SP1-side lock.
+    pub requester_balance_cushion_prove: String,
 }
 
 impl ProofConfig {
     pub fn maximum_price_per_pgu_wei(&self) -> Result<u64> {
-        let amount = self
-            .maximum_price_per_billion_pgu_prove
-            .checked_mul(PROVE_WEI_PER_PROVE / PGU_PER_PROOF_PRICE_UNIT)
-            .context("maximum proof price per billion PGU overflows SP1 base units per PGU")?;
-        u64::try_from(amount).context("maximum proof price per PGU exceeds the SP1 u64 domain")
+        let amount = parse_prove_amount(
+            &self.maximum_price_per_billion_pgu_prove,
+            "maximum proof price per billion PGU",
+        )?;
+        ensure!(
+            amount.is_multiple_of(PGU_PER_PROOF_PRICE_UNIT),
+            "maximum proof price per billion PGU cannot be represented as an integer PROVE base-unit price per PGU"
+        );
+        u64::try_from(amount / PGU_PER_PROOF_PRICE_UNIT)
+            .context("maximum proof price per PGU exceeds the SP1 u64 domain")
     }
 
     pub fn maximum_total_cost_wei(&self) -> Result<u128> {
-        whole_prove_to_wei(self.maximum_total_cost_prove, "maximum proof total cost")
+        parse_prove_amount(&self.maximum_total_cost_prove, "maximum proof total cost")
     }
 
     pub fn requester_balance_cushion_wei(&self) -> Result<u128> {
-        whole_prove_to_wei(
-            self.requester_balance_cushion_prove,
+        parse_prove_amount(
+            &self.requester_balance_cushion_prove,
             "SP1 requester balance cushion",
         )
     }
@@ -307,8 +333,10 @@ impl Config {
             self.ethereum.settle_gas_limit >= 500_000,
             "settlement gas limit is implausibly small"
         );
+        let max_fee_per_gas_wei = self.ethereum.max_fee_per_gas_wei()?;
+        let max_priority_fee_per_gas_wei = self.ethereum.max_priority_fee_per_gas_wei()?;
         ensure!(
-            self.ethereum.max_fee_per_gas_wei >= self.ethereum.max_priority_fee_per_gas_wei,
+            max_fee_per_gas_wei >= max_priority_fee_per_gas_wei,
             "maximum fee per gas must cover the priority fee"
         );
         let maximum_evm_cost = u128::from(
@@ -317,10 +345,10 @@ impl Config {
                 .checked_add(self.ethereum.settle_gas_limit)
                 .context("configured EVM gas limit sum overflow")?,
         )
-        .checked_mul(self.ethereum.max_fee_per_gas_wei)
+        .checked_mul(max_fee_per_gas_wei)
         .context("maximum configured EVM transaction cost overflow")?;
         ensure!(
-            self.policy.estimated_evm_cost_wei >= maximum_evm_cost,
+            self.policy.estimated_evm_cost_wei()? >= maximum_evm_cost,
             "estimated EVM cost must cover both configured gas limits at the fee cap"
         );
         ensure!(
@@ -423,14 +451,16 @@ impl Config {
             "maximum concurrent swaps must be within 1..={MAXIMUM_CONCURRENT_SWAPS}"
         );
         ensure!(
-            self.policy.maximum_xmr != 0,
+            self.policy.maximum_xmr_atomic()? != 0,
             "maximum XMR amount must be nonzero"
         );
-        self.policy.maximum_xmr_atomic()?;
         ensure!(
-            self.policy.maximum_bond_wei != 0,
+            self.policy.maximum_bond_wei()? != 0,
             "maximum solver bond must be nonzero"
         );
+        self.policy.minimum_profit_wei()?;
+        self.policy.estimated_proof_cost_wei()?;
+        self.policy.estimated_evm_cost_wei()?;
         ensure!(
             self.policy.maximum_difficulty_multiplier != 0,
             "maximum difficulty multiplier must be nonzero"
@@ -519,14 +549,14 @@ impl Config {
             self.proof.maximum_price_per_pgu_wei()? != 0,
             "proof price cap must be nonzero"
         );
+        let maximum_total_cost_wei = self.proof.maximum_total_cost_wei()?;
         ensure!(
-            self.proof.maximum_total_cost_prove != 0,
+            maximum_total_cost_wei != 0,
             "proof total cost cap must be nonzero"
         );
-        self.proof.maximum_total_cost_wei()?;
-        self.proof.requester_balance_cushion_wei()?;
+        let requester_balance_cushion_wei = self.proof.requester_balance_cushion_wei()?;
         ensure!(
-            self.proof.requester_balance_cushion_prove >= self.proof.maximum_total_cost_prove,
+            requester_balance_cushion_wei >= maximum_total_cost_wei,
             "SP1 requester balance cushion must cover at least one maximum-cost proof request"
         );
         ensure!(
@@ -575,7 +605,8 @@ impl Config {
         Ok(self.state_domain_for_signer(self.ethereum.signer_address()?))
     }
 
-    pub(crate) fn state_domain_for_signer(&self, signer: Address) -> StateDomain {
+    #[doc(hidden)]
+    pub fn state_domain_for_signer(&self, signer: Address) -> StateDomain {
         StateDomain {
             chain_id: ETHEREUM_CHAIN_ID,
             contract_address: self.ethereum.contract_address.to_ascii_lowercase(),
@@ -599,6 +630,17 @@ impl Config {
 }
 
 impl EthereumConfig {
+    pub fn max_fee_per_gas_wei(&self) -> Result<u128> {
+        parse_eth_amount(&self.max_fee_per_gas_eth, "maximum fee per gas")
+    }
+
+    pub fn max_priority_fee_per_gas_wei(&self) -> Result<u128> {
+        parse_eth_amount(
+            &self.max_priority_fee_per_gas_eth,
+            "maximum priority fee per gas",
+        )
+    }
+
     pub(crate) fn load_signer(&self) -> Result<PrivateKeySigner> {
         let key = read_secret_file(&self.signer_key_file)?;
         PrivateKeySigner::from_str(&key).context("parsing Ethereum private key")
@@ -607,12 +649,6 @@ impl EthereumConfig {
     pub fn signer_address(&self) -> Result<Address> {
         Ok(self.load_signer()?.address())
     }
-}
-
-fn whole_prove_to_wei(amount: u128, description: &str) -> Result<u128> {
-    amount
-        .checked_mul(PROVE_WEI_PER_PROVE)
-        .with_context(|| format!("{description} overflows PROVE base units"))
 }
 
 struct DecimalParts {
@@ -674,20 +710,34 @@ fn parse_canonical_decimal(
     })
 }
 
-/// Parse a canonical operator-facing XMR amount without floating point.
-pub fn parse_xmr_amount(value: &str, description: &str) -> Result<u64> {
-    let parts = parse_canonical_decimal(value, 12, description)?;
-    let amount = parts
+fn parse_decimal_base_units(value: &str, decimal_places: u32, description: &str) -> Result<u128> {
+    let parts = parse_canonical_decimal(value, decimal_places, description)?;
+    parts
         .whole
-        .checked_mul(u128::from(PICONERO_PER_XMR))
+        .checked_mul(10u128.pow(decimal_places))
         .and_then(|whole| {
             whole.checked_add(
                 parts
                     .fractional
-                    .checked_mul(10u128.pow(12 - parts.fractional_digits))?,
+                    .checked_mul(10u128.pow(decimal_places - parts.fractional_digits))?,
             )
         })
-        .with_context(|| format!("{description} exceeds the XMR amount domain"))?;
+        .with_context(|| format!("{description} exceeds its base-unit amount domain"))
+}
+
+/// Parse a canonical operator-facing ETH amount without floating point.
+pub fn parse_eth_amount(value: &str, description: &str) -> Result<u128> {
+    parse_decimal_base_units(value, 18, description)
+}
+
+/// Parse a canonical operator-facing PROVE amount without floating point.
+pub fn parse_prove_amount(value: &str, description: &str) -> Result<u128> {
+    parse_decimal_base_units(value, 18, description)
+}
+
+/// Parse a canonical operator-facing XMR amount without floating point.
+pub fn parse_xmr_amount(value: &str, description: &str) -> Result<u64> {
+    let amount = parse_decimal_base_units(value, 12, description)?;
     u64::try_from(amount).with_context(|| format!("{description} exceeds the XMR amount domain"))
 }
 
@@ -835,8 +885,8 @@ fn is_prefixed_address(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, MAXIMUM_CONCURRENT_SWAPS, PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE,
-        format_xmr, parse_xmr_amount, read_secret_file,
+        Config, MAXIMUM_CONCURRENT_SWAPS, format_xmr, parse_eth_amount, parse_prove_amount,
+        parse_xmr_amount, read_secret_file,
     };
     use crate::{ETHEREUM_BLOCK_SECONDS, MONERO_BLOCK_SECONDS};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
@@ -864,10 +914,16 @@ mod tests {
         let example = include_str!("../config/example.toml");
         for (section, legacy_setting) in [
             ("[ethereum]", "expected_block_seconds = 12"),
+            ("[ethereum]", "max_fee_per_gas_wei = 10000000000"),
+            ("[ethereum]", "max_priority_fee_per_gas_wei = 100000000"),
             ("[monero]", "minimum_daemon_responses = 2"),
             ("[monero]", "subaddress_indices = []"),
             ("[monero]", "expected_block_seconds = 120"),
             ("[policy]", "allow_contract_bidder = false"),
+            ("[policy]", "maximum_bond_wei = 10000000000000000000"),
+            ("[policy]", "minimum_profit_wei = 10000000000000000"),
+            ("[policy]", "estimated_proof_cost_wei = 10000000000000000"),
+            ("[policy]", "estimated_evm_cost_wei = 8000000000000000"),
             (
                 "[proof]",
                 "expected_requester_address = \"0x3333333333333333333333333333333333333333\"",
@@ -1045,7 +1101,7 @@ mod tests {
     #[test]
     fn rejects_evm_cost_estimate_below_transaction_caps() {
         let mut config = valid_config();
-        config.policy.estimated_evm_cost_wei = 1;
+        config.policy.estimated_evm_cost_eth = "0.000000000000000001".to_owned();
         assert!(config.validate().is_err());
     }
 
@@ -1088,11 +1144,11 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.maximum_bond_wei = 0;
+        config.policy.maximum_bond_eth = "0".to_owned();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.maximum_xmr = 0;
+        config.policy.maximum_xmr = "0".to_owned();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -1104,7 +1160,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.proof.requester_balance_cushion_prove = config.proof.maximum_total_cost_prove - 1;
+        config.proof.requester_balance_cushion_prove = "9.999999999999999999".to_owned();
         assert!(config.validate().is_err());
     }
 
@@ -1119,7 +1175,7 @@ mod tests {
             config.pricing.bid_fixed_subtraction_atomic().unwrap(),
             3_000_000_000
         );
-        assert_eq!(config.policy.maximum_xmr, 5);
+        assert_eq!(config.policy.maximum_xmr, "5");
         assert_eq!(
             config.policy.maximum_xmr_atomic().unwrap(),
             5_000_000_000_000
@@ -1155,13 +1211,37 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.policy.maximum_xmr = u64::MAX / 1_000_000_000_000 + 1;
+        config.policy.maximum_xmr = "18446744.073709551616".to_owned();
         assert!(config.validate().is_err());
     }
 
     #[test]
-    fn proof_values_use_whole_prove_operator_units() {
+    fn token_values_use_exact_nominal_operator_units() {
         let config = valid_config();
+        assert_eq!(
+            config.ethereum.max_fee_per_gas_wei().unwrap(),
+            10_000_000_000
+        );
+        assert_eq!(
+            config.ethereum.max_priority_fee_per_gas_wei().unwrap(),
+            100_000_000
+        );
+        assert_eq!(
+            config.policy.maximum_bond_wei().unwrap(),
+            100_000_000_000_000_000
+        );
+        assert_eq!(
+            config.policy.minimum_profit_wei().unwrap(),
+            10_000_000_000_000_000
+        );
+        assert_eq!(
+            config.policy.estimated_proof_cost_wei().unwrap(),
+            10_000_000_000_000_000
+        );
+        assert_eq!(
+            config.policy.estimated_evm_cost_wei().unwrap(),
+            8_000_000_000_000_000
+        );
         assert_eq!(config.policy.proof_latency_seconds, 1_860);
         assert_eq!(config.proof.request_timeout_seconds, 600);
         assert_eq!(
@@ -1177,15 +1257,91 @@ mod tests {
             10_000_000_000_000_000_000
         );
 
-        let mut config = config.clone();
-        config.proof.maximum_price_per_billion_pgu_prove =
-            u128::from(u64::MAX) / (PROVE_WEI_PER_PROVE / PGU_PER_PROOF_PRICE_UNIT) + 1;
+        assert_eq!(parse_eth_amount("0.000000000000000001", "test").unwrap(), 1);
+        assert_eq!(
+            parse_prove_amount("0.000000000000000001", "test").unwrap(),
+            1
+        );
+
+        let mut config = valid_config();
+        config.policy.maximum_xmr = "0.000000000001".to_owned();
+        assert_eq!(config.policy.maximum_xmr_atomic().unwrap(), 1);
+        config.validate().unwrap();
+
+        let mut config = valid_config();
+        config.proof.maximum_price_per_billion_pgu_prove = "18446744073.709551616".to_owned();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.proof.maximum_total_cost_prove = u128::MAX;
-        config.proof.requester_balance_cushion_prove = u128::MAX;
+        config.proof.maximum_total_cost_prove =
+            "340282366920938463463.374607431768211456".to_owned();
+        config.proof.requester_balance_cushion_prove =
+            "340282366920938463463.374607431768211456".to_owned();
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.proof.maximum_price_per_billion_pgu_prove = "0.000000001".to_owned();
+        assert_eq!(config.proof.maximum_price_per_pgu_wei().unwrap(), 1);
+        config.validate().unwrap();
+
+        config.proof.maximum_price_per_billion_pgu_prove = "0.0000000001".to_owned();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.proof.maximum_total_cost_prove = "0.000000000000000001".to_owned();
+        config.proof.requester_balance_cushion_prove = "0.000000000000000001".to_owned();
+        assert_eq!(config.proof.maximum_total_cost_wei().unwrap(), 1);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn nominal_token_configuration_requires_quoted_canonical_decimals() {
+        let example = include_str!("../config/example.toml");
+        for (quoted, numeric) in [
+            (
+                "max_fee_per_gas_eth = \"0.00000001\"",
+                "max_fee_per_gas_eth = 0.00000001",
+            ),
+            (
+                "max_priority_fee_per_gas_eth = \"0.0000000001\"",
+                "max_priority_fee_per_gas_eth = 0.0000000001",
+            ),
+            ("maximum_xmr = \"5\"", "maximum_xmr = 5"),
+            ("maximum_bond_eth = \"0.1\"", "maximum_bond_eth = 0.1"),
+            ("minimum_profit_eth = \"0.01\"", "minimum_profit_eth = 0.01"),
+            (
+                "estimated_proof_cost_eth = \"0.01\"",
+                "estimated_proof_cost_eth = 0.01",
+            ),
+            (
+                "estimated_evm_cost_eth = \"0.008\"",
+                "estimated_evm_cost_eth = 0.008",
+            ),
+            (
+                "maximum_price_per_billion_pgu_prove = \"1\"",
+                "maximum_price_per_billion_pgu_prove = 1",
+            ),
+            (
+                "maximum_total_cost_prove = \"10\"",
+                "maximum_total_cost_prove = 10",
+            ),
+            (
+                "requester_balance_cushion_prove = \"10\"",
+                "requester_balance_cushion_prove = 10",
+            ),
+        ] {
+            let unquoted = example.replacen(quoted, numeric, 1);
+            assert_ne!(unquoted, example, "missing fixture field {quoted}");
+            assert!(
+                toml::from_str::<Config>(&unquoted).is_err(),
+                "accepted unquoted token amount {numeric}"
+            );
+        }
+
+        for malformed in ["01", "1.0", ".1", "1.", " 1", "0.0000000000000000001"] {
+            assert!(parse_eth_amount(malformed, "test ETH").is_err());
+            assert!(parse_prove_amount(malformed, "test PROVE").is_err());
+        }
     }
 
     #[test]

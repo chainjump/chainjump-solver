@@ -1,9 +1,8 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-#[cfg(feature = "network-prover")]
 use chainjump_solver::runner::run;
 use chainjump_solver::{
     Config, ProcessClients,
@@ -14,9 +13,14 @@ use chainjump_solver::{
         prepare_payment, relay_payment, resume_bidding, settle, status,
     },
 };
+use chainjump_solver_sp1::{Sp1ProofService, prover::ensure_release_circuit_mode};
 
 #[derive(Parser)]
-#[command(name = "chainjump-solver", version, about)]
+#[command(
+    name = "chainjump-solver",
+    version,
+    about = "Deployment-candidate solver for Chainjump bonded ETH-to-XMR intent swaps"
+)]
 struct Cli {
     #[arg(long, default_value = "config/solver.toml")]
     config: PathBuf,
@@ -27,7 +31,6 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Continuously discover, bid, pay, prove, and settle every viable swap.
-    #[cfg(feature = "network-prover")]
     Run,
     /// Validate configuration without contacting any network.
     CheckConfig,
@@ -69,8 +72,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
     match cli.command {
-        #[cfg(feature = "network-prover")]
-        Command::Run => run(&config).await?,
+        Command::Run => run(&config, Arc::new(Sp1ProofService::new()?)).await?,
         Command::CheckConfig => println!("configuration: valid"),
         Command::Status { swap_id } => {
             let state = open_state(&config)?;
@@ -89,14 +91,14 @@ async fn main() -> Result<()> {
             );
         }
         Command::Preflight { swap_id, bid_xmr } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
             let report = check_preflight(&config, &clients, swap_id, bid).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Bid { swap_id, bid_xmr } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
@@ -105,7 +107,7 @@ async fn main() -> Result<()> {
             println!("confirmed in block: {}", receipt.block_number);
         }
         Command::ConfirmAward { swap_id } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             println!(
@@ -114,7 +116,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::PreparePayment { swap_id } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             println!(
@@ -124,7 +126,7 @@ async fn main() -> Result<()> {
             println!("payment broadcast by this command: no");
         }
         Command::RelayPayment { swap_id } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             println!(
@@ -133,7 +135,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::ConfirmPayment { swap_id } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             println!(
@@ -142,7 +144,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::BuildWitness { swap_id, output } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             println!(
@@ -152,7 +154,7 @@ async fn main() -> Result<()> {
             println!("proof request submitted: no");
         }
         Command::Settle { swap_id } => {
-            let clients = ProcessClients::new(&config).await?;
+            let clients = connect_clients(&config).await?;
             let state = open_state(&config)?;
             let swap_id = parse_bytes32(&swap_id, "swap ID")?;
             let receipt = settle(&clients, &state, swap_id).await?;
@@ -165,6 +167,11 @@ async fn main() -> Result<()> {
 
 fn open_state(config: &Config) -> Result<StateStore> {
     StateStore::open(&config.storage.state_file, &config.state_domain()?)
+}
+
+async fn connect_clients(config: &Config) -> Result<ProcessClients> {
+    ensure_release_circuit_mode()?;
+    ProcessClients::new(config).await
 }
 
 #[cfg(test)]

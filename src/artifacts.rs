@@ -10,26 +10,20 @@ use anyhow::{Context, Result, ensure};
 
 use crate::Config;
 
-#[cfg(feature = "network-prover")]
 const WITNESS_SUFFIX: &str = ".witness";
-#[cfg(feature = "network-prover")]
 const SDK_PROOF_SUFFIX: &str = ".proof";
-#[cfg(feature = "network-prover")]
 const EVM_PROOF_SUFFIX: &str = ".evm-proof.hex";
-#[cfg(feature = "network-prover")]
 const DOWNLOADED_PROOF_SUFFIX: &str = ".network-proof";
 
-#[cfg(feature = "network-prover")]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ArtifactPaths {
+pub struct ArtifactPaths {
     pub witness: PathBuf,
     pub sdk_proof: PathBuf,
     pub evm_proof: PathBuf,
 }
 
-#[cfg(feature = "network-prover")]
 impl ArtifactPaths {
-    pub(crate) fn new(config: &Config, swap_id: [u8; 32]) -> Self {
+    pub fn new(config: &Config, swap_id: [u8; 32]) -> Self {
         let directory = artifact_directory(config);
         let basename = hex::encode(swap_id);
         Self {
@@ -42,7 +36,7 @@ impl ArtifactPaths {
     /// Exact request-specific copy of the bounded bytes returned by the proof
     /// network. It is installed before decoding so every later crash boundary
     /// remains locally recoverable.
-    pub(crate) fn downloaded_proof(&self, request_id: [u8; 32]) -> PathBuf {
+    pub fn downloaded_proof(&self, request_id: [u8; 32]) -> PathBuf {
         let mut name = self
             .sdk_proof
             .file_name()
@@ -57,7 +51,7 @@ impl ArtifactPaths {
 
     /// Remove only this completed swap's known files. Unknown files are never
     /// interpreted or deleted by the solver.
-    pub(crate) fn remove(&self, proof_request_ids: &[[u8; 32]]) -> Result<()> {
+    pub fn remove(&self, proof_request_ids: &[[u8; 32]]) -> Result<()> {
         let downloaded = proof_request_ids
             .iter()
             .map(|request_id| self.downloaded_proof(*request_id))
@@ -102,7 +96,7 @@ impl ArtifactPaths {
 /// rule and lets a retry remove an exact partial file left by a hard kill. The
 /// complete temporary file is synced before atomic replacement, then
 /// the parent directory is synced before the caller may advance durable state.
-pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8], description: &str) -> Result<()> {
+pub fn write_private_atomic(path: &Path, bytes: &[u8], description: &str) -> Result<()> {
     let mut temporary = create_private_atomic_temporary(path, description)?;
     temporary
         .write_all(bytes)
@@ -116,7 +110,7 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8], description: &str)
 /// Create the exact private temporary file used for one final artifact.
 /// Specialized serializers can write through the returned path and then call
 /// `install_private_atomic_temporary`.
-pub(crate) fn create_private_atomic_temporary(
+pub fn create_private_atomic_temporary(
     path: &Path,
     description: &str,
 ) -> Result<tempfile::NamedTempFile> {
@@ -162,7 +156,7 @@ pub(crate) fn create_private_atomic_temporary(
 }
 
 /// Sync and atomically install a complete private temporary artifact.
-pub(crate) fn install_private_atomic_temporary(
+pub fn install_private_atomic_temporary(
     temporary: tempfile::NamedTempFile,
     path: &Path,
     description: &str,
@@ -196,7 +190,7 @@ pub(crate) fn install_private_atomic_temporary(
         })
 }
 
-pub(crate) fn private_atomic_temporary_path(path: &Path) -> Result<PathBuf> {
+pub fn private_atomic_temporary_path(path: &Path) -> Result<PathBuf> {
     let mut name = path
         .file_name()
         .with_context(|| format!("artifact path must name a file: {}", path.display()))?
@@ -269,7 +263,6 @@ fn artifact_directory(config: &Config) -> PathBuf {
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-    #[cfg(feature = "network-prover")]
     use super::{ArtifactPaths, create_private_atomic_temporary};
     use super::{
         ensure_artifact_capacity_for_new_bid, private_atomic_temporary_path, write_private_atomic,
@@ -299,7 +292,6 @@ mod tests {
         assert!(!partial.exists());
     }
 
-    #[cfg(feature = "network-prover")]
     #[test]
     fn retry_removes_only_the_exact_stale_partial() {
         let directory = tempfile::tempdir().unwrap();
@@ -314,7 +306,6 @@ mod tests {
         assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
     }
 
-    #[cfg(feature = "network-prover")]
     #[test]
     fn terminal_cleanup_preserves_unknown_files() {
         let directory = tempfile::tempdir().unwrap();

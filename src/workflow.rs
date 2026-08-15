@@ -8,8 +8,6 @@ use std::{
 };
 
 use alloy::primitives::{B256, U256};
-#[cfg(not(feature = "network-prover"))]
-use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use chainjump_protocol::Statement;
 use serde::Serialize;
@@ -33,13 +31,13 @@ use crate::{
         trusted_daemon_state,
     },
     pricing::FiatQuote,
+    proof::ProofService,
     rpc::{MoneroDaemon, MoneroWallet, TransferRequest},
     state::{
         BondLoss, ExternalSettlementEvidence, PaymentPhase, SharedStage, StateSession, StateStore,
     },
 };
 
-#[cfg(feature = "network-prover")]
 use crate::preflight::preflight_with_quote;
 
 #[derive(Debug, thiserror::Error)]
@@ -61,7 +59,6 @@ pub struct SwapStatus {
     pub new_bidding_halted_for_bond_loss: bool,
     pub unacknowledged_bond_loss_count: usize,
     pub bond_losses: Vec<BondLoss>,
-    #[cfg_attr(not(feature = "network-prover"), allow(dead_code))]
     #[serde(skip)]
     pub(crate) bid_xmr_amount: Option<u64>,
     pub bid_xmr: Option<String>,
@@ -125,14 +122,13 @@ pub async fn place_bid(
     swap_id: [u8; 32],
     bid: u64,
 ) -> Result<ConfirmedReceipt> {
-    place_bid_inner(config, clients, state, swap_id, bid, None, None).await
+    place_bid_inner(config, clients, state, swap_id, bid, None, None, None).await
 }
 
 /// Autonomous entry point which binds discovery, calculation, and preflight to
 /// one fully validated exchange and creation-block snapshot. Resuming an
 /// already signed bid never consults pricing, so an oracle outage cannot
 /// strand an existing commitment.
-#[cfg(feature = "network-prover")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn place_bid_with_quote(
     config: &Config,
@@ -143,6 +139,7 @@ pub(crate) async fn place_bid_with_quote(
     fiat_quote: &FiatQuote,
     creation_block: u64,
     creation_block_hash: B256,
+    proof_service: &dyn ProofService,
 ) -> Result<ConfirmedReceipt> {
     place_bid_inner(
         config,
@@ -152,10 +149,12 @@ pub(crate) async fn place_bid_with_quote(
         bid,
         Some(fiat_quote),
         Some((creation_block, creation_block_hash)),
+        Some(proof_service),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn place_bid_inner(
     config: &Config,
     clients: &ProcessClients,
@@ -164,6 +163,7 @@ async fn place_bid_inner(
     bid: u64,
     supplied_quote: Option<&FiatQuote>,
     creation_anchor: Option<(u64, B256)>,
+    proof_service: Option<&dyn ProofService>,
 ) -> Result<ConfirmedReceipt> {
     let contract = &clients.ethereum;
     let key = format_bytes32(swap_id);
@@ -191,49 +191,42 @@ async fn place_bid_inner(
             .context("reconciling Monero reservations before fresh-bid preflight")?;
     }
     let fresh: Option<(LiveSwap, U256, u32, FiatQuote)> = if existing_phase.is_none() {
-        #[cfg(feature = "network-prover")]
-        {
-            let fiat_quote = match supplied_quote {
-                Some(quote) => quote.clone(),
-                None => clients.prices.quote().await?,
-            };
-            let report = preflight_with_quote(config, clients, swap_id, bid, &fiat_quote).await?;
-            let deployment = &clients.deployment;
-            let live = contract.live_swap(swap_id).await?;
-            ensure!(
-                report.recipient_address.as_bytes() == live.recipient_address
-                    && report.eth_principal_wei == live.eth_principal.to_string()
-                    && report.minimum_payment_height == live.min_payment_height
-                    && report.required_difficulty == live.randomx_difficulty
-                    && report.auction_end_timestamp
-                        == u64::try_from(live.auction_end_timestamp)
-                            .context("auction timestamp changed outside the host clock domain")?
-                    && report.deadline_timestamp
-                        == u64::try_from(live.deadline_timestamp)
-                            .context("deadline timestamp changed outside the host clock domain")?,
-                "intent terms changed after preflight"
-            );
-            let bond = ChainjumpContract::solver_bond(live.eth_principal, deployment.bond_bps)?;
-            ensure!(
-                bond.to_string() == report.solver_bond_wei,
-                "preflight bond changed before signing"
-            );
-            Some((live, bond, deployment.bond_bps, fiat_quote))
-        }
-        #[cfg(not(feature = "network-prover"))]
-        {
-            let _ = supplied_quote;
-            bail!(
-                "fresh bidding requires the network-prover feature; this build may only recover an already signed bid"
-            )
-        }
+        let fiat_quote = match supplied_quote {
+            Some(quote) => quote.clone(),
+            None => clients.prices.quote().await?,
+        };
+        let report = preflight_with_quote(config, clients, swap_id, bid, &fiat_quote).await?;
+        let deployment = &clients.deployment;
+        let live = contract.live_swap(swap_id).await?;
+        ensure!(
+            report.recipient_address.as_bytes() == live.recipient_address
+                && report.eth_principal_wei == live.eth_principal.to_string()
+                && report.minimum_payment_height == live.min_payment_height
+                && report.required_difficulty == live.randomx_difficulty
+                && report.auction_end_timestamp
+                    == u64::try_from(live.auction_end_timestamp)
+                        .context("auction timestamp changed outside the host clock domain")?
+                && report.deadline_timestamp
+                    == u64::try_from(live.deadline_timestamp)
+                        .context("deadline timestamp changed outside the host clock domain")?,
+            "intent terms changed after preflight"
+        );
+        let bond = ChainjumpContract::solver_bond(live.eth_principal, deployment.bond_bps)?;
+        ensure!(
+            bond.to_string() == report.solver_bond_wei,
+            "preflight bond changed before signing"
+        );
+        Some((live, bond, deployment.bond_bps, fiat_quote))
     } else {
         None
     };
     // The prover setup/quote path may be slow. Run it without holding any
     // admission or state lock so committed swaps can continue recovering.
     if fresh.is_some() {
-        prebid_requester_balance(config, clients).await?;
+        proof_service
+            .context("fresh bid omitted its proof service")?
+            .ensure_prebid_ready(config)
+            .await?;
     }
     let (transaction, irreversible, already_confirmed) = if let Some(phase) = existing_phase {
         let irreversible = acquire_ethereum_operation().await;
@@ -360,7 +353,9 @@ async fn place_bid_inner(
                 "fiat-derived bid changed before signing"
             );
             let bidder_balance = contract.account_balance(contract.signer_address()?);
-            let requester_balance = current_prebid_requester_balance(config, clients);
+            let requester_balance = proof_service
+                .context("fresh bid omitted its proof service")?
+                .requester_balance(config);
             let (bidder_balance, requester_balance) =
                 tokio::try_join!(bidder_balance, requester_balance)?;
             let capacity = BidCapacity {
@@ -816,7 +811,6 @@ pub(crate) async fn expire_swap_with_payment_release(
 /// Wallet cleanup is completed first while durable state still owns the
 /// reservation; `Expired`, the logical release, and the loss evidence then
 /// become durable in one atomic state-file replacement.
-#[cfg(feature = "network-prover")]
 pub(crate) async fn expire_swap_with_bond_loss(
     clients: &ProcessClients,
     state: &StateStore,
@@ -1681,38 +1675,6 @@ fn open_state(state: &StateStore) -> Result<StateSession<'_>> {
     state.session()
 }
 
-#[cfg(feature = "network-prover")]
-async fn prebid_requester_balance(config: &Config, clients: &ProcessClients) -> Result<u128> {
-    Ok(crate::prover::ensure_prebid_ready(config, clients)
-        .await?
-        .balance_wei)
-}
-
-#[cfg(feature = "network-prover")]
-async fn current_prebid_requester_balance(
-    config: &Config,
-    clients: &ProcessClients,
-) -> Result<u128> {
-    Ok(crate::prover::account(config, clients).await?.balance_wei)
-}
-
-#[cfg(not(feature = "network-prover"))]
-async fn prebid_requester_balance(_config: &Config, _clients: &ProcessClients) -> Result<u128> {
-    bail!(
-        "fresh bidding requires the network-prover feature; this build may only recover an already signed bid"
-    )
-}
-
-#[cfg(not(feature = "network-prover"))]
-async fn current_prebid_requester_balance(
-    _config: &Config,
-    _clients: &ProcessClients,
-) -> Result<u128> {
-    bail!(
-        "fresh bidding requires the network-prover feature; this build may only recover an already signed bid"
-    )
-}
-
 fn ensure_non_monero_capacity(
     config: &Config,
     state: &crate::state::SolverState,
@@ -1720,11 +1682,12 @@ fn ensure_non_monero_capacity(
     bond_bps: u32,
     capacity: BidCapacity,
 ) -> Result<()> {
+    let max_fee_per_gas_wei = config.ethereum.max_fee_per_gas_wei()?;
     let bid_gas = U256::from(config.ethereum.bid_gas_limit)
-        .checked_mul(U256::from(config.ethereum.max_fee_per_gas_wei))
+        .checked_mul(U256::from(max_fee_per_gas_wei))
         .context("bid gas reservation overflow")?;
     let settlement_gas = U256::from(config.ethereum.settle_gas_limit)
-        .checked_mul(U256::from(config.ethereum.max_fee_per_gas_wei))
+        .checked_mul(U256::from(max_fee_per_gas_wei))
         .context("settlement gas reservation overflow")?;
     let mut required_eth = capacity
         .current_bond
@@ -2013,7 +1976,8 @@ async fn revalidate_award_anchor(
     Ok(confirmation)
 }
 
-pub(crate) fn ensure_before_settlement_deadline(
+#[doc(hidden)]
+pub fn ensure_before_settlement_deadline(
     deadline: alloy::primitives::U256,
     now: u64,
     action: &str,

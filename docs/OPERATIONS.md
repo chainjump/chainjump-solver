@@ -361,8 +361,9 @@ The slow read never holds the state mutex. A process-local Ethereum async gate t
 the balance and revalidates aggregate admission, requiring it to cover three configured maximum
 request costs for the new bid and every existing swap which can still need a proof, plus
 `proof.requester_balance_cushion_prove`. The cushion must be at
-least one additional `proof.maximum_total_cost_prove` request. The price cap is configured as whole
-`proof.maximum_price_per_billion_pgu_prove`; internal SP1 base units are not operator inputs. No
+least one additional `proof.maximum_total_cost_prove` request. The price cap is configured as an
+exact nominal decimal in `proof.maximum_price_per_billion_pgu_prove`; internal SP1 base units are
+not operator inputs. No
 cached readiness result can authorize exposure. The irreversible request signs the exact base fee
 and per-PGU cap which passed the total-cost check instead of allowing the SDK to refresh either
 value. These are

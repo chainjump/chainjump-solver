@@ -1,72 +1,285 @@
-# Every ETH, XMR, and PROVE amount is a quoted exact nominal-token decimal.
+# Copy this file to config/solver.toml and replace every example value before use.
+# Unknown parameters are rejected so misspellings cannot silently weaken policy.
+# Relative paths are resolved from the solver process's working directory, not
+# from the directory containing this file.
+#
+# Every ETH, XMR, and PROVE amount is a quoted, exact nominal-token decimal.
 # Base-unit integers and unquoted TOML numeric values are intentionally rejected.
+# ETH and PROVE support at most 18 fractional digits; XMR supports at most 12.
+
 [ethereum]
-# Every listed endpoint must provide private, MEV-protected eth_sendRawTransaction
+# Primary Ethereum mainnet JSON-RPC endpoint. It supplies integrity-critical
+# reads and receives every signed raw transaction. A remote URL must use HTTPS,
+# and the operator must verify private, MEV-protected eth_sendRawTransaction
 # submission with no public-mempool fallback, including exact-byte retries.
 rpc_url = "https://ethereum.example.invalid"
+
+# One or more independent Ethereum RPCs used to cross-check the primary. Every
+# URL must have a distinct host, must agree on critical reads, receives the same
+# raw transactions, and requires the same private-submission guarantee.
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
+
+# Largest permitted difference between the highest and lowest provider tip,
+# in Ethereum blocks. A larger spread stops trusted reads and new work. Allowed
+# range: 1..=4; agreement is checked at the lowest common height.
 maximum_provider_block_skew = 2
+
+# Nonzero Ethereum mainnet address of the reviewed Chainjump settlement
+# deployment. Durable state is bound to this address and the derived signer.
 contract_address = "0x1111111111111111111111111111111111111111"
+
+# Keccak-256 of the deployed runtime bytecode, including constructor
+# immutables. Each provider must return code with this hash at startup; use the
+# independently reviewed deployment hash, not a source-build artifact hash.
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
+
+# File containing the dedicated Ethereum signer's private key on one line.
+# Secret paths may not be symlinks; files must be regular and inaccessible to
+# group/others (for example, mode 0600 on Unix). Do not use this signer outside
+# the solver.
 signer_key_file = "state/ethereum.key"
+
+# Canonical depth required for Ethereum events and transaction receipts. The
+# inclusion block counts as confirmation one, so 3 also requires two successor
+# blocks. Minimum: 3. Raising this also raises the required timing budgets.
 confirmations = 3
+
+# Gas limit placed on each bid transaction. It is also reserved in balance and
+# profitability checks. Minimum: 150000; set from measured deployment gas with
+# enough headroom, because an out-of-gas bid can consume gas without committing.
 bid_gas_limit = 300000
+
+# Gas limit placed on each settlement transaction and reserved for every
+# outstanding swap. Minimum: 500000; set from measured worst-case settlement
+# gas with conservative headroom.
 settle_gas_limit = 500000
+
+# EIP-1559 maximum total fee per gas, expressed as exact ETH per gas (this
+# example is 10 gwei). New signing stops if this cannot cover the greatest
+# provider-observed base fee plus the configured priority fee.
 max_fee_per_gas_eth = "0.00000001"
+
+# EIP-1559 validator tip, expressed as exact ETH per gas (this example is
+# 0.1 gwei). It must not exceed max_fee_per_gas_eth.
 max_priority_fee_per_gas_eth = "0.0000000001"
+
+# Maximum seconds allowed to obtain the configured canonical receipt depth for
+# an EVM transaction. A timeout enters exact-transaction recovery; it does not
+# authorize replacement or abandonment. Minimum: max(30, confirmations * 12).
 receipt_timeout_seconds = 120
+
+# First block that can contain IntentCreated logs for this exact deployment,
+# normally its deployment block. It is the lower bound for provider-agreed log
+# scans. Must be nonzero.
 deployment_block = 1
 
 [monero]
+# Sole trusted Monero mainnet daemon for blocks, transactions, hashes, height,
+# and difficulty. It must be fully synchronized. Remote URLs require HTTPS;
+# unencrypted HTTP is accepted only on loopback.
 daemon_url = "https://monero-trusted.example.invalid"
+
+# At least two untrusted, propagation-only Monero daemons. They receive only
+# exact bytes of an already-relayed payment and provide admission-time height
+# sanity checks, never trusted chain data. URLs must use HTTPS and all daemon
+# hosts (including daemon_url) must be distinct.
 rebroadcast_daemon_urls = [
   "https://monero-relay-a.example.invalid",
   "https://monero-relay-b.example.invalid",
 ]
+
+# Maximum absolute tip-height difference allowed between each relay daemon and
+# the trusted daemon during fresh-bid admission. A missing or divergent relay
+# blocks new bids but does not stop recovery. Allowed range: 1..=3 blocks.
 maximum_tip_skew_blocks = 3
+
+# URL of the official monero-wallet-rpc serving the funded mainnet wallet. It
+# must use a loopback host; the solver spends only account zero and validates
+# that the wallet height matches daemon_url before admitting a bid.
 wallet_rpc_url = "http://127.0.0.1:18083"
+
+# Username supplied in response to the wallet RPC's HTTP authentication
+# challenge. Authentication is mandatory; the nonempty ASCII username may not
+# contain a colon or control characters.
 wallet_rpc_username = "chainjump"
+
+# One-line wallet RPC password file. It follows the same regular-file,
+# no-symlink, owner-only rules as signer_key_file; credentials must not be
+# embedded in wallet_rpc_url.
 wallet_rpc_password_file = "state/wallet-rpc.password"
+
+# Fee-priority enum passed directly to monero-wallet-rpc when constructing the
+# unrelayed payment: 0=default, 1=unimportant, 2=normal, 3=elevated,
+# 4=priority. Thus 1 selects Monero's lowest explicit fee-priority tier; this
+# controls transaction fee selection, not the solver's internal work ordering.
 transfer_priority = 1
+
+# Positive XMR reserved on top of every proposed payment for its transaction
+# fee. The wallet must have payment + reserve unlocked, the full reserve is
+# charged in profitability checks, and construction fails if the actual fee
+# exceeds it.
 fee_reserve_xmr = "0.0001"
+
+# Seconds between trusted wallet/daemon checks while waiting for payment
+# inclusion. This affects observation latency, not Monero block production.
+# Allowed range: 1..=60.
 payment_poll_seconds = 15
 
 [pricing]
+# Seconds between autonomous intent-discovery iterations and the lifetime of a
+# cached healthy exchange snapshot. Worker retries use the same interval.
+# Allowed range: 1..=60.
 poll_seconds = 5
+
+# Per-request HTTP timeout for the fixed KuCoin and Kraken ticker/candle
+# sources. Any failed or timed-out source blocks new bids, not recovery.
+# Allowed range: 1..=30 seconds.
 request_timeout_seconds = 10
+
+# Positive exact multiplier applied to the weighted executable ETH/XMR rate.
+# It must be <= 1. The bid formula is floor-to-piconero(principal * rate *
+# multiplier) minus bid_fixed_subtraction_xmr.
 bid_price_multiplier = "0.99"
+
+# Positive exact XMR amount subtracted after applying the price multiplier.
+# An opportunity is rejected if the discounted amount does not exceed this
+# subtraction.
 bid_fixed_subtraction_xmr = "0.003"
 
 [policy]
-# Each admitted bid first reserves the exact mature wallet inputs selected for
-# its unrelayed payment. Raise only after funding enough independent outputs.
+# Maximum number of fresh swaps admitted at once. Existing commitments always
+# retain recovery workers if this is later lowered. Allowed range: 1..=16; the
+# value also scales serialized EVM timing reserves. Fund enough independently
+# mature wallet outputs for the selected concurrency.
 maximum_concurrent_swaps = 4
+
+# Positive per-bid cap on the exact XMR payment amount. This is independent of
+# the ETH bond cap and aggregate wallet-input availability.
 maximum_xmr = "5"
+
+# Positive per-bid cap on the solver bond required by the live contract,
+# expressed in ETH. A swap is rejected if its computed bond exceeds this cap.
 maximum_bond_eth = "0.1"
+
+# Minimum ETH profit retained when deriving the maximum economic XMR bid.
+# Along with the estimated costs and the XMR fee reserve, it is subtracted from
+# the intent's ETH principal before the affordable payment is calculated.
 minimum_profit_eth = "0.01"
+
+# Conservative ETH valuation of one proof, used in bid profitability policy.
+# This is an accounting estimate, not the SP1 payment cap; PROVE-denominated
+# request limits are configured in [proof].
 estimated_proof_cost_eth = "0.01"
+
+# Conservative ETH valuation of bid plus settlement execution, used in bid
+# profitability policy. It must cover (bid_gas_limit + settle_gas_limit) times
+# max_fee_per_gas_eth.
 estimated_evm_cost_eth = "0.008"
+
+# Maximum number of blocks by which an intent's minimum Monero payment height
+# may trail the next block after the trusted tip. It may not exceed that next
+# height; 0 accepts only the next height.
 maximum_min_height_lag_blocks = 20
+
+# Smallest accepted interval from auction close to settlement deadline. It
+# must fit the live contract's bounds and cover award finality, payment
+# propagation, proof latency, serialized EVM submissions, and the safety
+# margin. The example selects 7200 seconds even though its derived minimum is
+# 3420 seconds.
 minimum_settlement_window_seconds = 7200
+
+# Maximum accepted intent RandomX difficulty as an integer multiple of the
+# trusted daemon's current network difficulty. Must be nonzero; the separate
+# qualification-probability check can reject a value below this ceiling.
 maximum_difficulty_multiplier = 4
+
+# Minimum modeled probability of finding a qualifying honest-chain block in
+# the usable block/time budget, in parts per million. 999000 means 99.9%.
+# Allowed range: 999000..=1000000.
 minimum_qualification_probability_ppm = 999000
+
+# Admission-time budget, in seconds, from confirmed XMR payment through local
+# proof verification. It must cover all three possible proof request windows
+# plus at least 60 seconds of local work; 3 * 600 + 60 = 1860 here.
 proof_latency_seconds = 1860
+
+# Worst-case seconds reserved for signing, private broadcast, and canonical
+# confirmation of each serialized EVM transaction. It must cover both
+# receipt_timeout_seconds and confirmations * 12, and is multiplied by
+# maximum_concurrent_swaps in the settlement reserve.
 evm_submission_seconds = 120
+
+# Shared admission-time slack for short serialized wallet/prover calls and
+# other timing variance. It must reserve at least one 120-second Monero target
+# block interval.
 timing_safety_margin_seconds = 600
+
+# Minimum provider-agreed EVM seconds that must remain before the settlement
+# deadline both when preparing XMR and when starting its first relay. Once a
+# relay may have occurred, recovery continues to the real protocol deadline.
+# Must be nonzero and fit after award receipt time in the minimum window.
 minimum_seconds_before_payment = 600
 
 [proof]
+# Path to the reviewed Chainjump guest ELF submitted to SP1. The solver checks
+# its SHA-256 against the release-pinned digest before use; a rebuilt or
+# modified ELF is rejected even if it is otherwise valid.
 elf_path = "../chainjump/artifacts/chainjump-program"
+
+# One-line private key for the dedicated SP1 network requester. It follows the
+# same secret-file rules as signer_key_file. Fund its derived address with
+# PROVE and never use its nonce from another process.
 requester_key_file = "state/prover.key"
+
+# Succinct SP1 mainnet RPC endpoint used for quotes, paid requests, history,
+# status, and artifacts. Remote endpoints must use HTTPS and may not embed
+# credentials.
 network_rpc_url = "https://rpc.mainnet.succinct.xyz"
+
+# Lifetime in seconds encoded into each signed paid proof request. It is a
+# proof-attempt deadline, not merely an HTTP timeout. Minimum: 60. At most
+# three attempts are allowed, and their full windows must fit in
+# policy.proof_latency_seconds with 60 seconds left for local work.
 request_timeout_seconds = 600
+
+# Seconds after a proof request is created during which an unassigned
+# `Requested` auction is still considered capable of producing a timely
+# proof. Allowed minimum: 60; it may not exceed request_timeout_seconds.
 auction_timeout_seconds = 180
+
+# Minimum auction duration encoded in every signed SP1 proof request. It must
+# be positive and no greater than auction_timeout_seconds.
 minimum_auction_period_seconds = 15
+
+# Greatest accepted age, in seconds, of the SP1 network's market-price quote
+# when authorizing a paid request. Allowed range: 1..=600.
 maximum_market_price_age_seconds = 120
+
+# Maximum exact PROVE price per 1,000,000,000 prover gas units (PGU). It is
+# converted to the per-PGU cap signed into each request and must be nonzero,
+# align with the network tick, and resolve to an integer PROVE base unit per
+# PGU (effective precision: 9 decimals in this per-billion setting).
 maximum_price_per_billion_pgu_prove = "1"
+
+# Hard maximum PROVE cost of one request, including the quoted base fee and
+# the fixed 8-billion-PGU limit at the configured price cap. Must be positive;
+# a request is refused if its worst-case cost exceeds this value.
 maximum_total_cost_prove = "10"
+
+# Extra requester balance that admission leaves above all worst-case proof
+# reservations. It is not allocated to new swaps and must be at least one
+# maximum_total_cost_prove request.
 requester_balance_cushion_prove = "10"
 
 [storage]
+# Atomically replaced durable JSON state. It contains recovery-critical and
+# sensitive payment metadata, and is bound to Ethereum mainnet, the configured
+# contract, and the derived signer. The sibling <filename>.artifacts directory
+# stores managed witnesses/proofs. The path must name a file.
 state_file = "state/solver-state.json"
+
+# Fresh-bid admission threshold for regular files in the managed artifact
+# directory, in whole mebibytes (1 MiB = 1,048,576 bytes). Usage at or above
+# the threshold blocks new bids but never interrupts committed recovery or
+# deletes unknown files. Must be nonzero.
 maximum_artifact_storage_mib = 1024

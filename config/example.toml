@@ -33,10 +33,11 @@ contract_address = "0x1111111111111111111111111111111111111111"
 # independently reviewed deployment hash, not a source-build artifact hash.
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
 
-# File containing the dedicated Ethereum signer's private key on one line.
-# Secret paths may not be symlinks; files must be regular and inaccessible to
-# group/others (for example, mode 0600 on Unix). Do not use this signer outside
-# the solver.
+# File containing the dedicated Ethereum signer's 32-byte secp256k1 private key
+# as exactly 64 hexadecimal digits, optionally prefixed by 0x, on one line. It
+# is raw key text, not JSON, a mnemonic, or KEY=value syntax. Secret paths may
+# not be symlinks; files must be regular and inaccessible to group/others (for
+# example, mode 0600 on Unix). Do not use this signer outside the solver.
 signer_key_file = "state/ethereum.key"
 
 # Canonical depth required for Ethereum events and transaction receipts. The
@@ -110,9 +111,9 @@ wallet_rpc_password_file = "state/wallet-rpc.password"
 
 # Fee-priority enum passed directly to monero-wallet-rpc when constructing the
 # unrelayed payment: 0=default, 1=unimportant, 2=normal, 3=elevated,
-# 4=priority. Thus 1 selects Monero's lowest explicit fee-priority tier; this
-# controls transaction fee selection, not the solver's internal work ordering.
-transfer_priority = 1
+# 4=priority. Thus 2 selects Monero's normal fee-priority tier; this controls
+# transaction fee selection, not the solver's internal work ordering.
+transfer_priority = 2
 
 # Positive XMR reserved on top of every proposed payment for its transaction
 # fee. The wallet must have payment + reserve unlocked, the full reserve is

@@ -60,14 +60,15 @@ bid_gas_limit = 300000
 # gas with conservative headroom.
 settle_gas_limit = 500000
 
-# EIP-1559 maximum total fee per gas, expressed as exact ETH per gas (this
-# example is 10 gwei). New signing stops if this cannot cover the greatest
-# provider-observed base fee plus the configured priority fee.
-max_fee_per_gas_eth = "0.00000001"
+# EIP-1559 maximum total fee per gas, expressed as exact gwei. Up to nine
+# fractional digits are accepted so the value always resolves to whole wei.
+# New signing stops if this cannot cover the greatest provider-observed base
+# fee plus the configured priority fee.
+max_fee_per_gas_gwei = "10"
 
-# EIP-1559 validator tip, expressed as exact ETH per gas (this example is
-# 0.1 gwei). It must not exceed max_fee_per_gas_eth.
-max_priority_fee_per_gas_eth = "0.0000000001"
+# EIP-1559 validator tip, also expressed as exact gwei. This example is 0.1
+# gwei, or 100000000 wei. It must not exceed max_fee_per_gas_gwei.
+max_priority_fee_per_gas_gwei = "0.1"
 
 # Maximum seconds allowed to obtain the configured canonical receipt depth for
 # an EVM transaction. A timeout enters exact-transaction recovery; it does not
@@ -179,7 +180,7 @@ estimated_proof_cost_eth = "0.01"
 
 # Conservative ETH valuation of bid plus settlement execution, used in bid
 # profitability policy. It must cover (bid_gas_limit + settle_gas_limit) times
-# max_fee_per_gas_eth.
+# max_fee_per_gas_gwei after converting the gas price to ETH.
 estimated_evm_cost_eth = "0.008"
 
 # Maximum number of blocks by which an intent's minimum Monero payment height

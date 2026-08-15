@@ -129,14 +129,15 @@ principal `P` ETH, multiplier `M`, and fixed subtraction `S` XMR, the bid is
 `pricing.bid_price_multiplier = "0.99"` and `pricing.bid_fixed_subtraction_xmr = "0.003"`.
 Both are strings so parsing remains exact and no floating-point value enters bid arithmetic.
 
-Every token-valued configuration parameter is likewise a quoted canonical decimal in the nominal
-token, never a base-unit integer. ETH settings use names such as `max_fee_per_gas_eth`,
-`maximum_bond_eth`, and `minimum_profit_eth`; the example 10 gwei gas cap is therefore written as
-`max_fee_per_gas_eth = "0.00000001"`. XMR and PROVE settings follow the same rule. Leading zeros,
-trailing fractional zeros, excess precision, signs, exponents, and unquoted TOML numbers are
-rejected so conversion to wei, piconero, or SP1 base units is exact.
-Existing configurations must be edited to this schema; there are no legacy aliases or automatic
-unit migration because interpreting an old integer under a nominal-token key would be unsafe.
+Every currency-valued configuration parameter is likewise a quoted canonical decimal in the unit
+named by its key, never a base-unit integer. Gas settings use gwei, so the example writes
+`max_fee_per_gas_gwei = "10"` and `max_priority_fee_per_gas_gwei = "0.1"`; up to nine fractional
+gwei digits resolve exactly to whole wei. Other ETH settings use names such as `maximum_bond_eth`
+and `minimum_profit_eth`, while XMR and PROVE settings follow the same unit-naming rule. Leading
+zeros, trailing fractional zeros, excess precision, signs, exponents, and unquoted TOML numbers are
+rejected so conversion to wei, piconero, or SP1 base units is exact. Existing configurations must
+rename the removed `max_fee_per_gas_eth` and `max_priority_fee_per_gas_eth` keys and convert their
+values to gwei; there are no legacy aliases or automatic unit migration.
 
 Each executable price must be within 10% of its one-hour TWAP, defined as the equal-time average of
 OHLC4 over exactly 60 completed one-minute candles. Each provider-local ETH/XMR ratio must also be

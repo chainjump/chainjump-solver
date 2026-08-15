@@ -69,10 +69,10 @@ pub struct EthereumConfig {
     pub confirmations: u64,
     pub bid_gas_limit: u64,
     pub settle_gas_limit: u64,
-    /// Exact nominal ETH paid per unit of gas.
-    pub max_fee_per_gas_eth: String,
-    /// Exact nominal ETH priority fee paid per unit of gas.
-    pub max_priority_fee_per_gas_eth: String,
+    /// Exact gwei paid per unit of gas.
+    pub max_fee_per_gas_gwei: String,
+    /// Exact gwei priority fee paid per unit of gas.
+    pub max_priority_fee_per_gas_gwei: String,
     pub receipt_timeout_seconds: u64,
     /// First block which can contain an `IntentCreated` event for this exact
     /// deployment. The autonomous runner scans forward from here.
@@ -633,12 +633,12 @@ impl Config {
 
 impl EthereumConfig {
     pub fn max_fee_per_gas_wei(&self) -> Result<u128> {
-        parse_eth_amount(&self.max_fee_per_gas_eth, "maximum fee per gas")
+        parse_gwei_amount(&self.max_fee_per_gas_gwei, "maximum fee per gas")
     }
 
     pub fn max_priority_fee_per_gas_wei(&self) -> Result<u128> {
-        parse_eth_amount(
-            &self.max_priority_fee_per_gas_eth,
+        parse_gwei_amount(
+            &self.max_priority_fee_per_gas_gwei,
             "maximum priority fee per gas",
         )
     }
@@ -730,6 +730,11 @@ fn parse_decimal_base_units(value: &str, decimal_places: u32, description: &str)
 /// Parse a canonical operator-facing ETH amount without floating point.
 pub fn parse_eth_amount(value: &str, description: &str) -> Result<u128> {
     parse_decimal_base_units(value, 18, description)
+}
+
+/// Parse an exact operator-facing gwei amount into whole wei.
+fn parse_gwei_amount(value: &str, description: &str) -> Result<u128> {
+    parse_decimal_base_units(value, 9, description)
 }
 
 /// Parse a canonical operator-facing PROVE amount without floating point.
@@ -887,8 +892,8 @@ fn is_prefixed_address(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, MAXIMUM_CONCURRENT_SWAPS, format_xmr, parse_eth_amount, parse_prove_amount,
-        parse_xmr_amount, read_secret_file,
+        Config, MAXIMUM_CONCURRENT_SWAPS, format_xmr, parse_eth_amount, parse_gwei_amount,
+        parse_prove_amount, parse_xmr_amount, read_secret_file,
     };
     use crate::{ETHEREUM_BLOCK_SECONDS, MONERO_BLOCK_SECONDS};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
@@ -912,12 +917,17 @@ mod tests {
     }
 
     #[test]
-    fn removed_legacy_complexity_is_not_silently_accepted() {
+    fn removed_config_keys_are_not_silently_accepted() {
         let example = include_str!("../config/example.toml");
         for (section, legacy_setting) in [
             ("[ethereum]", "expected_block_seconds = 12"),
             ("[ethereum]", "max_fee_per_gas_wei = 10000000000"),
             ("[ethereum]", "max_priority_fee_per_gas_wei = 100000000"),
+            ("[ethereum]", "max_fee_per_gas_eth = \"0.00000001\""),
+            (
+                "[ethereum]",
+                "max_priority_fee_per_gas_eth = \"0.0000000001\"",
+            ),
             ("[monero]", "minimum_daemon_responses = 2"),
             ("[monero]", "subaddress_indices = []"),
             ("[monero]", "expected_block_seconds = 120"),
@@ -1222,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn token_values_use_exact_nominal_operator_units() {
+    fn currency_values_use_exact_operator_units() {
         let config = valid_config();
         assert_eq!(
             config.ethereum.max_fee_per_gas_wei().unwrap(),
@@ -1232,6 +1242,8 @@ mod tests {
             config.ethereum.max_priority_fee_per_gas_wei().unwrap(),
             100_000_000
         );
+        assert_eq!(parse_gwei_amount("0.000000001", "gas fee").unwrap(), 1);
+        assert!(parse_gwei_amount("0.0000000001", "gas fee").is_err());
         assert_eq!(
             config.policy.maximum_bond_wei().unwrap(),
             100_000_000_000_000_000
@@ -1301,16 +1313,13 @@ mod tests {
     }
 
     #[test]
-    fn nominal_token_configuration_requires_quoted_canonical_decimals() {
+    fn currency_configuration_requires_quoted_canonical_decimals() {
         let example = include_str!("../config/example.toml");
         for (quoted, numeric) in [
+            ("max_fee_per_gas_gwei = \"10\"", "max_fee_per_gas_gwei = 10"),
             (
-                "max_fee_per_gas_eth = \"0.00000001\"",
-                "max_fee_per_gas_eth = 0.00000001",
-            ),
-            (
-                "max_priority_fee_per_gas_eth = \"0.0000000001\"",
-                "max_priority_fee_per_gas_eth = 0.0000000001",
+                "max_priority_fee_per_gas_gwei = \"0.1\"",
+                "max_priority_fee_per_gas_gwei = 0.1",
             ),
             ("maximum_xmr = \"5\"", "maximum_xmr = 5"),
             ("maximum_bond_eth = \"0.1\"", "maximum_bond_eth = 0.1"),

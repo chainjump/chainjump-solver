@@ -40,9 +40,14 @@ contract_code_keccak = "0x111111111111111111111111111111111111111111111111111111
 # example, mode 0600 on Unix). Do not use this signer outside the solver.
 signer_key_file = "state/ethereum.key"
 
-# Canonical depth required for Ethereum events and transaction receipts. The
-# inclusion block counts as confirmation one, so 3 also requires two successor
-# blocks. Minimum: 3. Raising this also raises the required timing budgets.
+# Canonical depth required for solver-sent bid/settlement receipts and for
+# post-auction, deadline, and terminal-event anchors. It does not delay
+# IntentCreated discovery: intents are scanned through the provider-agreed
+# common tip, and bid signing waits for exactly one canonical successor to the
+# creation block regardless of this value. Within intent discovery, this value
+# only adds padding to the rescan lookback. The inclusion block counts as
+# confirmation one, so 3 also requires two successors. Minimum: 3; raising it
+# also raises the required timing budgets.
 confirmations = 3
 
 # Gas limit placed on each bid transaction. It is also reserved in balance and

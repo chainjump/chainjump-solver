@@ -118,9 +118,10 @@ method/status/size/timing metadata, quotes and checked arithmetic, monetary amou
 transaction identifiers, serialized-operation queue time, retry decisions, and the complete SP1
 request/candidate lifecycle. Ethereum and Monero failures include the server-supplied JSON-RPC
 error message and optional error data, with complete HTTP(S) locators redacted. Non-success HTTP
-and JSON-decoding failures include the first 16 KiB of the response body, its complete byte count,
-and an explicit truncation marker. A panic produces a structured event with its source location,
-thread, message, and forced backtrace before the normal Rust panic report.
+and JSON-decoding failures include the complete accepted response body, up to the existing 32 MiB
+RPC response limit; invalid UTF-8 is represented as complete hexadecimal bytes. A panic produces a
+structured event with its source location, thread, message, and forced backtrace before the normal
+Rust panic report.
 
 Logging never authorizes recovery and is not a substitute for the state file. Events intentionally
 omit secret-file contents, credentials, authorization headers, raw or signed EVM/Monero

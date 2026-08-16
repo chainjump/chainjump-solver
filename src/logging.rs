@@ -106,6 +106,20 @@ pub fn redact_text(value: &str) -> String {
     redacted
 }
 
+/// Preserve an entire accepted RPC response as diagnostic text. JSON and
+/// ordinary HTTP errors are UTF-8; malformed binary responses are rendered as
+/// complete hexadecimal bytes instead of being lossily decoded.
+pub(crate) fn render_rpc_response_body(body: &[u8]) -> String {
+    match std::str::from_utf8(body) {
+        Ok(text) => text.to_owned(),
+        Err(error) => format!(
+            "[non-UTF-8 RPC response; first invalid byte at offset {}] 0x{}",
+            error.valid_up_to(),
+            hex::encode(body)
+        ),
+    }
+}
+
 fn ensure_distinct_operational_path(config: &Config, config_path: &Path) -> Result<()> {
     let Some(log_path) = config.logging.file.as_deref() else {
         return Ok(());
@@ -383,7 +397,9 @@ fn parent_directory(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_distinct_operational_path, open_log_file, render_error};
+    use super::{
+        ensure_distinct_operational_path, open_log_file, render_error, render_rpc_response_body,
+    };
     use crate::{
         Config,
         config::{LogFormat, LogLevel, LoggingConfig},
@@ -460,5 +476,17 @@ mod tests {
             rendered,
             "request failed: provider [redacted URL] failed; fallback [redacted URL]"
         );
+    }
+
+    #[test]
+    fn rpc_response_body_preserves_every_utf8_and_binary_byte() {
+        let long_text = format!("{}tail-after-16-kib", "diagnostic context ".repeat(1_024));
+        assert!(long_text.len() > 16 * 1_024);
+        assert_eq!(render_rpc_response_body(long_text.as_bytes()), long_text);
+
+        let binary = [b'o', b'k', 0xff, 0x00, 0x80];
+        let rendered = render_rpc_response_body(&binary);
+        assert!(rendered.contains("first invalid byte at offset 2"));
+        assert!(rendered.ends_with("0x6f6bff0080"));
     }
 }

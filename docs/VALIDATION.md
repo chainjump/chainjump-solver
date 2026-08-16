@@ -10,12 +10,12 @@ On 2026-08-15, the solver simplification and the subsequent restart, concurrency
 proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
 cache was preserved. The current results are:
 
-- `cargo test --locked -p chainjump-solver`: 165 core library tests and one public-values
+- `cargo test --locked -p chainjump-solver`: 166 core library tests and one public-values
   integration test passed. This package has no `sp1-sdk`, SP1 prover, or SP1 JIT dependency.
 - `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests, one CLI
   test, and one process-level logging integration test passed. Together the split packages contain
-  195 tests.
-- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 195 tests passed again
+  196 tests.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 196 tests passed again
   serially across the exact production composition.
 - `cargo check --locked --workspace --all-targets` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
@@ -43,16 +43,18 @@ and trace selections, mandatory output, and separation from state/key/password/E
 tests cover owner-only creation, append behavior, rejection of public and symlinked files, resolved
 config-path and hard-link aliases, and URL redaction in rendered error chains. A real
 solver subprocess test verifies parseable JSON metadata and `0600` direct-file output for both
-startup and failure events. The serial 195-test workspace matrix, locked workspace check, clippy
+startup and failure events. The serial 196-test workspace matrix, locked workspace check, clippy
 with warnings denied, formatting, `git diff --check`, example `check-config`, and both binary builds
 passed without an Ethereum/Monero write or SP1 request.
 
 On 2026-08-16, RPC failure diagnostics were restored after the initial logging pass had replaced
 server text with byte counts. Ethereum and Monero now preserve JSON-RPC error messages and optional
 error data except for complete HTTP(S) locators, while non-success HTTP and malformed JSON responses
-retain a 16 KiB body preview with explicit truncation. Four loopback-server regressions exercise
-Ethereum and Monero JSON-RPC errors and HTTP failure bodies. The serial 195-test workspace matrix
-and workspace clippy with warnings denied passed.
+retain their complete accepted body under the existing 32 MiB response limit; invalid UTF-8 is
+encoded as complete hexadecimal bytes. Four loopback-server regressions exercise Ethereum and
+Monero JSON-RPC errors and HTTP bodies longer than 16 KiB, and a separate renderer regression covers
+exact non-UTF-8 preservation. The serial 196-test workspace matrix and workspace clippy with
+warnings denied passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

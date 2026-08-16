@@ -89,9 +89,9 @@ Therefore the fresh-proof/measurement gate is open.
   process. Confirm logs are never used as recovery state and that configured secrets, raw/signed
   transactions, key images, witness/proof contents, signed proof requests, artifact URLs, RPC
   request bodies, successful RPC response bodies, and full RPC URLs are absent from collected
-  fixtures. Separately confirm that JSON-RPC error messages/data and bounded HTTP/malformed-response
-  body previews are present in failure fixtures; treat those server-controlled fields as capable of
-  echoing sensitive request material.
+  fixtures. Separately confirm that JSON-RPC error messages/data and complete accepted
+  HTTP/malformed-response bodies are present in failure fixtures, including content beyond 16 KiB;
+  treat those server-controlled fields as capable of echoing sensitive request material.
 - Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
   strict 10% component-price and provider-ratio TWAP boundaries, the exact 2% cross-provider ratio

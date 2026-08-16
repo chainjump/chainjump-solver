@@ -18,7 +18,6 @@ use zeroize::Zeroizing;
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RPC_DIAGNOSTIC_BODY_BYTES: usize = 16 * 1024;
 
 /// Optional HTTP Basic/Digest credentials. Passwords are zeroized on drop.
 #[derive(Clone)]
@@ -165,7 +164,7 @@ impl HttpJsonClient {
             "received bounded Monero RPC response"
         );
         if !status.is_success() {
-            let response_body = bounded_body(&bytes);
+            let response_body = crate::logging::render_rpc_response_body(&bytes);
             tracing::debug!(
                 event = "monero_rpc_http_error",
                 rpc.operation = operation,
@@ -180,7 +179,7 @@ impl HttpJsonClient {
         match serde_json::from_slice(&bytes) {
             Ok(value) => Ok(value),
             Err(error) => {
-                let response_body = bounded_body(&bytes);
+                let response_body = crate::logging::render_rpc_response_body(&bytes);
                 tracing::debug!(
                     event = "monero_rpc_json_decode_failed",
                     rpc.operation = operation,
@@ -1105,19 +1104,6 @@ fn is_hex_blob(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn bounded_body(body: &[u8]) -> String {
-    let mut rendered =
-        String::from_utf8_lossy(&body[..body.len().min(MAX_RPC_DIAGNOSTIC_BODY_BYTES)])
-            .into_owned();
-    if body.len() > MAX_RPC_DIAGNOSTIC_BODY_BYTES {
-        rendered.push_str(&format!(
-            "… [truncated after {MAX_RPC_DIAGNOSTIC_BODY_BYTES} of {} response bytes]",
-            body.len()
-        ));
-    }
-    rendered
-}
-
 #[cfg(test)]
 mod tests {
     use super::{HttpJsonClient, MoneroDaemon, MoneroWallet, TransferRequest, endpoint, is_hash};
@@ -1222,9 +1208,11 @@ mod tests {
 
     #[tokio::test]
     async fn http_error_preserves_response_body() {
-        let (url, server) = serve_once_with_status("503 Service Unavailable", |_| {
-            "wallet backend unavailable: database is locked".to_owned()
-        });
+        let response_tail = "wallet backend unavailable: database is locked";
+        let response_body = format!("{}{}", "diagnostic context ".repeat(1_024), response_tail);
+        assert!(response_body.len() > 16 * 1_024);
+        let (url, server) =
+            serve_once_with_status("503 Service Unavailable", move |_| response_body);
         let client = HttpJsonClient::new(url, None).unwrap();
         let error = client
             .endpoint::<Value, _>("get_info", &json!({}))
@@ -1232,8 +1220,8 @@ mod tests {
             .unwrap_err();
         let diagnostic = format!("{error:#}");
         assert!(diagnostic.contains("503 Service Unavailable"));
-        assert!(diagnostic.contains("wallet backend unavailable: database is locked"));
-        assert!(!diagnostic.contains("with 46 response bytes"));
+        assert!(diagnostic.contains(response_tail));
+        assert!(!diagnostic.contains("truncated"));
         server.join().unwrap();
     }
 

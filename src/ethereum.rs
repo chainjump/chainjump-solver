@@ -33,7 +33,6 @@ use crate::{
 };
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RPC_DIAGNOSTIC_BODY_BYTES: usize = 16 * 1024;
 
 sol! {
     interface IEthXmrIntentSwap {
@@ -353,7 +352,7 @@ impl EthereumRpc {
             "received bounded Ethereum RPC response"
         );
         if !status.is_success() {
-            let response_body = bounded_body(&bytes);
+            let response_body = crate::logging::render_rpc_response_body(&bytes);
             tracing::debug!(
                 event = "ethereum_rpc_http_error",
                 provider.index = self.index,
@@ -369,7 +368,7 @@ impl EthereumRpc {
         let envelope: RpcEnvelope<T> = match serde_json::from_slice(&bytes) {
             Ok(envelope) => envelope,
             Err(error) => {
-                let response_body = bounded_body(&bytes);
+                let response_body = crate::logging::render_rpc_response_body(&bytes);
                 tracing::debug!(
                     event = "ethereum_rpc_json_decode_failed",
                     provider.index = self.index,
@@ -2141,19 +2140,6 @@ fn decode_data(value: &str) -> Result<Vec<u8>> {
     hex::decode(digits).context("Ethereum data is malformed hex")
 }
 
-fn bounded_body(body: &[u8]) -> String {
-    let mut rendered =
-        String::from_utf8_lossy(&body[..body.len().min(MAX_RPC_DIAGNOSTIC_BODY_BYTES)])
-            .into_owned();
-    if body.len() > MAX_RPC_DIAGNOSTIC_BODY_BYTES {
-        rendered.push_str(&format!(
-            "… [truncated after {MAX_RPC_DIAGNOSTIC_BODY_BYTES} of {} response bytes]",
-            body.len()
-        ));
-    }
-    rendered
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2971,9 +2957,10 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_http_error_preserves_response_body() {
-        let (url, server) = serve_single_http("429 Too Many Requests", |_| {
-            "provider quota exhausted for the current billing interval".to_owned()
-        });
+        let response_tail = "provider quota exhausted for the current billing interval";
+        let response_body = format!("{}{}", "diagnostic context ".repeat(1_024), response_tail);
+        assert!(response_body.len() > 16 * 1_024);
+        let (url, server) = serve_single_http("429 Too Many Requests", move |_| response_body);
         let rpc = EthereumRpc::new(url, 0).unwrap();
         let error = rpc
             .request::<Value>("eth_blockNumber", json!([]))
@@ -2981,8 +2968,8 @@ mod tests {
             .unwrap_err();
         let diagnostic = format!("{error:#}");
         assert!(diagnostic.contains("429 Too Many Requests"));
-        assert!(diagnostic.contains("provider quota exhausted for the current billing interval"));
-        assert!(!diagnostic.contains("response bytes"));
+        assert!(diagnostic.contains(response_tail));
+        assert!(!diagnostic.contains("truncated"));
         server.join().unwrap();
     }
 

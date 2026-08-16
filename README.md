@@ -116,20 +116,25 @@ every event to `state/solver.log`. Debug is deliberately detailed during early d
 records per-swap phases and actions, state-save deltas, provider tips and selection, RPC
 method/status/size/timing metadata, quotes and checked arithmetic, monetary amounts, block and
 transaction identifiers, serialized-operation queue time, retry decisions, and the complete SP1
-request/candidate lifecycle. A panic produces a structured event with its source location, thread,
-message, and forced backtrace before the normal Rust panic report.
+request/candidate lifecycle. Ethereum and Monero failures include the server-supplied JSON-RPC
+error message and optional error data, with complete HTTP(S) locators redacted. Non-success HTTP
+and JSON-decoding failures include the first 16 KiB of the response body, its complete byte count,
+and an explicit truncation marker. A panic produces a structured event with its source location,
+thread, message, and forced backtrace before the normal Rust panic report.
 
 Logging never authorizes recovery and is not a substitute for the state file. Events intentionally
 omit secret-file contents, credentials, authorization headers, raw or signed EVM/Monero
 transactions, Monero key images and transaction secrets, recipient addresses, witness/proof
-contents, signed proof requests, artifact URLs, RPC bodies, and full RPC URLs. Logs still contain
-sensitive operational metadata such as balances, amounts, public identities, txids, request IDs,
-deadlines, provider hosts, and filesystem paths. Protect stderr/journal access accordingly. A direct
-log file is created mode `0600` on Unix and an existing public, symlinked, or non-regular target is
-rejected. Its directory must already exist. File output is synchronous and append-mode; the solver
-does not rotate or delete it. Prefer service-manager journal rotation, or restart a drained solver
-when rotating the direct file so its open handle is replaced. Monitor both log and state/artifact
-filesystem capacity. See [docs/OPERATIONS.md](docs/OPERATIONS.md) before collecting incident data.
+contents, signed proof requests, artifact URLs, RPC request bodies, successful RPC response bodies,
+and full RPC URLs. Failure response text is server-controlled and can echo otherwise omitted request
+material, so logs must be treated as potentially containing sensitive transaction diagnostics in
+addition to balances, amounts, public identities, txids, request IDs, deadlines, provider hosts,
+and filesystem paths. Protect stderr/journal access accordingly. A direct log file is created mode
+`0600` on Unix and an existing public, symlinked, or non-regular target is rejected. Its directory
+must already exist. File output is synchronous and append-mode; the solver does not rotate or delete
+it. Prefer service-manager journal rotation, or restart a drained solver when rotating the direct
+file so its open handle is replaced. Monitor both log and state/artifact filesystem capacity. See
+[docs/OPERATIONS.md](docs/OPERATIONS.md) before collecting incident data.
 
 `contract_code_keccak` is the Keccak-256 of the actual deployed runtime, including constructor
 immutables. Obtain it independently from the reviewed deployment record. A source-build hash is

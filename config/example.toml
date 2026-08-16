@@ -13,10 +13,16 @@
 # deployment default: it records funds-relevant decisions, durable phase and
 # recovery changes, provider selection, RPC method/result metadata, polling,
 # retries, amounts, block/transaction identifiers, and proof-request progress.
-# Trace is reserved for still noisier diagnostics added in the future. Neither
-# level logs private keys, passwords, authentication headers, signed/raw EVM or
-# Monero transactions, Monero key images or transaction secrets, witness/proof
-# contents, proof resource URLs, RPC request/response bodies, or full RPC URLs.
+# Trace is reserved for still noisier diagnostics added in the future. RPC
+# failures retain the server-supplied JSON-RPC error message and optional error
+# data, except that complete HTTP(S) locators are redacted as described below.
+# Non-success HTTP responses and JSON decoding failures retain the first 16 KiB
+# of the response body, with the full byte count and an explicit truncation
+# marker. Request bodies and successful response bodies are not logged. Private
+# keys, passwords, authentication headers, proof resource URLs, and full RPC
+# URLs are also omitted. Because a server-controlled error can echo request
+# data, treat the resulting logs as sensitive funds-incident evidence even
+# though the solver never deliberately logs transaction secrets.
 level = "debug"
 
 # Event encoding. "json" emits one machine-readable object per event with UTC

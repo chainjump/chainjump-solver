@@ -33,6 +33,7 @@ use crate::{
 };
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RPC_DIAGNOSTIC_BODY_BYTES: usize = 16 * 1024;
 
 sol! {
     interface IEthXmrIntentSwap {
@@ -351,27 +352,62 @@ impl EthereumRpc {
             rpc.elapsed_ms = started.elapsed().as_millis(),
             "received bounded Ethereum RPC response"
         );
-        ensure!(
-            status.is_success(),
-            "Ethereum {method} returned HTTP status {status} with {} response bytes",
-            bytes.len()
-        );
-        let envelope: RpcEnvelope<T> = serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "decoding Ethereum {method} from {} response bytes",
-                bytes.len()
-            )
-        })?;
+        if !status.is_success() {
+            let response_body = bounded_body(&bytes);
+            tracing::debug!(
+                event = "ethereum_rpc_http_error",
+                provider.index = self.index,
+                provider.host = self.url.host_str().unwrap_or("unknown"),
+                rpc.method = method,
+                rpc.http_status = status.as_u16(),
+                rpc.response_bytes = bytes.len(),
+                rpc.response_body = crate::logging::redact_text(&response_body),
+                "Ethereum RPC returned a non-success HTTP response"
+            );
+            bail!("Ethereum {method} HTTP failure {status}: {response_body}");
+        }
+        let envelope: RpcEnvelope<T> = match serde_json::from_slice(&bytes) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                let response_body = bounded_body(&bytes);
+                tracing::debug!(
+                    event = "ethereum_rpc_json_decode_failed",
+                    provider.index = self.index,
+                    provider.host = self.url.host_str().unwrap_or("unknown"),
+                    rpc.method = method,
+                    rpc.response_bytes = bytes.len(),
+                    rpc.response_body = crate::logging::redact_text(&response_body),
+                    error = %error,
+                    "Ethereum RPC response was not a valid expected JSON envelope"
+                );
+                return Err(error)
+                    .with_context(|| format!("decoding Ethereum {method}: {response_body}"));
+            }
+        };
         ensure!(
             envelope.jsonrpc.as_deref() == Some("2.0") && envelope.id == Some(Value::from(1)),
             "Ethereum {method} response has the wrong JSON-RPC version or ID"
         );
         if let Some(error) = envelope.error {
-            bail!(
-                "Ethereum {method} error {} (message length {} bytes)",
-                error.code,
-                error.message.len()
+            let diagnostic_data = error.data.as_ref().map(Value::to_string);
+            tracing::debug!(
+                event = "ethereum_rpc_json_error",
+                provider.index = self.index,
+                provider.host = self.url.host_str().unwrap_or("unknown"),
+                rpc.method = method,
+                rpc.error_code = error.code,
+                rpc.error_message = crate::logging::redact_text(&error.message),
+                rpc.error_data = diagnostic_data.as_deref().map(crate::logging::redact_text),
+                "Ethereum RPC returned a JSON-RPC error"
             );
+            if let Some(data) = diagnostic_data {
+                bail!(
+                    "Ethereum {method} error {}: {}; data: {data}",
+                    error.code,
+                    error.message
+                );
+            }
+            bail!("Ethereum {method} error {}: {}", error.code, error.message);
         }
         envelope
             .result
@@ -1844,6 +1880,8 @@ struct RpcEnvelope<T> {
 struct RpcError {
     code: i64,
     message: String,
+    #[serde(default)]
+    data: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -2101,6 +2139,19 @@ fn decode_data(value: &str) -> Result<Vec<u8>> {
         "Ethereum data has odd hex length"
     );
     hex::decode(digits).context("Ethereum data is malformed hex")
+}
+
+fn bounded_body(body: &[u8]) -> String {
+    let mut rendered =
+        String::from_utf8_lossy(&body[..body.len().min(MAX_RPC_DIAGNOSTIC_BODY_BYTES)])
+            .into_owned();
+    if body.len() > MAX_RPC_DIAGNOSTIC_BODY_BYTES {
+        rendered.push_str(&format!(
+            "… [truncated after {MAX_RPC_DIAGNOSTIC_BODY_BYTES} of {} response bytes]",
+            body.len()
+        ));
+    }
+    rendered
 }
 
 #[cfg(test)]
@@ -2889,6 +2940,52 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn rpc_error_preserves_server_message_and_data() {
+        let (url, server) = serve_single_http("200 OK", |request| {
+            let body = request.split_once("\r\n\r\n").unwrap().1;
+            let body: Value = serde_json::from_str(body).unwrap();
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "execution reverted: settlement deadline passed",
+                    "data": {"revert_data": "0xdeadbeef"}
+                }
+            })
+            .to_string()
+        });
+        let rpc = EthereumRpc::new(url, 0).unwrap();
+        let error = rpc
+            .request::<Value>("eth_call", json!([]))
+            .await
+            .unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("Ethereum eth_call error -32000"));
+        assert!(diagnostic.contains("execution reverted: settlement deadline passed"));
+        assert!(diagnostic.contains("\"revert_data\":\"0xdeadbeef\""));
+        assert!(!diagnostic.contains("message length"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rpc_http_error_preserves_response_body() {
+        let (url, server) = serve_single_http("429 Too Many Requests", |_| {
+            "provider quota exhausted for the current billing interval".to_owned()
+        });
+        let rpc = EthereumRpc::new(url, 0).unwrap();
+        let error = rpc
+            .request::<Value>("eth_blockNumber", json!([]))
+            .await
+            .unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("429 Too Many Requests"));
+        assert!(diagnostic.contains("provider quota exhausted for the current billing interval"));
+        assert!(!diagnostic.contains("response bytes"));
+        server.join().unwrap();
+    }
+
     struct RpcExpectation {
         method: &'static str,
         params: Value,
@@ -3007,6 +3104,31 @@ mod tests {
                 .unwrap();
                 stream.flush().unwrap();
             }
+        });
+        (format!("http://{address}").parse().unwrap(), server)
+    }
+
+    fn serve_single_http<F>(status: &'static str, handler: F) -> (Url, thread::JoinHandle<()>)
+    where
+        F: FnOnce(&str) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = read_http_request(&mut stream);
+            let body = handler(&request);
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            stream.flush().unwrap();
         });
         (format!("http://{address}").parse().unwrap(), server)
     }

@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RPC_DIAGNOSTIC_BODY_BYTES: usize = 16 * 1024;
 
 /// Optional HTTP Basic/Digest credentials. Passwords are zeroized on drop.
 #[derive(Clone)]
@@ -163,17 +164,36 @@ impl HttpJsonClient {
             rpc.elapsed_ms = started.elapsed().as_millis(),
             "received bounded Monero RPC response"
         );
-        ensure!(
-            status.is_success(),
-            "{operation} RPC returned HTTP status {status} with {} response bytes",
-            bytes.len()
-        );
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "decoding {operation} RPC JSON from {} response bytes",
-                bytes.len()
-            )
-        })
+        if !status.is_success() {
+            let response_body = bounded_body(&bytes);
+            tracing::debug!(
+                event = "monero_rpc_http_error",
+                rpc.operation = operation,
+                rpc.host = endpoint.host_str().unwrap_or("unknown"),
+                rpc.http_status = status.as_u16(),
+                rpc.response_bytes = bytes.len(),
+                rpc.response_body = crate::logging::redact_text(&response_body),
+                "Monero RPC returned a non-success HTTP response"
+            );
+            bail!("{operation} RPC HTTP failure {status}: {response_body}");
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let response_body = bounded_body(&bytes);
+                tracing::debug!(
+                    event = "monero_rpc_json_decode_failed",
+                    rpc.operation = operation,
+                    rpc.host = endpoint.host_str().unwrap_or("unknown"),
+                    rpc.response_bytes = bytes.len(),
+                    rpc.response_body = crate::logging::redact_text(&response_body),
+                    error = %error,
+                    "Monero RPC response was not valid expected JSON"
+                );
+                Err(error)
+                    .with_context(|| format!("decoding {operation} RPC JSON: {response_body}"))
+            }
+        }
     }
 
     pub async fn json_rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
@@ -196,11 +216,24 @@ impl HttpJsonClient {
             "{method} JSON-RPC response has the wrong request ID"
         );
         if let Some(error) = envelope.error {
-            bail!(
-                "{method} JSON-RPC error {} (message length {} bytes)",
-                error.code,
-                error.message.len()
+            let diagnostic_data = error.data.as_ref().map(Value::to_string);
+            tracing::debug!(
+                event = "monero_rpc_json_error",
+                rpc.operation = method,
+                rpc.host = endpoint.host_str().unwrap_or("unknown"),
+                rpc.error_code = error.code,
+                rpc.error_message = crate::logging::redact_text(&error.message),
+                rpc.error_data = diagnostic_data.as_deref().map(crate::logging::redact_text),
+                "Monero RPC returned a JSON-RPC error"
             );
+            if let Some(data) = diagnostic_data {
+                bail!(
+                    "{method} JSON-RPC error {}: {}; data: {data}",
+                    error.code,
+                    error.message
+                );
+            }
+            bail!("{method} JSON-RPC error {}: {}", error.code, error.message);
         }
         envelope
             .result
@@ -230,6 +263,8 @@ struct JsonRpcEnvelope<T> {
 struct JsonRpcError {
     code: i64,
     message: String,
+    #[serde(default)]
+    data: Option<Value>,
 }
 
 /// Monero daemon endpoint.
@@ -1070,6 +1105,19 @@ fn is_hex_blob(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn bounded_body(body: &[u8]) -> String {
+    let mut rendered =
+        String::from_utf8_lossy(&body[..body.len().min(MAX_RPC_DIAGNOSTIC_BODY_BYTES)])
+            .into_owned();
+    if body.len() > MAX_RPC_DIAGNOSTIC_BODY_BYTES {
+        rendered.push_str(&format!(
+            "… [truncated after {MAX_RPC_DIAGNOSTIC_BODY_BYTES} of {} response bytes]",
+            body.len()
+        ));
+    }
+    rendered
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HttpJsonClient, MoneroDaemon, MoneroWallet, TransferRequest, endpoint, is_hash};
@@ -1139,6 +1187,53 @@ mod tests {
                 .await
                 .is_err()
         );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn json_rpc_error_preserves_server_message_and_data() {
+        let (url, server) = serve_once(|request| {
+            let body = request.split_once("\r\n\r\n").unwrap().1;
+            let body: Value = serde_json::from_str(body).unwrap();
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "error": {
+                    "code": -4,
+                    "message": "not enough unlocked money: available 12, needed 34",
+                    "data": {"available": 12, "needed": 34}
+                }
+            })
+            .to_string()
+        });
+        let client = HttpJsonClient::new(url, None).unwrap();
+        let error = client
+            .json_rpc::<Value>("transfer", json!({}))
+            .await
+            .unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("JSON-RPC error -4"));
+        assert!(diagnostic.contains("not enough unlocked money: available 12, needed 34"));
+        assert!(diagnostic.contains("\"available\":12"));
+        assert!(diagnostic.contains("\"needed\":34"));
+        assert!(!diagnostic.contains("message length"));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_error_preserves_response_body() {
+        let (url, server) = serve_once_with_status("503 Service Unavailable", |_| {
+            "wallet backend unavailable: database is locked".to_owned()
+        });
+        let client = HttpJsonClient::new(url, None).unwrap();
+        let error = client
+            .endpoint::<Value, _>("get_info", &json!({}))
+            .await
+            .unwrap_err();
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("503 Service Unavailable"));
+        assert!(diagnostic.contains("wallet backend unavailable: database is locked"));
+        assert!(!diagnostic.contains("with 46 response bytes"));
         server.join().unwrap();
     }
 
@@ -1444,6 +1539,16 @@ mod tests {
     where
         F: FnOnce(&str) -> String + Send + 'static,
     {
+        serve_once_with_status("200 OK", handler)
+    }
+
+    fn serve_once_with_status<F>(
+        status: &'static str,
+        handler: F,
+    ) -> (url::Url, thread::JoinHandle<()>)
+    where
+        F: FnOnce(&str) -> String + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -1483,7 +1588,7 @@ mod tests {
             let body = handler(&request);
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             )

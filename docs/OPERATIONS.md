@@ -48,12 +48,17 @@ Debug intentionally captures public financial and operational metadata needed to
 funds incident: exact bid/payment/bond/gas/proof amounts, balances and reserves, quote formula
 intermediates, canonical anchors, provider selection, every durable state transition, ambiguity
 marker, serialized gate wait, RPC method/status/body-size timing, rebroadcast result, and proof
-candidate decision. It does not emit private keys, passwords, authentication headers, recipient
-addresses, Monero key images or transaction secrets, raw/signed transactions, witness/proof or
-signed-request contents, resource URLs, request/response bodies, or full RPC URLs. Nevertheless,
-txids, public identities, balances, amounts, provider hosts, local paths, and timing make the log
-sensitive. Restrict both direct-file and service-journal access to the solver operator and include
-them in the host's encrypted incident-data policy.
+candidate decision. Ethereum and Monero failures preserve the JSON-RPC error message and optional
+error data, except for redacted complete HTTP(S) locators. An HTTP failure or unexpected JSON
+response preserves a response-body preview of up to 16 KiB, the full body size, and an explicit
+truncation marker. The solver does not deliberately emit private keys, passwords, authentication
+headers, recipient addresses, Monero key images or transaction secrets, raw/signed transactions,
+witness/proof or signed-request contents, resource URLs, RPC request bodies, successful response
+bodies, or full RPC URLs. A provider or proxy controls its failure text and may echo request
+material, however. Treat logs as potentially containing sensitive transaction diagnostics as well
+as txids, public identities, balances, amounts, provider hosts, local paths, and timing. Restrict
+both direct-file and service-journal access to the solver operator and include them in the host's
+encrypted incident-data policy.
 
 Direct file output is synchronous, append-mode, and owner-only. Startup rejects a missing or
 symlinked parent, a symlink/non-regular target, or an existing file accessible by group/others. The

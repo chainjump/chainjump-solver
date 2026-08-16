@@ -371,11 +371,16 @@ requester_balance_cushion_prove = "10"
 # Atomically replaced durable JSON state. It contains recovery-critical and
 # sensitive payment metadata, and is bound to Ethereum mainnet, the configured
 # contract, and the derived signer. The sibling <filename>.artifacts directory
-# stores managed witnesses/proofs. The path must name a file on storage which
-# supports file and directory fsync. The solver opens the parent before rename
-# and retries its post-rename sync three times. An exhausted sync failure keeps
-# the new snapshot in memory, poisons all further state access, and stops the
-# process so stale state cannot overwrite the replaced file.
+# is reserved exclusively for deterministic per-swap witnesses, proofs, their
+# exact .partial files, and request-specific recovery copies. Manual commands
+# cannot choose other output paths. Configuration, state, signer/requester key,
+# wallet-password, reviewed-ELF, and log paths must remain outside that managed
+# directory; an existing symlink at the directory path is rejected. The state
+# path must name a file on storage which supports file and directory fsync. The
+# solver opens the parent before rename and retries its post-rename sync three
+# times. An exhausted sync failure keeps the new snapshot in memory, poisons
+# all further state access, and stops the process so stale state cannot
+# overwrite the replaced file.
 state_file = "state/solver-state.json"
 
 # Fresh-bid admission threshold for regular files in the managed artifact

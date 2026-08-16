@@ -41,7 +41,8 @@ settlement. It uses the official Monero daemon and wallet RPC interfaces for pay
 SP1 SDK for the Groth16 request, and the pinned Chainjump protocol types and guest artifact for
 witness/proof binding. The individual phase commands and `chainjump-prover` binary remain available
 only as stopped-service diagnostic tools; `bid` can resume a bid already signed by `run` but cannot
-create a fresh bid without the transient discovery anchor.
+create a fresh bid without the transient discovery anchor. Artifact-producing diagnostic commands
+always use the same deterministic per-swap paths as `run` and accept no caller-selected output path.
 
 The Cargo workspace has a deliberate dependency boundary. The root `chainjump-solver` package is
 the solver core: configuration, durable state, Ethereum, Monero, pricing, workflow, scheduling, and
@@ -119,7 +120,9 @@ transaction identifiers, serialized-operation queue time, retry decisions, and t
 request/candidate lifecycle. Ethereum and Monero failures include the server-supplied JSON-RPC
 error message and optional error data, with complete HTTP(S) locators redacted. Non-success HTTP
 and JSON-decoding failures include the complete accepted response body, up to the existing 32 MiB
-RPC response limit; invalid UTF-8 is represented as complete hexadecimal bytes. A panic produces a
+RPC response limit; invalid UTF-8 is represented as complete hexadecimal bytes. URL redaction scans
+each diagnostic once, so a response containing many URL-like tokens cannot amplify synchronous
+recovery work quadratically. A panic produces a
 structured event with its source location, thread, message, and forced backtrace before the normal
 Rust panic report.
 
@@ -424,7 +427,13 @@ replace the final path followed by a parent-directory sync. Each bounded SP1 res
 saved as an exact request-specific `.network-proof` before decoding. Restart prefers that copy,
 repeats every local proof check, and regenerates the SDK and EVM files; a fully written orphan SDK
 proof is a bounded, fully reverified fallback. A retry removes only its own interrupted partial
-before rebuilding. After `settled` or `expired`, the runner removes that swap's exact `.witness`,
+before rebuilding. The sibling `<state filename>.artifacts` directory is an exclusive namespace:
+configuration loading rejects the configuration, state, signer/requester keys, wallet password,
+reviewed ELF, or log file inside it and rejects an existing symlink in its place. Before writing,
+the solver also rejects a final or partial path already recorded for another durable swap, including
+normalized-path and hard-link aliases. Manual `build-witness`, `chainjump-prover submit`, and
+`chainjump-prover resume` commands derive these paths and provide no arbitrary destination option.
+After `settled` or `expired`, the runner removes that swap's exact `.witness`,
 `.proof`, `.evm-proof.hex`, request-specific recovery files, and corresponding partial files.
 Startup finishes terminal cleanup interrupted by a process exit. There is no artifact garbage collector or oldest-file
 eviction. If files in the managed directory reach
@@ -472,8 +481,9 @@ instead of being hidden by an internal restart.
 
 You do not run `prepare-payment`, `relay-payment`, or `settle` yourself during normal operation.
 `resume-bidding` is only for explicit post-incident acknowledgement. Artifact paths are derived
-from the state directory and swap ID. `status`, `preflight`, and the individual phase commands are
-retained for inspection and controlled diagnostics.
+from the state directory and swap ID; artifact-producing commands do not accept an output path.
+`status`, `preflight`, and the individual phase commands are retained for inspection and controlled
+diagnostics.
 
 Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor

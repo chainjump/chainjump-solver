@@ -1,6 +1,7 @@
 //! Deterministic runner artifact paths and crash-safe private file installation.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -8,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::Config;
+use crate::{Config, state::SwapRecord};
 
 const WITNESS_SUFFIX: &str = ".witness";
 const SDK_PROOF_SUFFIX: &str = ".proof";
@@ -47,6 +48,57 @@ impl ArtifactPaths {
             hex::encode(request_id)
         ));
         self.sdk_proof.with_file_name(name)
+    }
+
+    /// Verify that this swap's deterministic files cannot collide with an
+    /// operational file or an artifact already owned by another durable swap.
+    #[doc(hidden)]
+    pub fn ensure_available_for_swap(
+        &self,
+        config: &Config,
+        swaps: &BTreeMap<String, SwapRecord>,
+        swap_id: [u8; 32],
+    ) -> Result<()> {
+        let targets = artifact_write_targets([
+            (&self.witness, "witness"),
+            (&self.sdk_proof, "SDK proof"),
+            (&self.evm_proof, "EVM proof"),
+        ])?;
+        ensure_targets_available_for_swap(config, swaps, swap_id, &targets)
+    }
+
+    /// Verify one request-specific recovery copy before contacting the proof
+    /// network for that known request ID.
+    #[doc(hidden)]
+    pub fn ensure_downloaded_proof_available_for_swap(
+        &self,
+        config: &Config,
+        swaps: &BTreeMap<String, SwapRecord>,
+        swap_id: [u8; 32],
+        request_id: [u8; 32],
+    ) -> Result<()> {
+        let recovery = self.downloaded_proof(request_id);
+        let targets = artifact_write_targets([(&recovery, "downloaded proof")])?;
+        ensure_targets_available_for_swap(config, swaps, swap_id, &targets)
+    }
+
+    pub(crate) fn ensure_removable_for_swap(
+        &self,
+        config: &Config,
+        swaps: &BTreeMap<String, SwapRecord>,
+        swap_id: [u8; 32],
+        proof_request_ids: &[[u8; 32]],
+    ) -> Result<()> {
+        let mut targets = artifact_write_targets([
+            (&self.witness, "witness"),
+            (&self.sdk_proof, "SDK proof"),
+            (&self.evm_proof, "EVM proof"),
+        ])?;
+        for request_id in proof_request_ids {
+            let recovery = self.downloaded_proof(*request_id);
+            targets.extend(artifact_write_targets([(&recovery, "downloaded proof")])?);
+        }
+        ensure_targets_available_for_swap(config, swaps, swap_id, &targets)
     }
 
     /// Remove only this completed swap's known files. Unknown files are never
@@ -145,6 +197,22 @@ pub fn create_private_atomic_temporary(
     let parent_was_missing = !parent.exists();
     fs::create_dir_all(parent)
         .with_context(|| format!("creating {description} directory {}", parent.display()))?;
+    let parent_link_metadata = fs::symlink_metadata(parent).with_context(|| {
+        format!(
+            "reading {description} directory metadata {}",
+            parent.display()
+        )
+    })?;
+    ensure!(
+        !parent_link_metadata.file_type().is_symlink(),
+        "{description} directory must not be a symlink: {}",
+        parent.display()
+    );
+    ensure!(
+        parent_link_metadata.is_dir(),
+        "{description} parent is not a directory: {}",
+        parent.display()
+    );
     if parent_was_missing {
         File::open(output_parent(parent))
             .with_context(|| {
@@ -320,15 +388,209 @@ fn artifact_directory(config: &Config) -> PathBuf {
     config.storage.state_file.with_file_name(name)
 }
 
+/// Reserve the complete managed artifact directory for solver-owned files.
+/// This includes partial and request-specific recovery artifacts whose names
+/// are not all known when configuration is loaded.
+pub(crate) fn ensure_operational_paths_outside_artifact_directory(
+    config: &Config,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    let configured_directory = artifact_directory(config);
+    match fs::symlink_metadata(&configured_directory) {
+        Ok(metadata) => {
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "managed artifact directory must not be a symlink: {}",
+                configured_directory.display()
+            );
+            ensure!(
+                metadata.is_dir(),
+                "managed artifact path is not a directory: {}",
+                configured_directory.display()
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "inspecting managed artifact directory {}",
+                    configured_directory.display()
+                )
+            });
+        }
+    }
+    let directory = resolve_path(&configured_directory)?;
+    let mut protected = vec![
+        (config_path, "loaded configuration file"),
+        (
+            Some(config.storage.state_file.as_path()),
+            "solver state file",
+        ),
+        (
+            Some(config.ethereum.signer_key_file.as_path()),
+            "Ethereum signer key file",
+        ),
+        (
+            Some(config.proof.requester_key_file.as_path()),
+            "SP1 requester key file",
+        ),
+        (
+            Some(config.proof.elf_path.as_path()),
+            "reviewed SP1 guest ELF",
+        ),
+        (
+            config.monero.wallet_rpc_password_file.as_deref(),
+            "wallet RPC password file",
+        ),
+        (config.logging.file.as_deref(), "logging file"),
+    ];
+    for (path, description) in protected.drain(..) {
+        let Some(path) = path else {
+            continue;
+        };
+        let path = resolve_path(path)?;
+        ensure!(
+            !path.starts_with(&directory),
+            "{description} must be outside the managed artifact directory {}",
+            directory.display()
+        );
+    }
+    Ok(())
+}
+
+fn artifact_write_targets<const N: usize>(
+    artifacts: [(&Path, &'static str); N],
+) -> Result<Vec<(PathBuf, &'static str)>> {
+    let mut targets = Vec::with_capacity(N * 2);
+    for (path, description) in artifacts {
+        targets.push((path.to_path_buf(), description));
+        targets.push((
+            private_atomic_temporary_path(path)?,
+            match description {
+                "witness" => "witness partial",
+                "SDK proof" => "SDK proof partial",
+                "EVM proof" => "EVM proof partial",
+                "downloaded proof" => "downloaded proof partial",
+                _ => "artifact partial",
+            },
+        ));
+    }
+    Ok(targets)
+}
+
+fn ensure_targets_available_for_swap(
+    config: &Config,
+    swaps: &BTreeMap<String, SwapRecord>,
+    swap_id: [u8; 32],
+    targets: &[(PathBuf, &'static str)],
+) -> Result<()> {
+    ensure_operational_paths_outside_artifact_directory(config, None)?;
+    let owner = format!("0x{}", hex::encode(swap_id));
+    for (index, (left, left_description)) in targets.iter().enumerate() {
+        for (right, right_description) in targets.iter().skip(index + 1) {
+            ensure!(
+                !paths_alias(left, right)?,
+                "{left_description} path aliases the {right_description} path"
+            );
+        }
+    }
+
+    for (other_swap, record) in swaps {
+        if other_swap == &owner {
+            continue;
+        }
+        for (owned, owned_description) in [
+            (record.witness_path.as_deref(), "witness"),
+            (record.sdk_proof_path.as_deref(), "SDK proof"),
+            (record.evm_proof_path.as_deref(), "EVM proof"),
+        ] {
+            let Some(owned) = owned else {
+                continue;
+            };
+            let owned_targets = artifact_write_targets([(owned, owned_description)])?;
+            for (target, target_description) in targets {
+                for (owned_target, _) in &owned_targets {
+                    ensure!(
+                        !paths_alias(target, owned_target)?,
+                        "swap {owner} {target_description} path aliases swap {other_swap}'s {owned_description} artifact"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn paths_alias(left: &Path, right: &Path) -> Result<bool> {
+    if resolve_path(left)? == resolve_path(right)? {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
+            return Ok(left.dev() == right.dev() && left.ino() == right.ino());
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolving current directory for artifact path validation")?
+            .join(path)
+    };
+    resolve_absolute_path(&normalize_path(&absolute))
+}
+
+fn resolve_absolute_path(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .context("artifact path must have an existing filesystem ancestor")?;
+            let file_name = path
+                .file_name()
+                .context("artifact path must name a file or directory")?;
+            Ok(resolve_absolute_path(parent)?.join(file_name))
+        }
+        Err(error) => Err(error).with_context(|| format!("resolving path {}", path.display())),
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
 
-    use super::{ArtifactPaths, create_private_atomic_temporary};
+    use super::{
+        ArtifactPaths, create_private_atomic_temporary,
+        ensure_operational_paths_outside_artifact_directory,
+    };
     use super::{
         ensure_artifact_capacity_for_new_bid, private_atomic_temporary_path, write_private_atomic,
     };
-    use crate::Config;
+    use crate::{Config, state::SwapRecord};
 
     fn config_with_state(path: &Path) -> Config {
         let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
@@ -351,6 +613,137 @@ mod tests {
         write_private_atomic(&path, b"second", "test artifact").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second");
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn operational_files_cannot_live_in_the_managed_artifact_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("solver.toml");
+        let config = config_with_state(&directory.path().join("solver.json"));
+        let paths = ArtifactPaths::new(&config, [0x11; 32]);
+
+        let error =
+            ensure_operational_paths_outside_artifact_directory(&config, Some(&paths.witness))
+                .unwrap_err();
+        assert!(error.to_string().contains("loaded configuration file"));
+
+        let mut signer_collision = config.clone();
+        signer_collision.ethereum.signer_key_file = paths.witness.clone();
+        let error = ensure_operational_paths_outside_artifact_directory(
+            &signer_collision,
+            Some(&config_path),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Ethereum signer key file"));
+
+        let mut requester_collision = config.clone();
+        requester_collision.proof.requester_key_file = paths.sdk_proof.clone();
+        let error = ensure_operational_paths_outside_artifact_directory(
+            &requester_collision,
+            Some(&config_path),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("SP1 requester key file"));
+
+        let mut password_collision = config.clone();
+        password_collision.monero.wallet_rpc_password_file = Some(paths.evm_proof.clone());
+        let error = ensure_operational_paths_outside_artifact_directory(
+            &password_collision,
+            Some(&config_path),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("wallet RPC password file"));
+
+        let mut elf_collision = config.clone();
+        elf_collision.proof.elf_path = paths.witness.clone();
+        let error =
+            ensure_operational_paths_outside_artifact_directory(&elf_collision, Some(&config_path))
+                .unwrap_err();
+        assert!(error.to_string().contains("reviewed SP1 guest ELF"));
+
+        let mut log_collision = config;
+        log_collision.logging.file = Some(paths.sdk_proof);
+        let error =
+            ensure_operational_paths_outside_artifact_directory(&log_collision, Some(&config_path))
+                .unwrap_err();
+        assert!(error.to_string().contains("logging file"));
+    }
+
+    #[test]
+    fn another_swap_cannot_own_a_managed_output_or_its_hard_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = config_with_state(&directory.path().join("solver.json"));
+        let current_swap = [0x11; 32];
+        let other_swap = [0x22; 32];
+        let current = ArtifactPaths::new(&config, current_swap);
+        let mut swaps = std::collections::BTreeMap::new();
+        let other = SwapRecord {
+            witness_path: Some(current.witness.clone()),
+            ..SwapRecord::default()
+        };
+        swaps.insert(format!("0x{}", hex::encode(other_swap)), other);
+        let error = current
+            .ensure_available_for_swap(&config, &swaps, current_swap)
+            .unwrap_err();
+        assert!(error.to_string().contains("aliases swap"));
+
+        fs::create_dir_all(current.witness.parent().unwrap()).unwrap();
+        fs::write(&current.witness, b"current witness").unwrap();
+        let hard_link = directory.path().join("legacy-other-swap-artifact");
+        fs::hard_link(&current.witness, &hard_link).unwrap();
+        let other = SwapRecord {
+            sdk_proof_path: Some(hard_link),
+            ..SwapRecord::default()
+        };
+        swaps.insert(format!("0x{}", hex::encode(other_swap)), other);
+        let error = current
+            .ensure_available_for_swap(&config, &swaps, current_swap)
+            .unwrap_err();
+        assert!(error.to_string().contains("aliases swap"));
+
+        let request_id = [0x33; 32];
+        let recovery = current.downloaded_proof(request_id);
+        swaps.clear();
+        let other = SwapRecord {
+            evm_proof_path: Some(recovery),
+            ..SwapRecord::default()
+        };
+        swaps.insert(format!("0x{}", hex::encode(other_swap)), other);
+        let error = current
+            .ensure_downloaded_proof_available_for_swap(&config, &swaps, current_swap, request_id)
+            .unwrap_err();
+        assert!(error.to_string().contains("aliases swap"));
+        let error = current
+            .ensure_removable_for_swap(&config, &swaps, current_swap, &[request_id])
+            .unwrap_err();
+        assert!(error.to_string().contains("aliases swap"));
+    }
+
+    #[test]
+    fn private_artifact_directory_must_not_be_a_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = directory.path().join("artifacts");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let output = link.join("proof");
+        let error = create_private_atomic_temporary(&output, "proof").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("directory must not be a symlink")
+        );
+        assert!(fs::read_dir(target).unwrap().next().is_none());
+
+        let config = config_with_state(&directory.path().join("solver.json"));
+        let managed_link = directory.path().join("solver.json.artifacts");
+        std::os::unix::fs::symlink(directory.path(), &managed_link).unwrap();
+        let error = ensure_operational_paths_outside_artifact_directory(&config, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("managed artifact directory must not be a symlink")
+        );
     }
 
     #[test]

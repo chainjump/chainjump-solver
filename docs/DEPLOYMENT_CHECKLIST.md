@@ -199,6 +199,10 @@ Therefore the fresh-proof/measurement gate is open.
   fixed `WorkingDirectory`, order the persistent mount before the service, and verify restart never
   overlaps two solver processes. Hard-kill the machine in each durable active phase and confirm the
   normal `run` command resumes every swap within the remaining protocol deadline.
+- Verify the derived sibling `<state filename>.artifacts` namespace is a real directory, not a
+  symlink, and contains no configuration, state, signer/requester key, wallet-password, reviewed-ELF,
+  log, or unrelated export path. Confirm manual artifact commands expose no caller-selected output
+  and reject legacy cross-swap path/hard-link collisions before proving or writing.
 - Verify the state filesystem supports directory fsync and alert on
   `state_persist_durability_uncertain`. Rehearse a pre-rename write failure and confirm the prior
   snapshot remains usable. Rehearse exhausted post-rename directory-sync failures and confirm the

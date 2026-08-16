@@ -6,6 +6,7 @@ use clap::{Parser, Subcommand};
 use chainjump_solver::runner::run;
 use chainjump_solver::{
     Config, ProcessClients,
+    artifacts::ArtifactPaths,
     config::parse_xmr_amount,
     logging,
     state::StateStore,
@@ -62,8 +63,8 @@ enum Command {
     RelayPayment { swap_id: String },
     /// Require one-block payment inclusion and cross-check wallet/daemon data.
     ConfirmPayment { swap_id: String },
-    /// Build the canonical guest witness without requesting a proof.
-    BuildWitness { swap_id: String, output: PathBuf },
+    /// Build the canonical guest witness at its managed per-swap path.
+    BuildWitness { swap_id: String },
     /// Sign, durably record, broadcast, and confirm settlement.
     Settle { swap_id: String },
 }
@@ -168,14 +169,16 @@ async fn main() -> Result<()> {
                     confirm_payment(&config, &clients, &state, swap_id).await?
                 );
             }
-            Command::BuildWitness { swap_id, output } => {
+            Command::BuildWitness { swap_id } => {
                 let clients = connect_in_progress_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                let output = ArtifactPaths::new(&config, swap_id).witness;
                 println!(
                     "witness SHA-256: {}",
-                    build_witness(&config, &clients, &state, swap_id, &output).await?
+                    build_witness(&config, &clients, &state, swap_id).await?
                 );
+                println!("witness path: {}", output.display());
                 println!("proof request submitted: no");
             }
             Command::Settle { swap_id } => {
@@ -263,5 +266,24 @@ mod tests {
             cli.command,
             Command::ResumeBidding { acknowledge_loss } if acknowledge_loss == swap_id
         ));
+    }
+
+    #[test]
+    fn witness_command_uses_only_the_managed_swap_path() {
+        let swap_id = format!("0x{}", "ab".repeat(32));
+        let cli = Cli::try_parse_from(["chainjump-solver", "build-witness", &swap_id]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::BuildWitness { swap_id: parsed } if parsed == swap_id
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "chainjump-solver",
+                "build-witness",
+                &swap_id,
+                "arbitrary.witness",
+            ])
+            .is_err()
+        );
     }
 }

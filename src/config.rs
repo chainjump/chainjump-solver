@@ -358,6 +358,7 @@ impl Config {
         let config: Self = toml::from_str(&source)
             .with_context(|| format!("parsing configuration {}", path.display()))?;
         config.validate()?;
+        crate::artifacts::ensure_operational_paths_outside_artifact_directory(&config, Some(path))?;
         Ok(config)
     }
 
@@ -1053,6 +1054,24 @@ mod tests {
         let mut enabled = valid_config();
         enabled.policy.enable_eth_profitability_check = true;
         enabled.validate().unwrap();
+    }
+
+    #[test]
+    fn loading_reserves_the_managed_artifact_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("solver.json");
+        let artifact_directory = directory.path().join("solver.json.artifacts");
+        fs::create_dir(&artifact_directory).unwrap();
+        let config_path = artifact_directory.join("solver.toml");
+        let source = include_str!("../config/example.toml").replacen(
+            "state_file = \"state/solver-state.json\"",
+            &format!("state_file = {:?}", state_path.display().to_string()),
+            1,
+        );
+        fs::write(&config_path, source).unwrap();
+
+        let error = Config::load(&config_path).unwrap_err();
+        assert!(error.to_string().contains("loaded configuration file"));
     }
 
     #[test]

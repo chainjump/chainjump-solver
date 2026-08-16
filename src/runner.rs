@@ -424,7 +424,6 @@ async fn run_swap(
     swap_id: [u8; 32],
     candidate: Option<IntentCandidate>,
 ) -> Result<()> {
-    let artifacts = ArtifactPaths::new(config, swap_id);
     let retry_delay = Duration::from_secs(config.pricing.poll_seconds);
     let mut last_phase = None;
     let mut last_error = None;
@@ -548,21 +547,14 @@ async fn run_swap(
                 false,
             ),
             NextAction::BuildWitness => (
-                build_witness(config, clients, state, swap_id, &artifacts.witness)
+                build_witness(config, clients, state, swap_id)
                     .await
                     .map(|_| ()),
                 false,
             ),
             NextAction::Prove => (
                 proof_service
-                    .advance_proof(
-                        config,
-                        clients,
-                        state,
-                        swap_id,
-                        &artifacts.sdk_proof,
-                        &artifacts.evm_proof,
-                    )
+                    .advance_proof(config, clients, state, swap_id)
                     .await
                     .map(|_| ()),
                 false,
@@ -1296,14 +1288,21 @@ fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) 
     let artifacts = ArtifactPaths::new(config, swap_id);
     let proof_request_ids = {
         let store = open_state(state)?;
-        store
+        let proof_request_ids = store
             .state
             .record(&format_swap_id(swap_id))?
             .context("completed swap has no local state")?
             .proof_request_candidates
             .iter()
             .map(|candidate| parse_bytes32(&candidate.request_id, "proof request candidate ID"))
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<Vec<_>>>()?;
+        artifacts.ensure_removable_for_swap(
+            config,
+            &store.state.swaps,
+            swap_id,
+            &proof_request_ids,
+        )?;
+        proof_request_ids
     };
     if let Err(error) = artifacts.remove(&proof_request_ids) {
         let error_chain = crate::logging::render_error(&error);

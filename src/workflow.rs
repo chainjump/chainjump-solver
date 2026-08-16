@@ -16,7 +16,7 @@ use tokio::time::{Duration, sleep};
 
 use crate::{
     Config,
-    artifacts::ensure_artifact_capacity_for_new_bid,
+    artifacts::{ArtifactPaths, ensure_artifact_capacity_for_new_bid},
     clients::ProcessClients,
     config::format_xmr,
     ethereum::{ChainjumpContract, ConfirmedReceipt, LiveSwap, SignedTransaction},
@@ -1756,9 +1756,14 @@ pub async fn build_witness(
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
-    output_path: &Path,
 ) -> Result<String> {
     let started = Instant::now();
+    let artifacts = ArtifactPaths::new(config, swap_id);
+    {
+        let store = open_state(state)?;
+        artifacts.ensure_available_for_swap(config, &store.state.swaps, swap_id)?;
+    }
+    let output_path = artifacts.witness.as_path();
     tracing::info!(
         event = "witness_build_started",
         swap_id = %B256::from(swap_id),

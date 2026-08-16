@@ -26,7 +26,11 @@
    monitored retention/capacity, and the operator can alert on `error`/`warn` events and immutable
    deadlines. Keep the early-deployment `debug` level unless an approved incident policy says
    otherwise.
-9. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
+9. Verify the sibling `<state filename>.artifacts` path is either absent or a real directory, never
+   a symlink. Keep configuration, state, signer/requester keys, wallet password, reviewed ELF, logs,
+   and unrelated exports outside it. Artifact-producing diagnostic commands accept only a swap ID
+   and use the same deterministic destinations as `run`.
+10. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
    read-only `preflight` command separately only when retaining its JSON as operational evidence.
 
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
@@ -51,7 +55,9 @@ marker, serialized gate wait, RPC method/status/body-size timing, rebroadcast re
 candidate decision. Ethereum and Monero failures preserve the JSON-RPC error message and optional
 error data, except for redacted complete HTTP(S) locators. An HTTP failure or unexpected JSON
 response preserves the complete body accepted under the 32 MiB RPC response limit. Invalid UTF-8
-is represented as complete hexadecimal bytes rather than being lossily decoded. The solver does
+is represented as complete hexadecimal bytes rather than being lossily decoded. Complete HTTP(S)
+locator redaction is one forward pass over that body, including dense URL-like failure text, so it
+cannot impose quadratic recovery work. The solver does
 not deliberately emit private keys, passwords, authentication headers, recipient addresses,
 Monero key images or transaction secrets, raw/signed transactions, witness/proof or signed-request
 contents, resource URLs, RPC request bodies, successful response bodies, or full RPC URLs. A
@@ -237,7 +243,10 @@ SDK proof written before an interrupted state save. On terminal completion it re
 swap's derived witness, SDK proof, EVM proof, and known request-specific recovery paths; startup
 repeats cleanup interrupted by a process exit. Each artifact is first written owner-only to its
 exact `.partial` path, synced, and then atomically replaces the final path. A retry removes only that
-exact stale partial file. It does not scan for orphan ownership,
+exact stale partial file. Before a write it rejects any final or partial destination recorded for a
+different durable swap, including normalized or hard-link aliases. The managed directory is
+reserved against all configured operational files and the loaded configuration itself. It does not
+scan unknown filesystem entries to infer orphan ownership,
 evict oldest files, or delete unknown files. Before fresh exposure it sums regular files in this
 directory. At or above `storage.maximum_artifact_storage_mib`, new bidding stops while committed
 recovery continues.

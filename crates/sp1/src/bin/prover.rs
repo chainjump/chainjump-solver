@@ -5,8 +5,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use chainjump_solver::{
-    Config, MAX_PROOF_REQUEST_ATTEMPTS, ProcessClients, logging, state::StateStore,
-    workflow::parse_bytes32,
+    Config, MAX_PROOF_REQUEST_ATTEMPTS, ProcessClients, artifacts::ArtifactPaths, logging,
+    state::StateStore, workflow::parse_bytes32,
 };
 use chainjump_solver_sp1::{
     Sp1ProofService,
@@ -30,22 +30,10 @@ struct Cli {
 enum Command {
     /// Query requester balance and the configured fail-closed cost cap.
     Account,
-    /// Start bounded Groth16 proof generation and wait for a valid proof.
-    Submit {
-        swap_id: String,
-        #[arg(long)]
-        sdk_proof: PathBuf,
-        #[arg(long)]
-        evm_proof: PathBuf,
-    },
-    /// Resume proof generation; may use a remaining bounded attempt.
-    Resume {
-        swap_id: String,
-        #[arg(long)]
-        sdk_proof: PathBuf,
-        #[arg(long)]
-        evm_proof: PathBuf,
-    },
+    /// Start bounded Groth16 proof generation at managed per-swap paths.
+    Submit { swap_id: String },
+    /// Resume proof generation at managed per-swap paths; may use a remaining bounded attempt.
+    Resume { swap_id: String },
     /// Diagnostic override for automatic interrupted-request discovery.
     AdoptRequest { swap_id: String, request_id: String },
 }
@@ -106,11 +94,7 @@ async fn main() -> Result<()> {
                     format_prove(quote.requester_balance_cushion_wei)
                 );
             }
-            Command::Submit {
-                swap_id,
-                sdk_proof,
-                evm_proof,
-            } => {
+            Command::Submit { swap_id } => {
                 let service = Sp1ProofService::new()?;
                 let clients = ProcessClients::new(&config)
                     .await?
@@ -118,18 +102,14 @@ async fn main() -> Result<()> {
                     .await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-                let request = submit(
-                    &config, &service, &clients, &state, swap_id, &sdk_proof, &evm_proof,
-                )
-                .await?;
+                let artifacts = ArtifactPaths::new(&config, swap_id);
+                let request = submit(&config, &service, &clients, &state, swap_id).await?;
                 println!("request ID: {request:#x}");
+                println!("SDK proof path: {}", artifacts.sdk_proof.display());
+                println!("EVM proof path: {}", artifacts.evm_proof.display());
                 println!("local verification: passed");
             }
-            Command::Resume {
-                swap_id,
-                sdk_proof,
-                evm_proof,
-            } => {
+            Command::Resume { swap_id } => {
                 let service = Sp1ProofService::new()?;
                 let clients = ProcessClients::new(&config)
                     .await?
@@ -137,11 +117,11 @@ async fn main() -> Result<()> {
                     .await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-                let request = resume(
-                    &config, &service, &clients, &state, swap_id, &sdk_proof, &evm_proof,
-                )
-                .await?;
+                let artifacts = ArtifactPaths::new(&config, swap_id);
+                let request = resume(&config, &service, &clients, &state, swap_id).await?;
                 println!("request ID: {request:#x}");
+                println!("SDK proof path: {}", artifacts.sdk_proof.display());
+                println!("EVM proof path: {}", artifacts.evm_proof.display());
                 println!("local verification: passed");
             }
             Command::AdoptRequest {
@@ -194,4 +174,35 @@ impl Command {
 
 fn open_state(config: &Config) -> Result<StateStore> {
     StateStore::open(&config.storage.state_file, &config.state_domain()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser as _;
+
+    #[test]
+    fn proof_commands_use_only_managed_swap_paths() {
+        let swap_id = format!("0x{}", "ab".repeat(32));
+        for command in ["submit", "resume"] {
+            let cli = Cli::try_parse_from(["chainjump-prover", command, &swap_id]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Submit { swap_id: parsed } | Command::Resume { swap_id: parsed }
+                    if parsed == swap_id
+            ));
+            assert!(
+                Cli::try_parse_from([
+                    "chainjump-prover",
+                    command,
+                    &swap_id,
+                    "--sdk-proof",
+                    "arbitrary.proof",
+                    "--evm-proof",
+                    "arbitrary.evm-proof.hex",
+                ])
+                .is_err()
+            );
+        }
+    }
 }

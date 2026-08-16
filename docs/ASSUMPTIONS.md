@@ -90,7 +90,8 @@ by the accepted risk.
 
 - The mutating phase commands and `chainjump-prover` remain as stopped-service diagnostic tools.
   Removing them would make the runner the only state-transition entry point, but is not required for
-  the one-process operating model.
+  the one-process operating model. Their artifact-producing forms accept only a swap ID and use the
+  runner's deterministic managed paths; arbitrary witness/proof exports are not supported.
 - Ethereum RPCs remain independently fallible. Strict multi-provider agreement remains the
   new-exposure boundary, while durable swaps deliberately prioritize the freshest common-chain view.
   If the operator later runs and trusts one fully validated execution/consensus node, a separate

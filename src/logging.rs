@@ -78,19 +78,18 @@ pub fn render_error(error: &anyhow::Error) -> String {
 
 /// Remove HTTP(S) resource locators from arbitrary diagnostic text.
 pub fn redact_text(value: &str) -> String {
-    let mut redacted = value.to_owned();
+    let mut redacted = String::with_capacity(value.len());
     let mut offset = 0usize;
     loop {
-        let remaining = &redacted[offset..];
-        let start = [remaining.find("https://"), remaining.find("http://")]
-            .into_iter()
-            .flatten()
-            .min();
+        let remaining = &value[offset..];
+        let start = find_url_start(remaining);
         let Some(start) = start else {
+            redacted.push_str(remaining);
             break;
         };
         let start = offset + start;
-        let tail = &redacted[start..];
+        redacted.push_str(&value[offset..start]);
+        let tail = &value[start..];
         let end = tail
             .char_indices()
             .find_map(|(index, character)| {
@@ -100,10 +99,23 @@ pub fn redact_text(value: &str) -> String {
                 .then_some(index)
             })
             .unwrap_or(tail.len());
-        redacted.replace_range(start..start + end, "[redacted URL]");
-        offset = start + "[redacted URL]".len();
+        redacted.push_str("[redacted URL]");
+        offset = start + end;
     }
     redacted
+}
+
+fn find_url_start(value: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(found) = value[offset..].find("http") {
+        let found = offset + found;
+        let candidate = &value[found..];
+        if candidate.starts_with("http://") || candidate.starts_with("https://") {
+            return Some(found);
+        }
+        offset = found + "http".len();
+    }
+    None
 }
 
 /// Preserve an entire accepted RPC response as diagnostic text. JSON and
@@ -398,7 +410,8 @@ fn parent_directory(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_distinct_operational_path, open_log_file, render_error, render_rpc_response_body,
+        ensure_distinct_operational_path, open_log_file, redact_text, render_error,
+        render_rpc_response_body,
     };
     use crate::{
         Config,
@@ -476,6 +489,14 @@ mod tests {
             rendered,
             "request failed: provider [redacted URL] failed; fallback [redacted URL]"
         );
+    }
+
+    #[test]
+    fn densely_repeated_urls_are_redacted_in_one_linear_pass() {
+        const URL_COUNT: usize = 100_000;
+        let input = "http://x ".repeat(URL_COUNT);
+        let expected = "[redacted URL] ".repeat(URL_COUNT);
+        assert_eq!(redact_text(&input), expected);
     }
 
     #[test]

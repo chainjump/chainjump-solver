@@ -1,6 +1,6 @@
 //! Interface between the solver core and a paid proof-network adapter.
 
-use std::{future::Future, path::Path, pin::Pin};
+use std::{future::Future, pin::Pin};
 
 use alloy::primitives::B256;
 use anyhow::Result;
@@ -28,8 +28,6 @@ pub trait ProofService: Send + Sync {
         clients: &'a ProcessClients,
         state: &'a StateStore,
         swap_id: [u8; 32],
-        sdk_proof_path: &'a Path,
-        evm_proof_path: &'a Path,
     ) -> ProofFuture<'a, B256>;
 
     /// Resolve a terminal swap's ambiguous paid-request nonce tombstone.

@@ -253,11 +253,10 @@ pub async fn advance_proof(
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
-    sdk_proof_path: &Path,
-    evm_proof_path: &Path,
 ) -> Result<B256> {
     let started = Instant::now();
     let key = format!("0x{}", hex::encode(swap_id));
+    let artifacts = ArtifactPaths::new(config, swap_id);
     let phase = {
         let store = open_state(state)?;
         store
@@ -270,34 +269,14 @@ pub async fn advance_proof(
         event = "sp1_proof_advance_started",
         swap_id = key,
         phase = ?phase,
-        sdk_proof_path = %sdk_proof_path.display(),
-        evm_proof_path = %evm_proof_path.display(),
+        sdk_proof_path = %artifacts.sdk_proof.display(),
+        evm_proof_path = %artifacts.evm_proof.display(),
         "advancing crash-recoverable SP1 proof workflow"
     );
     let request_id = match phase {
-        PaymentPhase::WitnessBuilt => {
-            submit(
-                config,
-                service,
-                clients,
-                state,
-                swap_id,
-                sdk_proof_path,
-                evm_proof_path,
-            )
-            .await
-        }
+        PaymentPhase::WitnessBuilt => submit(config, service, clients, state, swap_id).await,
         PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested => {
-            resume(
-                config,
-                service,
-                clients,
-                state,
-                swap_id,
-                sdk_proof_path,
-                evm_proof_path,
-            )
-            .await
+            resume(config, service, clients, state, swap_id).await
         }
         phase if phase >= PaymentPhase::ProofReady => {
             let store = open_state(state)?;
@@ -366,8 +345,6 @@ pub async fn submit(
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
-    sdk_proof_path: &Path,
-    evm_proof_path: &Path,
 ) -> Result<B256> {
     let key = format!("0x{}", hex::encode(swap_id));
     {
@@ -381,16 +358,7 @@ pub async fn submit(
             "proof submission is allowed only from witness_built"
         );
     }
-    drive_proof(
-        config,
-        service,
-        clients,
-        state,
-        swap_id,
-        sdk_proof_path,
-        evm_proof_path,
-    )
-    .await
+    drive_proof(config, service, clients, state, swap_id).await
 }
 
 async fn ensure_context_program_registered(context: &NetworkProofContext<'_>) -> Result<()> {
@@ -485,18 +453,20 @@ async fn drive_proof(
     process_clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
-    sdk_proof_path: &Path,
-    evm_proof_path: &Path,
 ) -> Result<B256> {
     let started = Instant::now();
     let key = format!("0x{}", hex::encode(swap_id));
+    let managed_artifacts = ArtifactPaths::new(config, swap_id);
+    {
+        let store = open_state(state)?;
+        managed_artifacts.ensure_available_for_swap(config, &store.state.swaps, swap_id)?;
+    }
     let context = network_proof_context(service.prover(config).await?, state, swap_id)?;
     ensure_context_program_registered(&context).await?;
     ensure_stdin_uri(state, swap_id, &context).await?;
-    let managed_artifacts = ArtifactPaths::new(config, swap_id);
     let output_paths = ProofOutputPaths {
-        sdk: sdk_proof_path,
-        evm: evm_proof_path,
+        sdk: &managed_artifacts.sdk_proof,
+        evm: &managed_artifacts.evm_proof,
         managed: &managed_artifacts,
     };
     let mut orphan_final_examined = false;
@@ -2099,6 +2069,17 @@ async fn poll_candidates(
             );
             continue;
         }
+        {
+            let store = open_state(state)?;
+            output_paths
+                .managed
+                .ensure_downloaded_proof_available_for_swap(
+                    config,
+                    &store.state.swaps,
+                    swap_id,
+                    request_id.into(),
+                )?;
+        }
         tracing::debug!(
             event = "sp1_network_candidate_poll_started",
             swap_id = key,
@@ -2783,8 +2764,6 @@ pub async fn resume(
     clients: &ProcessClients,
     state: &StateStore,
     swap_id: [u8; 32],
-    sdk_proof_path: &Path,
-    evm_proof_path: &Path,
 ) -> Result<B256> {
     let key = format!("0x{}", hex::encode(swap_id));
     let phase = open_state(state)?
@@ -2805,16 +2784,7 @@ pub async fn resume(
         phase = ?phase,
         "resuming durable SP1 proof candidates and request recovery"
     );
-    drive_proof(
-        config,
-        service,
-        clients,
-        state,
-        swap_id,
-        sdk_proof_path,
-        evm_proof_path,
-    )
-    .await
+    drive_proof(config, service, clients, state, swap_id).await
 }
 
 /// Manually add a request ID to automatic multi-candidate recovery. Local
@@ -3218,17 +3188,9 @@ impl ProofService for Sp1ProofService {
         clients: &'a ProcessClients,
         state: &'a StateStore,
         swap_id: [u8; 32],
-        sdk_proof_path: &'a Path,
-        evm_proof_path: &'a Path,
     ) -> ProofFuture<'a, B256> {
         Box::pin(crate::prover::advance_proof(
-            config,
-            self,
-            clients,
-            state,
-            swap_id,
-            sdk_proof_path,
-            evm_proof_path,
+            config, self, clients, state, swap_id,
         ))
     }
 

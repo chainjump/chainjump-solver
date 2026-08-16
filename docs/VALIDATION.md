@@ -10,12 +10,12 @@ On 2026-08-15, the solver simplification and the subsequent restart, concurrency
 proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
 cache was preserved. The current results are:
 
-- `cargo test --locked -p chainjump-solver`: 169 core library tests and one public-values
+- `cargo test --locked -p chainjump-solver`: 174 core library tests and one public-values
   integration test passed. This package has no `sp1-sdk`, SP1 prover, or SP1 JIT dependency.
-- `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests, one CLI
-  test, and one process-level logging integration test passed. Together the split packages contain
-  199 tests.
-- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 199 tests passed again
+- `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests, three CLI
+  tests, and one process-level logging integration test passed. Together the split packages contain
+  206 tests.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 206 tests passed again
   serially across the exact production composition.
 - `cargo check --locked --workspace --all-targets` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
@@ -23,8 +23,8 @@ cache was preserved. The current results are:
   production executables. The first split release build completed in 8 minutes 45 seconds; ordinary
   core tests completed without entering that SP1 thin-LTO link.
 - `cargo fmt --all -- --check`, `git diff --check`, the real example `check-config`, and `--help`
-  smoke tests for both release executables passed. Both binary names, commands, and prior help text
-  are unchanged.
+  smoke tests for both executables passed. Binary names are unchanged; artifact-producing command
+  help intentionally omits the removed arbitrary output arguments.
 - `forge fmt --check`, `forge lint`, and `forge test --force` passed; all 7 solver-owned tests ran
   against the actual sibling production contract. Solc repeated the known warning in that assumed-
   correct sibling contract about an intentionally unchecked low-level refund call.
@@ -63,6 +63,17 @@ later state session. Startup syncs the directory before accepting state. Determi
 regressions cover pre-replacement rollback and reuse, transient post-replacement recovery, and
 exhausted post-replacement retention/poison/reopen behavior. The serial 199-test workspace matrix
 and workspace clippy with warnings denied passed.
+
+On 2026-08-16, RPC diagnostic URL redaction was changed from repeated in-place suffix moves to one
+forward input scan and append-only rendering while retaining every accepted response byte. A dense
+100,000-URL regression specifically covers the one-scheme-present case that would expose two-search
+or replacement-based quadratic behavior. Manual witness and proof commands now derive only the
+runner's deterministic per-swap paths and expose no arbitrary destination arguments. Configuration
+loading reserves the whole managed directory against the loaded config, state, keys, wallet
+password, reviewed ELF, and log; writers reject a symlinked directory and preflight each final and
+partial destination against normalized and hard-link ownership by another durable swap. The serial
+206-test workspace matrix, locked workspace check/clippy with warnings denied, formatting, example
+configuration, and both help surfaces passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

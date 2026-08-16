@@ -10,12 +10,12 @@ On 2026-08-15, the solver simplification and the subsequent restart, concurrency
 proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
 cache was preserved. The current results are:
 
-- `cargo test --locked -p chainjump-solver`: 166 core library tests and one public-values
+- `cargo test --locked -p chainjump-solver`: 169 core library tests and one public-values
   integration test passed. This package has no `sp1-sdk`, SP1 prover, or SP1 JIT dependency.
 - `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests, one CLI
   test, and one process-level logging integration test passed. Together the split packages contain
-  196 tests.
-- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 196 tests passed again
+  199 tests.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 199 tests passed again
   serially across the exact production composition.
 - `cargo check --locked --workspace --all-targets` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
@@ -43,7 +43,7 @@ and trace selections, mandatory output, and separation from state/key/password/E
 tests cover owner-only creation, append behavior, rejection of public and symlinked files, resolved
 config-path and hard-link aliases, and URL redaction in rendered error chains. A real
 solver subprocess test verifies parseable JSON metadata and `0600` direct-file output for both
-startup and failure events. The serial 196-test workspace matrix, locked workspace check, clippy
+startup and failure events. The serial 199-test workspace matrix, locked workspace check, clippy
 with warnings denied, formatting, `git diff --check`, example `check-config`, and both binary builds
 passed without an Ethereum/Monero write or SP1 request.
 
@@ -53,8 +53,16 @@ error data except for complete HTTP(S) locators, while non-success HTTP and malf
 retain their complete accepted body under the existing 32 MiB response limit; invalid UTF-8 is
 encoded as complete hexadecimal bytes. Four loopback-server regressions exercise Ethereum and
 Monero JSON-RPC errors and HTTP bodies longer than 16 KiB, and a separate renderer regression covers
-exact non-UTF-8 preservation. The serial 196-test workspace matrix and workspace clippy with
+exact non-UTF-8 preservation. The serial 199-test workspace matrix and workspace clippy with
 warnings denied passed.
+
+On 2026-08-16, state persistence was made commit-point aware. The parent directory is now opened
+before rename, directory sync is retried three times, pre-replacement failures restore the old
+snapshot, and exhausted post-replacement failures retain the new snapshot while poisoning every
+later state session. Startup syncs the directory before accepting state. Deterministic injected-I/O
+regressions cover pre-replacement rollback and reuse, transient post-replacement recovery, and
+exhausted post-replacement retention/poison/reopen behavior. The serial 199-test workspace matrix
+and workspace clippy with warnings denied passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
@@ -81,7 +89,7 @@ one-base-unit boundaries, overflow, noncanonical syntax, per-PGU integral-base-u
 round-trip preservation of every previous example value. The real `check-config` CLI accepts the
 revised example.
 
-The 71 regression tests added across the recent fixes now provide executed offline coverage for:
+The 74 regression tests added across the recent fixes now provide executed offline coverage for:
 
 - fresh-intent `N + 1` anchoring, changed creation hashes, complete live-snapshot changes, manual
   fresh-bid prohibition, and speculative-reservation cleanup;
@@ -95,7 +103,8 @@ The 71 regression tests added across the recent fixes now provide executed offli
   mode;
 - state-file URI/domain/signature bounds, candidate-to-attempt and timestamp binding, malformed
   artifact retry invariants, exact-deadline history acceptance without timely-request status, strict
-  rejection of legacy state/config fields, and atomic artifact replacement/capacity behavior;
+  rejection of legacy state/config fields, commit-aware state replacement with parent-sync retry and
+  fail-stop poisoning, and atomic artifact replacement/capacity behavior;
 - `do_not_relay` one-destination wallet construction with one or several inputs, disjoint concurrent
   key-image reservations, current-spendability balance accounting, primary-recipient rejection,
   durable thaw-before-state-delete ordering, store-failure re-freezing, restart reconciliation of

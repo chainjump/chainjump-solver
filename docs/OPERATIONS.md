@@ -213,14 +213,21 @@ preserved in state; new bids halt rather than risk reusing it.
   fix, stop the runner and explicitly acknowledge each exact loss with `resume-bidding`. Status
   reports the active latch as `newBiddingHaltedForBondLoss`.
 - Fatal: state decoding, permissions, trust-domain, signed-transaction, or nonce invariants cannot
-  be established, or a worker panics. The process exits so the supervisor alerts the operator. Do
-  not edit state to make it start; restore/inspect the durable file and correct the trust boundary.
+  be established; a post-replacement directory sync exhausts its retries and poisons the shared
+  state store; or a worker panics. The process exits so the supervisor alerts the operator. Do not
+  edit state to make it start; preserve the replaced snapshot, inspect the storage error, and
+  correct the durability or trust boundary.
 
 The state file uses one strict schema. Completed records are removed only after any signed EVM nonce
 has a canonical receipt, every Monero reservation is released, and every ambiguous prover invocation
 is resolved or expired; bond-loss evidence remains durable. The next EVM nonce is stored separately
 from swap history. Saves and opens enforce a 16 MiB limit; a failed save leaves the preceding valid
-file and the shared in-memory snapshot unchanged.
+file and shared in-memory snapshot unchanged only when failure occurs before atomic replacement.
+The parent directory is opened before rename and its post-rename sync is attempted three times. If
+all attempts fail, the state path and process snapshot both retain the new state, every subsequent
+state session is rejected, and the runner stops. Startup syncs the directory before loading state;
+a supervisor restart therefore proceeds only once that durability operation succeeds. Alert on
+`state_persist_durability_uncertain` and preserve both the log and state file for investigation.
 
 The autonomous runner writes sensitive files below `<state-file>.artifacts/`. Before decoding a
 fulfilled response, it atomically saves the bounded bytes at a path containing both the swap ID and

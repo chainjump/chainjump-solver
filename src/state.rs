@@ -4,7 +4,10 @@
 //! worker tasks. Mutations are serialized in-process and persisted before an
 //! irreversible network action. An interrupted unrelayed Monero preparation is
 //! intentionally retryable because the wallet has not committed or broadcast
-//! the lost transaction.
+//! the lost transaction. Persistence failures are classified around the atomic
+//! rename commit point: only pre-rename failures roll memory back, while an
+//! exhausted post-rename directory-sync failure retains the new snapshot and
+//! poisons all further access until process restart.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -12,7 +15,10 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     str::FromStr as _,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -26,6 +32,7 @@ use crate::{
 };
 
 const MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const STATE_DIRECTORY_SYNC_ATTEMPTS: usize = 3;
 
 /// Canonical evidence that this solver's winning bond became unrecoverable.
 /// This is separate from the temporary recovery hold. Evidence is never
@@ -1491,6 +1498,7 @@ pub struct StateStore {
     path: PathBuf,
     domain: StateDomain,
     state: Mutex<SolverState>,
+    durability_poisoned: AtomicBool,
 }
 
 /// A short, synchronous state access guard.
@@ -1510,6 +1518,14 @@ impl StateStore {
         let parent = parent_directory(path);
         prepare_state_directory(parent)?;
         ensure_not_symlink(path)?;
+        let directory = open_state_directory(parent)?;
+        sync_state_directory_with_retry(&OperatingSystemStatePersistence, &directory, parent)
+            .with_context(|| {
+                format!(
+                    "establishing state-directory durability before opening {}",
+                    path.display()
+                )
+            })?;
 
         let existed = path.exists();
         let mut encoded_bytes = 0u64;
@@ -1550,12 +1566,14 @@ impl StateStore {
             path: path.to_path_buf(),
             domain: domain.clone(),
             state: Mutex::new(state),
+            durability_poisoned: AtomicBool::new(false),
         })
     }
 
     #[doc(hidden)]
     pub fn session(&self) -> Result<StateSession<'_>> {
         let state = self.lock()?;
+        self.ensure_usable()?;
         let original = state.clone();
         Ok(StateSession {
             store: self,
@@ -1569,11 +1587,26 @@ impl StateStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("solver state mutex is poisoned"))
     }
+
+    fn ensure_usable(&self) -> Result<()> {
+        ensure!(
+            !self.durability_poisoned.load(Ordering::Acquire),
+            "solver state store is poisoned after a replaced snapshot could not be made directory-durable; repair storage and restart the process"
+        );
+        Ok(())
+    }
 }
 
 impl StateSession<'_> {
-    /// Validate, fsync, and atomically replace the durable snapshot.
+    /// Validate, fsync, and atomically replace the durable snapshot. If the
+    /// replacement succeeds but directory synchronization cannot, retain the
+    /// new snapshot and poison the repository rather than rolling back.
     pub fn save(&mut self) -> Result<()> {
+        self.save_with(&OperatingSystemStatePersistence)
+    }
+
+    fn save_with<P: StatePersistence>(&mut self, persistence: &P) -> Result<()> {
+        self.store.ensure_usable()?;
         let started = Instant::now();
         let mut next = self.state.clone();
         tracing::debug!(
@@ -1587,20 +1620,56 @@ impl StateSession<'_> {
         let result = (|| {
             next.synchronize_next_evm_nonce()?;
             next.validate(&self.store.domain)?;
-            persist_state(&self.store.path, &next)
-        })();
+            Ok(())
+        })()
+        .map_err(PersistStateFailure::BeforeReplace)
+        .and_then(|()| persist_state_with(&self.store.path, &next, persistence));
         let encoded_bytes = match result {
             Ok(encoded_bytes) => encoded_bytes,
-            Err(error) => {
+            Err(PersistStateFailure::BeforeReplace(error)) => {
                 let error_chain = crate::logging::render_error(&error);
                 tracing::error!(
                     event = "state_persist_failed",
                     state.path = %self.store.path.display(),
+                    state.replaced = false,
+                    state.store_poisoned = false,
                     error = error_chain,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "durable state persistence failed; restoring the prior in-memory snapshot"
+                    "state persistence failed before atomic replacement; restoring the prior in-memory snapshot"
                 );
                 *self.state = self.original.clone();
+                return Err(error);
+            }
+            Err(PersistStateFailure::AfterReplace {
+                error,
+                encoded_bytes,
+            }) => {
+                // The namespace already exposes `next`. Rolling memory back at
+                // this point would split the process view from the state path
+                // and permit a later stale snapshot to overwrite it. Retain
+                // the replaced snapshot and make every future session fail so
+                // the process cannot perform another state-derived action.
+                *self.state = next.clone();
+                self.original = next;
+                self.store
+                    .durability_poisoned
+                    .store(true, Ordering::Release);
+                let error = error.context(
+                    "solver state was atomically replaced but its parent directory could not be synchronized; durability is uncertain and the state store is poisoned",
+                );
+                let error_chain = crate::logging::render_error(&error);
+                tracing::error!(
+                    event = "state_persist_durability_uncertain",
+                    state.path = %self.store.path.display(),
+                    state.replaced = true,
+                    state.store_poisoned = true,
+                    state.encoded_bytes = encoded_bytes,
+                    state.swap_count = self.state.swaps.len(),
+                    state.next_evm_nonce = ?self.state.next_evm_nonce,
+                    error = error_chain,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "state path contains the new snapshot but directory durability is uncertain; refusing all further state access until restart"
+                );
                 return Err(error);
             }
         };
@@ -1632,34 +1701,82 @@ fn decode_state(encoded: &[u8], path: &Path) -> Result<SolverState> {
         .with_context(|| format!("decoding solver state {}", path.display()))
 }
 
-fn persist_state(path: &Path, state: &SolverState) -> Result<usize> {
-    let encoded = serde_json::to_vec_pretty(state).context("encoding solver state")?;
-    ensure!(
-        encoded.len() <= MAX_STATE_FILE_BYTES,
-        "solver state exceeds the 16 MiB durable limit"
-    );
-    let parent = parent_directory(path);
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary state in {}", parent.display()))?;
-    set_private_permissions(temporary.as_file())?;
-    temporary
-        .write_all(&encoded)
-        .context("writing temporary solver state")?;
-    temporary
-        .flush()
-        .context("flushing temporary solver state")?;
-    temporary
-        .as_file()
-        .sync_all()
-        .context("syncing temporary solver state")?;
+#[derive(Debug)]
+enum PersistStateFailure {
+    BeforeReplace(anyhow::Error),
+    AfterReplace {
+        error: anyhow::Error,
+        encoded_bytes: usize,
+    },
+}
+
+trait StatePersistence {
+    fn before_replace(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_directory(&self, directory: &File) -> std::io::Result<()>;
+}
+
+struct OperatingSystemStatePersistence;
+
+impl StatePersistence for OperatingSystemStatePersistence {
+    fn sync_directory(&self, directory: &File) -> std::io::Result<()> {
+        directory.sync_all()
+    }
+}
+
+fn persist_state_with<P: StatePersistence>(
+    path: &Path,
+    state: &SolverState,
+    persistence: &P,
+) -> std::result::Result<usize, PersistStateFailure> {
+    let prepared = (|| -> Result<_> {
+        let encoded = serde_json::to_vec_pretty(state).context("encoding solver state")?;
+        ensure!(
+            encoded.len() <= MAX_STATE_FILE_BYTES,
+            "solver state exceeds the 16 MiB durable limit"
+        );
+        let parent = parent_directory(path);
+        // Acquire the directory handle before the commit point. After rename,
+        // no fallible path lookup is needed to make the new name durable.
+        let directory = open_state_directory(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("creating temporary state in {}", parent.display()))?;
+        set_private_permissions(temporary.as_file())?;
+        temporary
+            .write_all(&encoded)
+            .context("writing temporary solver state")?;
+        temporary
+            .flush()
+            .context("flushing temporary solver state")?;
+        temporary
+            .as_file()
+            .sync_all()
+            .context("syncing temporary solver state")?;
+        persistence
+            .before_replace()
+            .context("preparing to replace solver state")?;
+        Ok((encoded, directory, temporary))
+    })()
+    .map_err(PersistStateFailure::BeforeReplace)?;
+
+    let (encoded, directory, temporary) = prepared;
     temporary
         .persist(path)
         .map_err(|error| error.error)
-        .with_context(|| format!("replacing solver state {}", path.display()))?;
-    File::open(parent)
-        .with_context(|| format!("opening state directory {}", parent.display()))?
-        .sync_all()
-        .with_context(|| format!("syncing state directory {}", parent.display()))?;
+        .with_context(|| format!("replacing solver state {}", path.display()))
+        .map_err(PersistStateFailure::BeforeReplace)?;
+
+    let parent = parent_directory(path);
+    if let Err(error) = sync_state_directory_with_retry(persistence, &directory, parent)
+        .with_context(|| format!("syncing state directory {}", parent.display()))
+    {
+        return Err(PersistStateFailure::AfterReplace {
+            error,
+            encoded_bytes: encoded.len(),
+        });
+    }
     Ok(encoded.len())
 }
 
@@ -1752,6 +1869,59 @@ fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+fn open_state_directory(path: &Path) -> Result<File> {
+    let directory =
+        File::open(path).with_context(|| format!("opening state directory {}", path.display()))?;
+    ensure!(
+        directory
+            .metadata()
+            .with_context(|| format!("reading opened state directory {}", path.display()))?
+            .is_dir(),
+        "opened state parent is not a directory: {}",
+        path.display()
+    );
+    Ok(directory)
+}
+
+fn sync_state_directory_with_retry<P: StatePersistence>(
+    persistence: &P,
+    directory: &File,
+    path: &Path,
+) -> std::io::Result<()> {
+    let mut last_error = None;
+    for attempt in 1..=STATE_DIRECTORY_SYNC_ATTEMPTS {
+        match persistence.sync_directory(directory) {
+            Ok(()) => {
+                if attempt != 1 {
+                    tracing::info!(
+                        event = "state_directory_sync_recovered",
+                        state.directory = %path.display(),
+                        attempt,
+                        "state-directory synchronization succeeded after a retry"
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "state_directory_sync_failed",
+                    state.directory = %path.display(),
+                    attempt,
+                    attempts = STATE_DIRECTORY_SYNC_ATTEMPTS,
+                    error.kind = ?error.kind(),
+                    error = %error,
+                    "state-directory synchronization attempt failed"
+                );
+                last_error = Some(error);
+                if attempt != STATE_DIRECTORY_SYNC_ATTEMPTS {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+    Err(last_error.expect("at least one state-directory sync attempt is configured"))
 }
 
 fn prepare_state_directory(path: &Path) -> Result<()> {
@@ -1869,8 +2039,8 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 mod tests {
     use super::{
         BondLoss, BondLossReason, MAX_STATE_FILE_BYTES, PaymentPhase, ProofRequestCandidate,
-        ProofSubmissionAttempt, ProofSubmissionStatus, SharedStage, SharedStagePending,
-        SolverState, SwapRecord, parent_directory,
+        ProofSubmissionAttempt, ProofSubmissionStatus, STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage,
+        SharedStagePending, SolverState, StatePersistence, SwapRecord, parent_directory,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -1880,7 +2050,7 @@ mod tests {
         rpc::types::AccessList,
         signers::{SignerSync as _, local::PrivateKeySigner},
     };
-    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
+    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt as _, path::Path};
 
     const CONTRACT: &str = "0x1111111111111111111111111111111111111111";
     const SWAP: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1926,6 +2096,54 @@ mod tests {
         }
     }
 
+    struct FaultingStatePersistence {
+        fail_before_replace: bool,
+        remaining_directory_sync_failures: Cell<usize>,
+        directory_sync_attempts: Cell<usize>,
+    }
+
+    impl FaultingStatePersistence {
+        fn before_replace() -> Self {
+            Self {
+                fail_before_replace: true,
+                remaining_directory_sync_failures: Cell::new(0),
+                directory_sync_attempts: Cell::new(0),
+            }
+        }
+
+        fn fail_directory_syncs(count: usize) -> Self {
+            Self {
+                fail_before_replace: false,
+                remaining_directory_sync_failures: Cell::new(count),
+                directory_sync_attempts: Cell::new(0),
+            }
+        }
+    }
+
+    impl StatePersistence for FaultingStatePersistence {
+        fn before_replace(&self) -> std::io::Result<()> {
+            if self.fail_before_replace {
+                return Err(std::io::Error::other(
+                    "injected pre-replacement persistence failure",
+                ));
+            }
+            Ok(())
+        }
+
+        fn sync_directory(&self, directory: &fs::File) -> std::io::Result<()> {
+            self.directory_sync_attempts
+                .set(self.directory_sync_attempts.get() + 1);
+            let remaining = self.remaining_directory_sync_failures.get();
+            if remaining != 0 {
+                self.remaining_directory_sync_failures.set(remaining - 1);
+                return Err(std::io::Error::other(
+                    "injected post-replacement directory sync failure",
+                ));
+            }
+            directory.sync_all()
+        }
+    }
+
     fn signer() -> PrivateKeySigner {
         format!("0x{}", "01".repeat(32)).parse().unwrap()
     }
@@ -1936,6 +2154,21 @@ mod tests {
             contract_address: CONTRACT.to_owned(),
             ethereum_signer_address: format!("{:#x}", signer().address()),
         }
+    }
+
+    fn read_state(path: &Path) -> SolverState {
+        super::decode_state(&fs::read(path).unwrap(), path).unwrap()
+    }
+
+    fn repository_with_bid(path: &Path) -> super::StateStore {
+        let repository = super::StateStore::open(path, &domain()).unwrap();
+        let mut session = repository.session().unwrap();
+        let record = session.state.record_mut(SWAP).unwrap();
+        populate_bid(record, 0);
+        record.advance(PaymentPhase::BidBroadcast).unwrap();
+        session.save().unwrap();
+        drop(session);
+        repository
     }
 
     fn signed_transaction(swap_id: &str, bid: u64, nonce: u64) -> (String, String) {
@@ -2204,6 +2437,84 @@ mod tests {
         record.sdk_proof_path = Some("swap.proof".into());
         record.evm_proof_path = Some("swap.evm-proof.hex".into());
         record.validate().unwrap();
+    }
+
+    #[test]
+    fn pre_replace_failure_rolls_back_and_store_remains_usable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let repository = repository_with_bid(&path);
+        let original_file = fs::read(&path).unwrap();
+
+        let persistence = FaultingStatePersistence::before_replace();
+        let mut session = repository.session().unwrap();
+        session.state.record_mut(SWAP).unwrap().recovery_required = true;
+        let error = session.save_with(&persistence).unwrap_err();
+        assert!(format!("{error:#}").contains("injected pre-replacement persistence failure"));
+        assert!(!session.state.recovery_required());
+        drop(session);
+
+        assert_eq!(fs::read(&path).unwrap(), original_file);
+        let mut retry = repository.session().unwrap();
+        retry.state.record_mut(SWAP).unwrap().recovery_required = true;
+        retry.save().unwrap();
+        assert!(read_state(&path).recovery_required());
+    }
+
+    #[test]
+    fn transient_post_replace_sync_failure_retries_without_poisoning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let repository = repository_with_bid(&path);
+
+        let persistence =
+            FaultingStatePersistence::fail_directory_syncs(STATE_DIRECTORY_SYNC_ATTEMPTS - 1);
+        let mut session = repository.session().unwrap();
+        session.state.record_mut(SWAP).unwrap().recovery_required = true;
+        session.save_with(&persistence).unwrap();
+        assert_eq!(
+            persistence.directory_sync_attempts.get(),
+            STATE_DIRECTORY_SYNC_ATTEMPTS
+        );
+        drop(session);
+
+        assert!(repository.session().unwrap().state.recovery_required());
+        assert!(read_state(&path).recovery_required());
+    }
+
+    #[test]
+    fn exhausted_post_replace_sync_failure_retains_new_state_and_poisons_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let repository = repository_with_bid(&path);
+
+        let persistence =
+            FaultingStatePersistence::fail_directory_syncs(STATE_DIRECTORY_SYNC_ATTEMPTS);
+        let mut session = repository.session().unwrap();
+        session.state.record_mut(SWAP).unwrap().recovery_required = true;
+        let error = session.save_with(&persistence).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("state store is poisoned"));
+        assert!(rendered.contains("injected post-replacement directory sync failure"));
+        assert_eq!(
+            persistence.directory_sync_attempts.get(),
+            STATE_DIRECTORY_SYNC_ATTEMPTS
+        );
+        assert!(session.state.recovery_required());
+        assert!(read_state(&path).recovery_required());
+        assert!(session.save().unwrap_err().to_string().contains("poisoned"));
+        drop(session);
+
+        assert!(
+            repository
+                .session()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("poisoned")
+        );
+        let reopened = super::StateStore::open(&path, &domain()).unwrap();
+        assert!(reopened.session().unwrap().state.recovery_required());
     }
 
     #[test]

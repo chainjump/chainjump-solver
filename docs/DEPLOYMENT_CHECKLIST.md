@@ -199,6 +199,12 @@ Therefore the fresh-proof/measurement gate is open.
   fixed `WorkingDirectory`, order the persistent mount before the service, and verify restart never
   overlaps two solver processes. Hard-kill the machine in each durable active phase and confirm the
   normal `run` command resumes every swap within the remaining protocol deadline.
+- Verify the state filesystem supports directory fsync and alert on
+  `state_persist_durability_uncertain`. Rehearse a pre-rename write failure and confirm the prior
+  snapshot remains usable. Rehearse exhausted post-rename directory-sync failures and confirm the
+  replaced snapshot remains both in memory and at the state path, all further state access fails,
+  and the runner stops without writing a stale snapshot. Confirm restart remains blocked while the
+  directory cannot be synced and loads the replaced snapshot after storage recovers.
 - Rehearse both bond-loss evidence paths: a confirmed live winning swap at its exact deadline and a
   confirmed `SwapExpired` event after terminal-state deletion. Verify `status` retains the exact
   evidence, every fresh bid is rejected after restart, no successful operation clears the latch,

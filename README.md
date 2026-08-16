@@ -411,7 +411,13 @@ nonce is canonically consumed and all input reservations are released; bond-loss
 durable separately. A possibly relayed but still unconfirmed payment retains its terminal record
 and freezes, halting new bids rather than risking reuse. A save
 is refused before replacing the last recoverable file if JSON would exceed 16 MiB. The durable EVM
-nonce high-water mark survives terminal-record removal.
+nonce high-water mark survives terminal-record removal. Each save opens the parent directory before
+renaming, syncs the temporary file, atomically replaces the state path, and retries the parent
+directory sync up to three times. A failure before replacement restores the prior in-memory
+snapshot. If every post-replacement directory sync fails, the process retains the new snapshot,
+poisons the shared state store, and stops rather than allowing stale memory to overwrite the new
+path. Startup also syncs the parent directory before accepting a snapshot, so a persistent storage
+fault prevents automatic recovery from proceeding.
 
 Witness and proof artifacts are first written and synced at exact `.partial` paths, then atomically
 replace the final path followed by a parent-directory sync. Each bounded SP1 response is likewise

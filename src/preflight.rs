@@ -1,6 +1,8 @@
 //! Mandatory solver preflight for every bid.
 
-use alloy::primitives::{Address, U256};
+use std::time::Instant;
+
+use alloy::primitives::{Address, B256, U256};
 use anyhow::{Context, Result, ensure};
 use num_bigint::BigUint;
 use serde::Serialize;
@@ -64,6 +66,13 @@ pub async fn preflight(
     swap_id: [u8; 32],
     proposed_bid: u64,
 ) -> Result<PreflightReport> {
+    tracing::info!(
+        event = "preflight_started",
+        swap_id = %B256::from(swap_id),
+        bid.xmr_atomic = proposed_bid,
+        eth_profitability_check_enabled = config.policy.enable_eth_profitability_check,
+        "starting mandatory new-exposure preflight"
+    );
     config.validate()?;
     let fiat_quote = clients.prices.quote().await?;
     preflight_with_quote(config, clients, swap_id, proposed_bid, &fiat_quote).await
@@ -79,6 +88,7 @@ pub(crate) async fn preflight_with_quote(
     proposed_bid: u64,
     fiat_quote: &FiatQuote,
 ) -> Result<PreflightReport> {
+    let started = Instant::now();
     config.validate()?;
     fiat_quote.ensure_fresh()?;
     clients.ensure_new_exposure_provider_agreement().await?;
@@ -107,6 +117,19 @@ pub(crate) async fn preflight_with_quote(
         maximum_fiat_bid,
         wei_per_atomic_xmr,
     )?;
+    tracing::debug!(
+        event = "preflight_intent_policy_validated",
+        swap_id = %B256::from(swap_id),
+        bid.proposed_xmr_atomic = proposed_bid,
+        bid.current_best_xmr_atomic = swap.best_xmr_amount,
+        bid.maximum_fiat_xmr_atomic = maximum_fiat_bid,
+        bid.maximum_economic_xmr_atomic = ?intent.maximum_economic_bid,
+        intent.principal_wei = %swap.eth_principal,
+        intent.auction_end_timestamp = intent.auction_end,
+        intent.deadline_timestamp = intent.deadline,
+        intent.settlement_window_seconds = intent.settlement_window,
+        "validated live intent and configured economic policy"
+    );
 
     let wallet_validation = wallet.validate_address(&intent.recipient_address).await?;
     validate_wallet_recipient(intent.local_address_kind, &wallet_validation)?;
@@ -133,6 +156,20 @@ pub(crate) async fn preflight_with_quote(
     ensure!(
         wallet_balance.unlocked_balance >= required_atomic,
         "wallet has insufficient unlocked XMR including fee reserve"
+    );
+    tracing::debug!(
+        event = "preflight_monero_capacity_validated",
+        swap_id = %B256::from(swap_id),
+        monero.trusted_tip = monero_tip,
+        monero.network_difficulty = %network_difficulty,
+        wallet.height = wallet_height,
+        wallet.unlocked_atomic = wallet_balance.unlocked_balance,
+        payment.required_atomic = required_atomic,
+        payment.amount_atomic = proposed_bid,
+        payment.fee_reserve_atomic = config.monero.fee_reserve_atomic()?,
+        qualification.candidate_blocks = strategy.timing.candidate_blocks,
+        qualification.probability_ppm = strategy.timing.probability_ppm,
+        "validated trusted Monero state, wallet readiness, and spendable capacity"
     );
 
     let bond = ChainjumpContract::solver_bond(swap.eth_principal, deployment.bond_bps)?;
@@ -161,6 +198,22 @@ pub(crate) async fn preflight_with_quote(
     ensure!(
         bidder_eth_balance >= required_eth,
         "bidder lacks ETH for the bond and configured transaction gas reserve"
+    );
+
+    tracing::info!(
+        event = "preflight_completed",
+        swap_id = %B256::from(swap_id),
+        bid.xmr_atomic = proposed_bid,
+        bond.wei = %bond,
+        gas.reserve_wei = %gas_reserve,
+        bidder.balance_wei = %bidder_eth_balance,
+        evm.block_number = clock.number,
+        evm.timestamp = clock.timestamp,
+        evm.base_fee_wei_per_gas = %clock.base_fee_per_gas,
+        monero.tip = monero_tip,
+        qualification.probability_ppm = strategy.timing.probability_ppm,
+        elapsed_ms = started.elapsed().as_millis(),
+        "mandatory new-exposure preflight passed"
     );
 
     Ok(PreflightReport {
@@ -337,7 +390,15 @@ pub(crate) async fn trusted_daemon_state(daemon: &MoneroDaemon) -> Result<(u64, 
         expected.height == tip && expected.hash.eq_ignore_ascii_case(&info.top_block_hash),
         "trusted Monero daemon tip metadata is internally inconsistent"
     );
-    Ok((tip, parse_wide_difficulty(&expected.wide_difficulty)?))
+    let difficulty = parse_wide_difficulty(&expected.wide_difficulty)?;
+    tracing::debug!(
+        event = "trusted_monero_state_validated",
+        monero.tip = tip,
+        monero.tip_hash = expected.hash,
+        monero.network_difficulty = %difficulty,
+        "cross-validated trusted Monero daemon tip metadata"
+    );
+    Ok((tip, difficulty))
 }
 
 /// Use remote relay heights only as an admission-health signal. They never
@@ -353,22 +414,33 @@ pub(crate) async fn ensure_remote_daemon_heights(
         remote_daemons.len() == config.monero.rebroadcast_daemon_urls.len(),
         "remote Monero daemon client count differs from configuration"
     );
-    for (url, daemon) in config
+    for (index, (url, daemon)) in config
         .monero
         .rebroadcast_daemon_urls
         .iter()
         .zip(remote_daemons)
+        .enumerate()
     {
         let info = daemon.info().await.with_context(|| {
-            format!("new bidding halted: checking remote Monero daemon height at {url}")
+            format!("new bidding halted: checking remote Monero daemon provider {index}")
         })?;
         let remote_tip = info.height - 1;
         ensure_remote_tip_skew(
             trusted_tip,
             remote_tip,
             config.monero.maximum_tip_skew_blocks,
-            url.as_str(),
+            &format!("provider {index}"),
         )?;
+        tracing::debug!(
+            event = "monero_relay_tip_validated",
+            provider.index = index,
+            provider.host = url.host_str().unwrap_or("unknown"),
+            monero.trusted_tip = trusted_tip,
+            monero.remote_tip = remote_tip,
+            monero.tip_skew_blocks = trusted_tip.abs_diff(remote_tip),
+            monero.maximum_tip_skew_blocks = config.monero.maximum_tip_skew_blocks,
+            "validated propagation-only daemon height for new-bid admission"
+        );
     }
     Ok(())
 }
@@ -403,6 +475,13 @@ pub(crate) async fn ensure_wallet_ready(
     ensure!(
         height == expected_height,
         "Monero wallet height {height} differs from trusted daemon height {expected_height}"
+    );
+    tracing::debug!(
+        event = "monero_wallet_readiness_validated",
+        wallet.height = height,
+        daemon.height = expected_height,
+        wallet.primary_address_validated = true,
+        "validated account-zero wallet identity and synchronization without logging its address"
     );
     Ok((address, height))
 }
@@ -440,9 +519,23 @@ fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u1
         "principal does not cover configured fixed costs and profit"
     );
     let affordable = (principal - fixed_costs) / wei_per_atomic_xmr;
-    Ok(u64::try_from(affordable)
+    let maximum = u64::try_from(affordable)
         .unwrap_or(u64::MAX)
-        .min(config.policy.maximum_xmr_atomic()?))
+        .min(config.policy.maximum_xmr_atomic()?);
+    tracing::debug!(
+        event = "optional_eth_profitability_calculated",
+        principal.wei = %principal,
+        xmr.wei_per_atomic = %wei_per_atomic_xmr,
+        monero_fee_cost.wei = %fee_cost,
+        minimum_profit.wei = %minimum_profit_wei,
+        estimated_proof_cost.wei = %estimated_proof_cost_wei,
+        estimated_evm_cost.wei = %estimated_evm_cost_wei,
+        fixed_costs.wei = %fixed_costs,
+        affordable.xmr_atomic = %affordable,
+        maximum.xmr_atomic = maximum,
+        "calculated optional ETH-denominated maximum bid"
+    );
+    Ok(maximum)
 }
 
 pub(crate) fn ensure_minimum_payment_height_is_relayable(
@@ -554,6 +647,20 @@ fn qualification_timing(
         probability_ppm >= config.policy.minimum_qualification_probability_ppm,
         "honest-chain qualification probability {probability_ppm} ppm is below configured minimum {} ppm",
         config.policy.minimum_qualification_probability_ppm
+    );
+    tracing::debug!(
+        event = "qualification_probability_calculated",
+        settlement_window_seconds = settlement_window,
+        reserved_seconds = reserved,
+        usable_work_seconds = work_time,
+        candidate_blocks,
+        monero_block_seconds = MONERO_BLOCK_SECONDS,
+        network_difficulty = %network_difficulty,
+        required_difficulty = %required_difficulty,
+        maximum_difficulty_multiplier = %config.policy.maximum_difficulty_multiplier,
+        qualification_probability_ppm = probability_ppm,
+        minimum_probability_ppm = config.policy.minimum_qualification_probability_ppm,
+        "calculated conservative honest-chain qualification probability"
     );
     Ok(QualificationTiming {
         candidate_blocks,

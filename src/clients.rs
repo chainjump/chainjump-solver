@@ -30,6 +30,12 @@ impl ProcessClients {
     /// Ethereum cohort. Other Ethereum providers are attested before they may
     /// join a later strict or recovery read view.
     pub async fn new(config: &Config) -> Result<Self> {
+        tracing::debug!(
+            event = "process_clients_initializing",
+            ethereum.provider_count = config.ethereum.secondary_rpc_urls.len() + 1,
+            monero.relay_provider_count = config.monero.rebroadcast_daemon_urls.len(),
+            "initializing process-owned network clients"
+        );
         let ethereum = ChainjumpContract::connect(&config.ethereum, true).await?;
         // Startup must not strand durable swaps merely because one configured
         // provider is down. The code-hash-attested freshest view verifies the
@@ -40,6 +46,17 @@ impl ProcessClients {
             .await?
             .verify_reviewed_deployment()
             .await?;
+        tracing::info!(
+            event = "deployment_attested",
+            ethereum.contract_address = config.ethereum.contract_address,
+            deployment.verifier = %deployment.verifier,
+            deployment.program_vkey = %deployment.program_vkey,
+            deployment.bond_bps = deployment.bond_bps,
+            deployment.auction_seconds = deployment.auction_seconds,
+            deployment.minimum_settlement_window_seconds = deployment.minimum_settlement_window_seconds,
+            deployment.maximum_settlement_window_seconds = deployment.maximum_settlement_window_seconds,
+            "attested reviewed deployment through the freshest reachable cohort"
+        );
         let monero = MoneroDaemon::new(config.monero.daemon_url.clone())?;
         let monero_relays = config
             .monero
@@ -58,6 +75,10 @@ impl ProcessClients {
         };
         let wallet = MoneroWallet::new(config.monero.wallet_rpc_url.clone(), credentials)?;
         let prices = PriceOracle::new(&config.pricing)?;
+        tracing::debug!(
+            event = "process_clients_initialized",
+            "initialized Ethereum, Monero, wallet, relay, and pricing clients"
+        );
         Ok(Self {
             ethereum,
             deployment,
@@ -79,6 +100,10 @@ impl ProcessClients {
     /// reserved for a swap whose bid transaction is already durable; all raw
     /// Ethereum transaction broadcasts still fan out to every configured RPC.
     pub async fn for_in_progress_swap(&self) -> Result<Self> {
+        tracing::debug!(
+            event = "in_progress_provider_view_requested",
+            "selecting freshest validated Ethereum provider cohort"
+        );
         let mut clients = self.clone();
         clients.ethereum = self.ethereum.freshest_provider_view().await?;
         Ok(clients)
@@ -96,14 +121,26 @@ impl ProcessClients {
         );
         let mut ready = self.strict_ethereum_ready.lock().await;
         if *ready {
+            tracing::debug!(
+                event = "strict_provider_attestation_cache_hit",
+                "all-provider deployment attestation was already completed"
+            );
             return Ok(());
         }
+        tracing::debug!(
+            event = "strict_provider_attestation_started",
+            "attesting all configured Ethereum providers before new exposure"
+        );
         let deployment = self.ethereum.verify_reviewed_deployment().await?;
         ensure!(
             deployment == self.deployment,
             "strict Ethereum providers returned deployment values which differ from the recovery view"
         );
         *ready = true;
+        tracing::info!(
+            event = "strict_provider_attestation_completed",
+            "all configured Ethereum providers agreed on the reviewed deployment"
+        );
         Ok(())
     }
 

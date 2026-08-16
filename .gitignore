@@ -7,6 +7,7 @@
 *.key
 *.password
 *.secret
+*.log
 *.proof
 *.network-proof
 *.network-proof.partial

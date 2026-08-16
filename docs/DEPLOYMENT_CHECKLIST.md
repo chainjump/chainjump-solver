@@ -80,6 +80,15 @@ Therefore the fresh-proof/measurement gate is open.
   halts only new bids while committed swaps continue.
 - Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request.
+- Configure `[logging]` at `debug`/JSON for the preliminary deployment. Verify process start/failure,
+  panic backtrace, provider-selection, durable-state, ambiguity-marker, transaction, payment,
+  proof-attempt, deadline, and terminal events reach the monitored collector. Confirm the direct
+  file, if enabled, is created owner-only and rejects public/symlinked targets. Treat logs as
+  sensitive operational evidence, monitor retention and disk headroom, rehearse journal export and
+  encrypted incident preservation, and verify rotation is performed only by restarting a drained
+  process. Confirm logs are never used as recovery state and that configured secrets, raw/signed
+  transactions, key images, witness/proof contents, signed proof requests, artifact URLs, RPC
+  bodies, and full RPC URLs are absent from collected fixtures.
 - Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
   strict 10% component-price and provider-ratio TWAP boundaries, the exact 2% cross-provider ratio

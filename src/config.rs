@@ -39,12 +39,72 @@ pub struct StateDomain {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub logging: LoggingConfig,
     pub ethereum: EthereumConfig,
     pub monero: MoneroConfig,
     pub pricing: PricingConfig,
     pub policy: PolicyConfig,
     pub proof: ProofConfig,
     pub storage: StorageConfig,
+}
+
+/// Process diagnostics. Debug is the deliberate default while the solver is
+/// deployment-candidate software; logs remain observational rather than
+/// recovery state.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    pub level: LogLevel,
+    #[serde(default = "default_log_format")]
+    pub format: LogFormat,
+    #[serde(default = "default_stderr_logging")]
+    pub stderr: bool,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: default_log_format(),
+            stderr: default_stderr_logging(),
+            file: None,
+        }
+    }
+}
+
+/// Maximum verbosity emitted by solver-owned targets.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+/// On-disk/stderr event encoding.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Json,
+    Compact,
+}
+
+const fn default_log_level() -> LogLevel {
+    LogLevel::Debug
+}
+
+const fn default_log_format() -> LogFormat {
+    LogFormat::Json
+}
+
+const fn default_stderr_logging() -> bool {
+    true
 }
 
 /// Ethereum connectivity, signer, and inclusion policy.
@@ -303,6 +363,37 @@ impl Config {
 
     /// Validate cross-field and security-sensitive bounds.
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.logging.stderr || self.logging.file.is_some(),
+            "logging must enable stderr, a file, or both"
+        );
+        if let Some(path) = &self.logging.file {
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "logging file path must not be empty"
+            );
+            ensure!(
+                path.file_name().is_some(),
+                "logging file path must name a file"
+            );
+            for (other, description) in [
+                (&self.storage.state_file, "solver state file"),
+                (&self.ethereum.signer_key_file, "Ethereum signer key file"),
+                (&self.proof.requester_key_file, "SP1 requester key file"),
+                (&self.proof.elf_path, "reviewed SP1 guest ELF"),
+            ] {
+                ensure!(
+                    path != other,
+                    "logging file must differ from the {description}"
+                );
+            }
+            if let Some(password_file) = &self.monero.wallet_rpc_password_file {
+                ensure!(
+                    path != password_file,
+                    "logging file must differ from the wallet RPC password file"
+                );
+            }
+        }
         validate_sensitive_rpc_url(&self.ethereum.rpc_url, "Ethereum RPC")?;
         ensure!(
             !self.ethereum.secondary_rpc_urls.is_empty(),
@@ -920,6 +1011,13 @@ mod tests {
         let config = valid_config();
         config.validate().unwrap();
         assert!(!config.policy.enable_eth_profitability_check);
+        assert_eq!(config.logging.level, super::LogLevel::Debug);
+        assert_eq!(config.logging.format, super::LogFormat::Json);
+        assert!(config.logging.stderr);
+        assert_eq!(
+            config.logging.file.as_deref(),
+            Some(Path::new("state/solver.log"))
+        );
         assert_eq!(config.policy.maximum_concurrent_swaps, 4);
         assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);
         assert_eq!(config.policy.minimum_seconds_before_payment, 600);
@@ -938,9 +1036,51 @@ mod tests {
         assert!(!config.policy.enable_eth_profitability_check);
         config.validate().unwrap();
 
+        let without_logging = include_str!("../config/example.toml")
+            .split_once("[logging]")
+            .and_then(|(prefix, rest)| {
+                rest.split_once("[ethereum]")
+                    .map(|(_, tail)| format!("{prefix}[ethereum]{tail}"))
+            })
+            .unwrap();
+        let config: Config = toml::from_str(&without_logging).unwrap();
+        assert_eq!(config.logging.level, super::LogLevel::Debug);
+        assert_eq!(config.logging.format, super::LogFormat::Json);
+        assert!(config.logging.stderr);
+        assert!(config.logging.file.is_none());
+        config.validate().unwrap();
+
         let mut enabled = valid_config();
         enabled.policy.enable_eth_profitability_check = true;
         enabled.validate().unwrap();
+    }
+
+    #[test]
+    fn validates_logging_outputs_and_secret_file_separation() {
+        let mut config = valid_config();
+        config.logging.stderr = false;
+        config.logging.file = None;
+        assert!(config.validate().is_err());
+
+        for sensitive_path in [
+            valid_config().storage.state_file,
+            valid_config().ethereum.signer_key_file,
+            valid_config().proof.requester_key_file,
+            valid_config().proof.elf_path,
+            valid_config().monero.wallet_rpc_password_file.unwrap(),
+        ] {
+            let mut config = valid_config();
+            config.logging.file = Some(sensitive_path);
+            assert!(config.validate().is_err());
+        }
+
+        let source = include_str!("../config/example.toml")
+            .replacen("level = \"debug\"", "level = \"trace\"", 1)
+            .replacen("format = \"json\"", "format = \"compact\"", 1);
+        let config: Config = toml::from_str(&source).unwrap();
+        assert_eq!(config.logging.level, super::LogLevel::Trace);
+        assert_eq!(config.logging.format, super::LogFormat::Compact);
+        config.validate().unwrap();
     }
 
     #[test]

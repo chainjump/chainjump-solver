@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::primitives::U256;
@@ -87,18 +87,41 @@ impl PriceOracle {
             && now >= quote.observed_at_unix_seconds
             && now - quote.observed_at_unix_seconds < self.cache_seconds
         {
+            tracing::debug!(
+                event = "price_quote_cache_hit",
+                quote.observed_at = quote.observed_at_unix_seconds,
+                quote.age_seconds = now - quote.observed_at_unix_seconds,
+                cache_seconds = self.cache_seconds,
+                "using recent fully validated fiat quote"
+            );
             return Ok(quote.clone());
         }
+        tracing::debug!(
+            event = "price_quote_refresh_started",
+            previous_quote_observed_at = cache.as_ref().map(|quote| quote.observed_at_unix_seconds),
+            requested_at = now,
+            "refreshing fiat market snapshot"
+        );
         let quote = self.fetch_quote(now).await?;
         *cache = Some(quote.clone());
         Ok(quote)
     }
 
     async fn fetch_quote(&self, requested_at: u64) -> Result<FiatQuote> {
+        let started = Instant::now();
         let window_end = requested_at - requested_at % TWAP_CANDLE_SECONDS;
         let window_start = window_end
             .checked_sub(TWAP_WINDOW_SECONDS)
             .context("system clock predates the pricing TWAP window")?;
+        tracing::debug!(
+            event = "price_market_requests_started",
+            requested_at,
+            twap.window_start = window_start,
+            twap.window_end = window_end,
+            twap.candle_count = TWAP_CANDLES,
+            request.count = 7,
+            "requesting independent ticker and one-hour candle data"
+        );
         let kucoin_eth_candles = format!(
             "https://api.kucoin.com/api/v1/market/candles?symbol=ETH-USDT&type=1min&startAt={window_start}&endAt={window_end}"
         );
@@ -188,7 +211,7 @@ impl PriceOracle {
             kraken.xmr_ask_scaled,
         )?;
 
-        Ok(FiatQuote {
+        let quote = FiatQuote {
             kucoin_eth_usdt_bid: kucoin_eth.bid,
             kucoin_xmr_usdt_ask: kucoin_xmr.ask,
             kraken_eth_usd_bid: kraken.eth_bid,
@@ -202,15 +225,38 @@ impl PriceOracle {
             kucoin_xmr_ask_scaled: kucoin_xmr.ask_scaled,
             kraken_eth_bid_scaled: kraken.eth_bid_scaled,
             kraken_xmr_ask_scaled: kraken.xmr_ask_scaled,
-        })
+        };
+        tracing::info!(
+            event = "price_quote_validated",
+            quote.observed_at = quote.observed_at_unix_seconds,
+            kucoin.eth_usdt_bid = quote.kucoin_eth_usdt_bid,
+            kucoin.xmr_usdt_ask = quote.kucoin_xmr_usdt_ask,
+            kucoin.eth_usdt_twap = quote.kucoin_eth_usdt_twap,
+            kucoin.xmr_usdt_twap = quote.kucoin_xmr_usdt_twap,
+            kraken.eth_usd_bid = quote.kraken_eth_usd_bid,
+            kraken.xmr_usd_ask = quote.kraken_xmr_usd_ask,
+            kraken.eth_usd_twap = quote.kraken_eth_usd_twap,
+            kraken.xmr_usd_twap = quote.kraken_xmr_usd_twap,
+            provider_ratio_maximum_divergence_percent = MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT,
+            elapsed_ms = started.elapsed().as_millis(),
+            "validated complete independent fiat quote"
+        );
+        Ok(quote)
     }
 
     async fn get(&self, url: &str, description: &str) -> Result<Vec<u8>> {
+        let started = Instant::now();
+        tracing::debug!(
+            event = "price_http_request_started",
+            request.description = description,
+            "requesting public market data"
+        );
         let response = self
             .client
             .get(url)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("requesting {description}"))?;
         let status = response.status();
         let mut response = response;
@@ -218,6 +264,7 @@ impl PriceOracle {
         while let Some(chunk) = response
             .chunk()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("reading {description} response"))?
         {
             ensure!(
@@ -226,6 +273,14 @@ impl PriceOracle {
             );
             body.extend_from_slice(&chunk);
         }
+        tracing::debug!(
+            event = "price_http_request_completed",
+            request.description = description,
+            response.http_status = status.as_u16(),
+            response.bytes = body.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "received bounded public market response"
+        );
         ensure!(status.is_success(), "{description} HTTP failure {status}");
         Ok(body)
     }
@@ -254,8 +309,21 @@ impl FiatQuote {
             discounted > U256::from(fixed_subtraction),
             "fiat-derived bid does not cover the configured fixed XMR subtraction"
         );
-        u64::try_from(discounted - U256::from(fixed_subtraction))
-            .context("fiat-derived bid exceeds the protocol uint64 amount domain")
+        let bid = u64::try_from(discounted - U256::from(fixed_subtraction))
+            .context("fiat-derived bid exceeds the protocol uint64 amount domain")?;
+        tracing::debug!(
+            event = "fiat_bid_calculated",
+            principal.wei = %eth_principal_wei,
+            weighted_ratio.numerator = %ratio_numerator,
+            weighted_ratio.denominator = %ratio_denominator,
+            multiplier.numerator = %multiplier_numerator,
+            multiplier.denominator = %multiplier_denominator,
+            discounted.xmr_atomic = %discounted,
+            fixed_subtraction.xmr_atomic = fixed_subtraction,
+            bid.xmr_atomic = bid,
+            "calculated exact autonomous bid with fixed XMR subtraction"
+        );
+        Ok(bid)
     }
 
     /// Conservative ETH cost of one atomic XMR, rounded up so economic policy
@@ -272,7 +340,13 @@ impl FiatQuote {
             .checked_add(denominator - U256::from(1))
             .context("XMR/ETH rounded conversion overflows uint256")?
             / denominator;
-        u128::try_from(rounded).context("XMR/ETH conversion exceeds u128")
+        let wei_per_atomic = u128::try_from(rounded).context("XMR/ETH conversion exceeds u128")?;
+        tracing::debug!(
+            event = "xmr_eth_conversion_calculated",
+            wei_per_atomic_xmr = %wei_per_atomic,
+            "calculated conservative rounded-up XMR valuation"
+        );
+        Ok(wei_per_atomic)
     }
 
     pub fn ensure_fresh(&self) -> Result<()> {
@@ -284,6 +358,13 @@ impl FiatQuote {
         ensure!(
             now - self.observed_at_unix_seconds <= MAX_QUOTE_AGE_SECONDS,
             "fiat quote is older than {MAX_QUOTE_AGE_SECONDS} seconds"
+        );
+        tracing::debug!(
+            event = "price_quote_freshness_validated",
+            quote.observed_at = self.observed_at_unix_seconds,
+            quote.age_seconds = now - self.observed_at_unix_seconds,
+            maximum_age_seconds = MAX_QUOTE_AGE_SECONDS,
+            "validated fiat quote freshness"
         );
         Ok(())
     }

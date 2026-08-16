@@ -52,6 +52,12 @@ impl ArtifactPaths {
     /// Remove only this completed swap's known files. Unknown files are never
     /// interpreted or deleted by the solver.
     pub fn remove(&self, proof_request_ids: &[[u8; 32]]) -> Result<()> {
+        tracing::debug!(
+            event = "artifact_cleanup_started",
+            witness.path = %self.witness.display(),
+            proof_request_count = proof_request_ids.len(),
+            "removing only known terminal swap artifacts"
+        );
         let downloaded = proof_request_ids
             .iter()
             .map(|request_id| self.downloaded_proof(*request_id))
@@ -86,6 +92,12 @@ impl ArtifactPaths {
                 }
             }
         }
+        tracing::debug!(
+            event = "artifact_cleanup_completed",
+            witness.path = %self.witness.display(),
+            proof_request_count = proof_request_ids.len(),
+            "completed known terminal swap artifact cleanup"
+        );
         Ok(())
     }
 }
@@ -97,6 +109,13 @@ impl ArtifactPaths {
 /// complete temporary file is synced before atomic replacement, then
 /// the parent directory is synced before the caller may advance durable state.
 pub fn write_private_atomic(path: &Path, bytes: &[u8], description: &str) -> Result<()> {
+    tracing::debug!(
+        event = "private_artifact_write_started",
+        artifact.description = description,
+        artifact.path = %path.display(),
+        artifact.bytes = bytes.len(),
+        "starting crash-safe private artifact write"
+    );
     let mut temporary = create_private_atomic_temporary(path, description)?;
     temporary
         .write_all(bytes)
@@ -104,7 +123,15 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8], description: &str) -> Res
     temporary
         .flush()
         .with_context(|| format!("flushing temporary {description} for {}", path.display()))?;
-    install_private_atomic_temporary(temporary, path, description)
+    install_private_atomic_temporary(temporary, path, description)?;
+    tracing::info!(
+        event = "private_artifact_write_completed",
+        artifact.description = description,
+        artifact.path = %path.display(),
+        artifact.bytes = bytes.len(),
+        "fsynced and atomically installed private artifact"
+    );
+    Ok(())
 }
 
 /// Create the exact private temporary file used for one final artifact.
@@ -149,6 +176,12 @@ pub fn create_private_atomic_temporary(
             temporary_path.display()
         )
     })?;
+    tracing::debug!(
+        event = "private_artifact_temporary_created",
+        artifact.description = description,
+        artifact.final_path = %path.display(),
+        "created deterministic owner-only partial artifact"
+    );
     Ok(tempfile::NamedTempFile::from_parts(
         file,
         tempfile::TempPath::from_path(temporary_path),
@@ -161,6 +194,11 @@ pub fn install_private_atomic_temporary(
     path: &Path,
     description: &str,
 ) -> Result<()> {
+    let encoded_bytes = temporary
+        .as_file()
+        .metadata()
+        .with_context(|| format!("reading temporary {description} metadata"))?
+        .len();
     File::open(temporary.path())
         .with_context(|| {
             format!(
@@ -187,7 +225,15 @@ pub fn install_private_atomic_temporary(
                 "syncing {description} directory {}",
                 output_parent(path).display()
             )
-        })
+        })?;
+    tracing::debug!(
+        event = "private_artifact_installed",
+        artifact.description = description,
+        artifact.path = %path.display(),
+        artifact.bytes = encoded_bytes,
+        "synced and atomically installed private artifact"
+    );
+    Ok(())
 }
 
 pub fn private_atomic_temporary_path(path: &Path) -> Result<PathBuf> {
@@ -224,6 +270,13 @@ fn output_parent(path: &Path) -> &Path {
 pub(crate) fn ensure_artifact_capacity_for_new_bid(config: &Config) -> Result<()> {
     let directory = artifact_directory(config);
     if !directory.exists() {
+        tracing::debug!(
+            event = "artifact_capacity_checked",
+            artifact.directory = %directory.display(),
+            artifact.current_bytes = 0,
+            artifact.maximum_bytes = config.storage.maximum_artifact_storage_bytes()?,
+            "artifact directory does not yet exist"
+        );
         return Ok(());
     }
     let mut bytes = 0_u64;
@@ -241,6 +294,14 @@ pub(crate) fn ensure_artifact_capacity_for_new_bid(config: &Config) -> Result<()
         }
     }
     let maximum = config.storage.maximum_artifact_storage_bytes()?;
+    tracing::debug!(
+        event = "artifact_capacity_checked",
+        artifact.directory = %directory.display(),
+        artifact.current_bytes = bytes,
+        artifact.maximum_bytes = maximum,
+        artifact.capacity_available = bytes < maximum,
+        "checked managed artifact storage before new exposure"
+    );
     ensure!(
         bytes < maximum,
         "artifact storage uses {bytes} bytes against the configured {maximum}-byte limit"

@@ -7,6 +7,7 @@ use chainjump_solver::runner::run;
 use chainjump_solver::{
     Config, ProcessClients,
     config::parse_xmr_amount,
+    logging,
     state::StateStore,
     workflow::{
         build_witness, check_preflight, confirm_award, confirm_payment, parse_bytes32, place_bid,
@@ -71,98 +72,163 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
-    match cli.command {
-        Command::Run => run(&config, Arc::new(Sp1ProofService::new()?)).await?,
-        Command::CheckConfig => println!("configuration: valid"),
-        Command::Status { swap_id } => {
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&status(&state, swap_id)?)?
+    if matches!(cli.command, Command::CheckConfig) {
+        println!("configuration: valid");
+        return Ok(());
+    }
+
+    logging::init(&config, &cli.config)?;
+    let command = cli.command.name();
+    tracing::info!(
+        event = "process_started",
+        process = "chainjump-solver",
+        version = env!("CARGO_PKG_VERSION"),
+        process.id = std::process::id(),
+        command,
+        config.path = %cli.config.display(),
+        logging.level = ?config.logging.level,
+        logging.format = ?config.logging.format,
+        logging.stderr = config.logging.stderr,
+        logging.file = config.logging.file.as_ref().map_or("disabled".into(), |path| path.display().to_string()),
+        "solver command started"
+    );
+
+    let result: Result<()> = async {
+        match cli.command {
+            Command::Run => run(&config, Arc::new(Sp1ProofService::new()?)).await?,
+            Command::CheckConfig => {
+                unreachable!("check-config returned before logging initialization")
+            }
+            Command::Status { swap_id } => {
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status(&state, swap_id)?)?
+                );
+            }
+            Command::ResumeBidding { acknowledge_loss } => {
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&acknowledge_loss, "bond-loss swap ID")?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resume_bidding(&state, swap_id)?)?
+                );
+            }
+            Command::Preflight { swap_id, bid_xmr } => {
+                let clients = connect_clients(&config).await?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
+                let report = check_preflight(&config, &clients, swap_id, bid).await?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            Command::Bid { swap_id, bid_xmr } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
+                let receipt = place_bid(&config, &clients, &state, swap_id, bid).await?;
+                println!("bid transaction: {:#x}", receipt.transaction_hash);
+                println!("confirmed in block: {}", receipt.block_number);
+            }
+            Command::ConfirmAward { swap_id } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                println!(
+                    "award confirmed through block {}",
+                    confirm_award(&clients, &state, swap_id).await?
+                );
+            }
+            Command::PreparePayment { swap_id } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                println!(
+                    "prepared payment: {}",
+                    prepare_payment(&config, &clients, &state, swap_id).await?
+                );
+                println!("payment broadcast by this command: no");
+            }
+            Command::RelayPayment { swap_id } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                println!(
+                    "relayed payment: {}",
+                    relay_payment(&config, &clients, &state, swap_id).await?
+                );
+            }
+            Command::ConfirmPayment { swap_id } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                println!(
+                    "payment height: {}",
+                    confirm_payment(&config, &clients, &state, swap_id).await?
+                );
+            }
+            Command::BuildWitness { swap_id, output } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                println!(
+                    "witness SHA-256: {}",
+                    build_witness(&config, &clients, &state, swap_id, &output).await?
+                );
+                println!("proof request submitted: no");
+            }
+            Command::Settle { swap_id } => {
+                let clients = connect_in_progress_clients(&config).await?;
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                let receipt = settle(&clients, &state, swap_id).await?;
+                println!("settlement transaction: {:#x}", receipt.transaction_hash);
+                println!("confirmed in block: {}", receipt.block_number);
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    match &result {
+        Ok(()) => tracing::info!(
+            event = "process_completed",
+            process = "chainjump-solver",
+            command,
+            "solver command completed"
+        ),
+        Err(error) => {
+            let error_chain = logging::render_error(error);
+            tracing::error!(
+                event = "process_failed",
+                process = "chainjump-solver",
+                command,
+                error = error_chain,
+                "solver command failed"
             );
-        }
-        Command::ResumeBidding { acknowledge_loss } => {
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&acknowledge_loss, "bond-loss swap ID")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&resume_bidding(&state, swap_id)?)?
-            );
-        }
-        Command::Preflight { swap_id, bid_xmr } => {
-            let clients = connect_clients(&config).await?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
-            let report = check_preflight(&config, &clients, swap_id, bid).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
-        Command::Bid { swap_id, bid_xmr } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
-            let receipt = place_bid(&config, &clients, &state, swap_id, bid).await?;
-            println!("bid transaction: {:#x}", receipt.transaction_hash);
-            println!("confirmed in block: {}", receipt.block_number);
-        }
-        Command::ConfirmAward { swap_id } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            println!(
-                "award confirmed through block {}",
-                confirm_award(&clients, &state, swap_id).await?
-            );
-        }
-        Command::PreparePayment { swap_id } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            println!(
-                "prepared payment: {}",
-                prepare_payment(&config, &clients, &state, swap_id).await?
-            );
-            println!("payment broadcast by this command: no");
-        }
-        Command::RelayPayment { swap_id } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            println!(
-                "relayed payment: {}",
-                relay_payment(&config, &clients, &state, swap_id).await?
-            );
-        }
-        Command::ConfirmPayment { swap_id } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            println!(
-                "payment height: {}",
-                confirm_payment(&config, &clients, &state, swap_id).await?
-            );
-        }
-        Command::BuildWitness { swap_id, output } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            println!(
-                "witness SHA-256: {}",
-                build_witness(&config, &clients, &state, swap_id, &output).await?
-            );
-            println!("proof request submitted: no");
-        }
-        Command::Settle { swap_id } => {
-            let clients = connect_in_progress_clients(&config).await?;
-            let state = open_state(&config)?;
-            let swap_id = parse_bytes32(&swap_id, "swap ID")?;
-            let receipt = settle(&clients, &state, swap_id).await?;
-            println!("settlement transaction: {:#x}", receipt.transaction_hash);
-            println!("confirmed in block: {}", receipt.block_number);
         }
     }
-    Ok(())
+    result
+}
+
+impl Command {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::CheckConfig => "check-config",
+            Self::Status { .. } => "status",
+            Self::ResumeBidding { .. } => "resume-bidding",
+            Self::Preflight { .. } => "preflight",
+            Self::Bid { .. } => "bid",
+            Self::ConfirmAward { .. } => "confirm-award",
+            Self::PreparePayment { .. } => "prepare-payment",
+            Self::RelayPayment { .. } => "relay-payment",
+            Self::ConfirmPayment { .. } => "confirm-payment",
+            Self::BuildWitness { .. } => "build-witness",
+            Self::Settle { .. } => "settle",
+        }
+    }
 }
 
 fn open_state(config: &Config) -> Result<StateStore> {

@@ -6,7 +6,7 @@ use std::{
     io::{self, Read as _},
     path::Path,
     str::FromStr as _,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::primitives::{Address, B256};
@@ -54,7 +54,7 @@ use crate::{
     },
     workflow::{ensure_before_settlement_deadline, parse_bytes32},
 };
-use chainjump_solver::{ProofService, proof::ProofFuture};
+use chainjump_solver::{ProofService, logging::render_error, proof::ProofFuture};
 
 const AMBIGUOUS_REQUEST_REPLAY_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_SUBMISSION_HISTORY_PAGES: u32 = 100;
@@ -133,6 +133,12 @@ impl Sp1ProofService {
     /// Construct the adapter without contacting the network.
     pub fn new() -> Result<Self> {
         ensure_release_circuit_mode()?;
+        tracing::debug!(
+            event = "sp1_proof_service_created",
+            circuit.version = SP1_CIRCUIT_VERSION,
+            circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+            "created lazy SP1 proof service"
+        );
         Ok(Self {
             clients: OnceCell::new(),
         })
@@ -156,11 +162,27 @@ struct ProverClients {
 
 impl ProverClients {
     pub(crate) async fn new(config: &Config) -> Result<Self> {
+        let started = Instant::now();
         ensure_release_circuit_mode()?;
         install_crypto_provider();
         let elf = load_approved_elf(&config.proof.elf_path)?;
         let signer = read_network_signer(config)?;
         let requester = signer.address();
+        tracing::info!(
+            event = "sp1_clients_initializing",
+            requester = %requester,
+            provider.host = config
+                .proof
+                .network_rpc_url
+                .host_str()
+                .unwrap_or("unknown"),
+            circuit.version = SP1_CIRCUIT_VERSION,
+            circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+            elf.path = %config.proof.elf_path.display(),
+            elf.bytes = elf.len(),
+            elf.sha256 = %hex::encode(Sha256::digest(&elf)),
+            "initializing SP1 clients with reviewed circuit and dedicated requester"
+        );
         let client = NetworkClient::new(
             signer.clone(),
             config.proof.network_rpc_url.as_str(),
@@ -174,25 +196,44 @@ impl ProverClients {
             NetworkMode::Mainnet,
         )
         .await;
-        Ok(Self {
+        let clients = Self {
             requester,
             client: Mutex::new(client),
             one_shot: Mutex::new(one_shot),
             prover: Mutex::new(prover),
             elf,
             proving_key: OnceCell::new(),
-        })
+        };
+        tracing::info!(
+            event = "sp1_clients_initialized",
+            requester = %clients.requester,
+            elapsed_ms = started.elapsed().as_millis(),
+            "initialized SP1 mainnet clients"
+        );
+        Ok(clients)
     }
 
     async fn proving_key(&self) -> Result<&sp1_sdk::SP1ProvingKey> {
         self.proving_key
             .get_or_try_init(|| async {
+                let started = Instant::now();
+                tracing::debug!(
+                    event = "sp1_proving_key_setup_started",
+                    elf.bytes = self.elf.len(),
+                    "deriving SP1 proving and verifying keys from reviewed ELF"
+                );
                 let prover = self.prover.lock().await;
                 let proving_key = prover
                     .setup(Elf::from(self.elf.clone()))
                     .await
                     .context("setting up reviewed Chainjump ELF")?;
                 ensure_approved_vkey(&proving_key.verifying_key().bytes32())?;
+                tracing::info!(
+                    event = "sp1_proving_key_setup_completed",
+                    circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "derived and validated reviewed SP1 program key"
+                );
                 Ok(proving_key)
             })
             .await
@@ -215,6 +256,7 @@ pub async fn advance_proof(
     sdk_proof_path: &Path,
     evm_proof_path: &Path,
 ) -> Result<B256> {
+    let started = Instant::now();
     let key = format!("0x{}", hex::encode(swap_id));
     let phase = {
         let store = open_state(state)?;
@@ -224,7 +266,15 @@ pub async fn advance_proof(
             .context("swap has no local state")?
             .phase
     };
-    match phase {
+    tracing::info!(
+        event = "sp1_proof_advance_started",
+        swap_id = key,
+        phase = ?phase,
+        sdk_proof_path = %sdk_proof_path.display(),
+        evm_proof_path = %evm_proof_path.display(),
+        "advancing crash-recoverable SP1 proof workflow"
+    );
+    let request_id = match phase {
         PaymentPhase::WitnessBuilt => {
             submit(
                 config,
@@ -261,11 +311,23 @@ pub async fn advance_proof(
             .context("parsing proof request ID")
         }
         _ => bail!("swap has not reached proof submission"),
-    }
+    }?;
+    tracing::info!(
+        event = "sp1_proof_advance_completed",
+        swap_id = key,
+        request.id = %request_id,
+        elapsed_ms = started.elapsed().as_millis(),
+        "SP1 proof is locally verified and durably ready"
+    );
+    Ok(request_id)
 }
 
 /// Read-only account and request-cap check.
 pub async fn account(config: &Config, service: &Sp1ProofService) -> Result<NetworkQuote> {
+    tracing::debug!(
+        event = "sp1_account_query_started",
+        "querying SP1 requester capacity"
+    );
     let prover = service.prover(config).await?;
     query_quote(config, prover, format!("{:#x}", prover.requester)).await
 }
@@ -277,9 +339,23 @@ pub(crate) async fn ensure_prebid_ready(
     config: &Config,
     service: &Sp1ProofService,
 ) -> Result<NetworkQuote> {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "sp1_prebid_readiness_started",
+        "checking SP1 program registration, price, and requester balance"
+    );
     let prover = service.prover(config).await?;
     ensure_program_registered(prover).await?;
-    query_quote(config, prover, format!("{:#x}", prover.requester)).await
+    let quote = query_quote(config, prover, format!("{:#x}", prover.requester)).await?;
+    tracing::info!(
+        event = "sp1_prebid_readiness_completed",
+        requester = %quote.requester,
+        balance.wei = quote.balance_wei,
+        maximum_total_cost_cap.wei = quote.maximum_total_cost_cap_wei,
+        elapsed_ms = started.elapsed().as_millis(),
+        "SP1 paid-prover readiness passed"
+    );
+    Ok(quote)
 }
 
 /// Start proof generation from `witness_built` and drive it through local
@@ -322,6 +398,12 @@ async fn ensure_context_program_registered(context: &NetworkProofContext<'_>) ->
 }
 
 async fn ensure_program_registered(clients: &ProverClients) -> Result<()> {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "sp1_program_registration_started",
+        circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+        "idempotently registering reviewed SP1 program"
+    );
     let proving_key = clients.proving_key().await?;
     let expected = B256::from_str(CHAINJUMP_PROGRAM_VKEY)?;
     let registered = {
@@ -346,6 +428,12 @@ async fn ensure_program_registered(clients: &ProverClients) -> Result<()> {
             .is_some(),
         "reviewed Chainjump program registration is not visible"
     );
+    tracing::debug!(
+        event = "sp1_program_registration_confirmed",
+        circuit.vkey = %registered,
+        elapsed_ms = started.elapsed().as_millis(),
+        "reviewed SP1 program registration is visible"
+    );
     Ok(())
 }
 
@@ -355,6 +443,14 @@ fn network_proof_context<'a>(
     swap_id: [u8; 32],
 ) -> Result<NetworkProofContext<'a>> {
     let job = load_job(state, swap_id, PaymentPhase::WitnessBuilt)?;
+    tracing::debug!(
+        event = "sp1_proof_context_loaded",
+        swap_id = %B256::from(swap_id),
+        witness.bytes = job.witness.len(),
+        public_values.bytes = job.expected_public_values.len(),
+        payment.txid = %B256::from(job.txid),
+        "loaded durable proof context without logging witness contents"
+    );
     Ok(NetworkProofContext { job, clients })
 }
 
@@ -392,6 +488,8 @@ async fn drive_proof(
     sdk_proof_path: &Path,
     evm_proof_path: &Path,
 ) -> Result<B256> {
+    let started = Instant::now();
+    let key = format!("0x{}", hex::encode(swap_id));
     let context = network_proof_context(service.prover(config).await?, state, swap_id)?;
     ensure_context_program_registered(&context).await?;
     ensure_stdin_uri(state, swap_id, &context).await?;
@@ -402,8 +500,23 @@ async fn drive_proof(
         managed: &managed_artifacts,
     };
     let mut orphan_final_examined = false;
+    let mut iteration = 0u64;
+    tracing::info!(
+        event = "sp1_proof_drive_started",
+        swap_id = key,
+        maximum_attempts = MAX_PROOF_REQUEST_ATTEMPTS,
+        "driving paid proof requests through local verification"
+    );
 
     loop {
+        iteration = iteration.saturating_add(1);
+        tracing::debug!(
+            event = "sp1_proof_drive_iteration",
+            swap_id = key,
+            iteration,
+            elapsed_ms = started.elapsed().as_millis(),
+            "evaluating proof candidates and submission recovery"
+        );
         // A previously known candidate may become valid while a replacement
         // response is ambiguous. Always give it the first chance to settle;
         // requester-nonce recovery is independent of proof validity.
@@ -421,6 +534,14 @@ async fn drive_proof(
         )
         .await?;
         if let Some(request_id) = verified {
+            tracing::info!(
+                event = "sp1_proof_drive_completed",
+                swap_id = key,
+                request.id = %request_id,
+                iterations = iteration,
+                elapsed_ms = started.elapsed().as_millis(),
+                "obtained locally verified SP1 proof"
+            );
             return Ok(request_id);
         }
         if refresh_candidates(config, state, swap_id, context.clients).await? {
@@ -429,11 +550,26 @@ async fn drive_proof(
             continue;
         }
         if !resolve_pending_submission(config, state, swap_id, &context).await? {
+            tracing::debug!(
+                event = "sp1_proof_drive_waiting",
+                swap_id = key,
+                reason = "ambiguous_submission",
+                delay_seconds = 2,
+                "waiting before retrying proof submission recovery"
+            );
             sleep(Duration::from_secs(2)).await;
             continue;
         }
         if poll.timely {
-            sleep(poll.delay(unix_time()?)).await;
+            let delay = poll.delay(unix_time()?);
+            tracing::debug!(
+                event = "sp1_proof_drive_waiting",
+                swap_id = key,
+                reason = "timely_candidate",
+                delay_seconds = delay.as_secs(),
+                "waiting for timely proof candidate"
+            );
+            sleep(delay).await;
             continue;
         }
 
@@ -447,12 +583,27 @@ async fn drive_proof(
             )
         };
         if attempts < MAX_PROOF_REQUEST_ATTEMPTS {
+            tracing::info!(
+                event = "sp1_proof_attempt_allocation_selected",
+                swap_id = key,
+                completed_attempts = attempts,
+                maximum_attempts = MAX_PROOF_REQUEST_ATTEMPTS,
+                "allocating another bounded paid proof attempt"
+            );
             request_new_proof_attempt(config, process_clients, state, swap_id, &context).await?;
             sleep(Duration::from_secs(2)).await;
             continue;
         }
         if poll.possible {
-            sleep(poll.delay(unix_time()?)).await;
+            let delay = poll.delay(unix_time()?);
+            tracing::debug!(
+                event = "sp1_proof_drive_waiting",
+                swap_id = key,
+                reason = "possible_candidate",
+                delay_seconds = delay.as_secs(),
+                "waiting for remaining possible proof candidate"
+            );
+            sleep(delay).await;
             continue;
         }
         bail!(
@@ -474,9 +625,20 @@ async fn ensure_stdin_uri(
         .proof_stdin_uri
         .is_some()
     {
+        tracing::debug!(
+            event = "sp1_stdin_uri_cache_hit",
+            swap_id = key,
+            "using already durable SP1 stdin artifact reference without logging it"
+        );
         return Ok(());
     }
 
+    tracing::info!(
+        event = "sp1_stdin_preparation_started",
+        swap_id = key,
+        witness.bytes = context.job.witness.len(),
+        "preparing private witness stdin for SP1 upload"
+    );
     let mut stdin = SP1Stdin::new();
     stdin.write_vec(context.job.witness.clone());
     let uri = context
@@ -499,6 +661,11 @@ async fn ensure_stdin_uri(
     if record.proof_stdin_uri.is_none() {
         store.state.record_mut(&key)?.proof_stdin_uri = Some(uri);
         store.save()?;
+        tracing::info!(
+            event = "sp1_stdin_uri_persisted",
+            swap_id = key,
+            "durably stored SP1 stdin artifact reference without logging it"
+        );
     }
     Ok(())
 }
@@ -510,8 +677,15 @@ async fn request_new_proof_attempt(
     swap_id: [u8; 32],
     context: &NetworkProofContext<'_>,
 ) -> Result<()> {
+    let started = Instant::now();
     let _irreversible = acquire_prover_operation().await;
     let key = format!("0x{}", hex::encode(swap_id));
+    tracing::info!(
+        event = "sp1_proof_attempt_started",
+        swap_id = key,
+        maximum_attempts = MAX_PROOF_REQUEST_ATTEMPTS,
+        "starting new bounded paid SP1 proof attempt"
+    );
     {
         let store = open_state(state)?;
         store
@@ -562,6 +736,18 @@ async fn request_new_proof_attempt(
     let deadline = started_at
         .checked_add(config.proof.request_timeout_seconds)
         .context("proof request deadline overflow")?;
+    tracing::debug!(
+        event = "sp1_proof_attempt_window_selected",
+        swap_id = key,
+        requester_nonce = nonce,
+        request.started_at = started_at,
+        request.deadline = deadline,
+        request.window_seconds = config.proof.request_timeout_seconds,
+        base_fee.wei = quote.base_fee_wei,
+        maximum_price_per_pgu.wei = quote.configured_price_per_pgu_wei,
+        maximum_cost.wei = quote.maximum_cost_wei,
+        "selected live requester nonce, price, and immutable request window"
+    );
     let stdin_uri = open_state(state)?
         .state
         .record(&key)?
@@ -641,6 +827,15 @@ async fn request_new_proof_attempt(
         store.save()?;
         attempt_number
     };
+    tracing::warn!(
+        event = "sp1_proof_attempt_precommitted",
+        swap_id = key,
+        attempt_number,
+        maximum_attempts = MAX_PROOF_REQUEST_ATTEMPTS,
+        requester_nonce = nonce,
+        request.deadline = deadline,
+        "durably precommitted exact paid request before network invocation"
+    );
 
     let request_id = invoke_pending_proof_request_once_with_client(
         config,
@@ -657,7 +852,17 @@ async fn request_new_proof_attempt(
         )
     })?;
     drop(one_shot);
-    record_proof_request_response(state, swap_id, request_id)
+    record_proof_request_response(state, swap_id, request_id)?;
+    tracing::info!(
+        event = "sp1_proof_attempt_completed",
+        swap_id = key,
+        attempt_number,
+        requester_nonce = nonce,
+        request.id = %request_id,
+        elapsed_ms = started.elapsed().as_millis(),
+        "recorded paid SP1 proof request response"
+    );
+    Ok(())
 }
 
 async fn invoke_pending_proof_request_once(
@@ -734,6 +939,15 @@ async fn invoke_pending_proof_request_once_with_client(
         )?;
         (signed_request, attempt)
     };
+    tracing::debug!(
+        event = "sp1_proof_request_recovery_binding_validated",
+        swap_id = key,
+        requester_nonce = attempt.requester_nonce,
+        request.deadline = attempt.deadline,
+        previous_status = ?attempt.status,
+        invocation_timestamp = now,
+        "validated durable exact request against current proof context"
+    );
 
     {
         let mut store = open_state(state)?;
@@ -759,6 +973,14 @@ async fn invoke_pending_proof_request_once_with_client(
         current.last_sent_at = Some(now);
         store.save()?;
     }
+    tracing::warn!(
+        event = "sp1_proof_request_ambiguity_marker_persisted",
+        swap_id = key,
+        requester_nonce = attempt.requester_nonce,
+        request.deadline = attempt.deadline,
+        invocation_timestamp = now,
+        "persisted ambiguous marker before invoking exact SP1 request"
+    );
 
     one_shot
         .send_signed_proof_request_once(signed_request)
@@ -793,7 +1015,17 @@ fn record_proof_request_response(
     if record.phase == PaymentPhase::ProofSubmitting {
         record.advance(PaymentPhase::ProofRequested)?;
     }
-    store.save()
+    store.save()?;
+    tracing::info!(
+        event = "sp1_proof_request_response_persisted",
+        swap_id = key,
+        request.id = %request_id,
+        requester_nonce,
+        request.created_at = created_at,
+        request.deadline = deadline,
+        "durably linked SP1 request response to its nonce-bound attempt"
+    );
+    Ok(())
 }
 
 async fn refresh_candidates(
@@ -802,6 +1034,7 @@ async fn refresh_candidates(
     swap_id: [u8; 32],
     clients: &ProverClients,
 ) -> Result<bool> {
+    let started = Instant::now();
     let key = format!("0x{}", hex::encode(swap_id));
     let (attempts, stdin_uri, assigned_request_ids) = {
         let store = open_state(state)?;
@@ -818,6 +1051,12 @@ async fn refresh_candidates(
                 .iter()
                 .any(|attempt| attempt.status == ProofSubmissionStatus::Ambiguous);
         if !needs_discovery {
+            tracing::debug!(
+                event = "sp1_candidate_discovery_skipped",
+                swap_id = key,
+                reason = "no_ambiguous_attempt",
+                "no SP1 submission history recovery is currently required"
+            );
             return Ok(false);
         }
         let assigned = store
@@ -838,6 +1077,13 @@ async fn refresh_candidates(
             assigned,
         )
     };
+    tracing::debug!(
+        event = "sp1_candidate_discovery_started",
+        swap_id = key,
+        attempt_count = attempts.len(),
+        assigned_request_count = assigned_request_ids.len(),
+        "scanning bounded SP1 request history for ambiguous submissions"
+    );
     let recovered = discover_submitted_requests(
         config,
         clients,
@@ -847,6 +1093,13 @@ async fn refresh_candidates(
     )
     .await?;
     if recovered.is_empty() {
+        tracing::debug!(
+            event = "sp1_candidate_discovery_completed",
+            swap_id = key,
+            recovered_count = 0,
+            elapsed_ms = started.elapsed().as_millis(),
+            "found no matching SP1 requests in current history snapshot"
+        );
         return Ok(false);
     }
 
@@ -883,9 +1136,18 @@ async fn refresh_candidates(
         record.advance(PaymentPhase::ProofRequested)?;
         changed = true;
     }
+    let recovered_count = record.proof_request_candidates.len();
     if changed {
         store.save()?;
     }
+    tracing::info!(
+        event = "sp1_candidate_discovery_completed",
+        swap_id = key,
+        recovered_count,
+        state_changed = changed,
+        elapsed_ms = started.elapsed().as_millis(),
+        "recovered nonce-bound SP1 proof request candidates"
+    );
     Ok(changed)
 }
 
@@ -896,6 +1158,7 @@ async fn discover_submitted_requests(
     attempts: &[ProofSubmissionAttempt],
     assigned_request_ids: &HashSet<Vec<u8>>,
 ) -> Result<Vec<ProofRequestCandidate>> {
+    let started = Instant::now();
     let now = unix_time()?;
     let started_at = attempts
         .iter()
@@ -908,6 +1171,14 @@ async fn discover_submitted_requests(
     let mut requests = Vec::new();
     let mut page = 1u32;
     loop {
+        tracing::debug!(
+            event = "sp1_submission_history_page_started",
+            page,
+            requester = %clients.requester,
+            history.from_timestamp = started_at.saturating_sub(PROOF_REQUEST_CLOCK_SKEW_SECONDS),
+            history.to_timestamp = now.saturating_add(PROOF_REQUEST_CLOCK_SKEW_SECONDS),
+            "querying bounded SP1 request-history page"
+        );
         let response = clients
             .client
             .lock()
@@ -936,6 +1207,12 @@ async fn discover_submitted_requests(
             bail!("SP1 mainnet returned a non-auction request list");
         };
         let page_len = response.requests.len();
+        tracing::debug!(
+            event = "sp1_submission_history_page_completed",
+            page,
+            request_count = page_len,
+            "received SP1 request-history page"
+        );
         requests.extend(response.requests);
         if page_len < 100 {
             break;
@@ -946,6 +1223,7 @@ async fn discover_submitted_requests(
         );
         page += 1;
     }
+    let scanned_count = requests.len();
     let mut requests = requests
         .into_iter()
         .filter(|request| {
@@ -980,6 +1258,12 @@ async fn discover_submitted_requests(
             // A history/detail indexing race must not hide another fulfilled
             // duplicate or authorize a replacement. The untracked durable
             // attempt remains timely until its deadline and is retried later.
+            tracing::debug!(
+                event = "sp1_recovery_candidate_deferred",
+                request.id = %request_id,
+                reason = "transaction_details_unavailable_or_unbound",
+                "deferred history candidate until transaction indexing converges"
+            );
             continue;
         };
         let Some(attempt) = attempts.iter().find(|attempt| {
@@ -989,6 +1273,13 @@ async fn discover_submitted_requests(
             ) && attempt.requester_nonce == nonce
                 && request_matches_attempt(&request, attempt)
         }) else {
+            tracing::debug!(
+                event = "sp1_recovery_candidate_rejected",
+                request.id = %request_id,
+                requester_nonce = nonce,
+                reason = "no_matching_durable_attempt",
+                "ignored SP1 history item that did not bind to durable attempt"
+            );
             continue;
         };
         recovered.push(new_proof_candidate(
@@ -998,6 +1289,14 @@ async fn discover_submitted_requests(
             attempt.deadline,
         ));
     }
+    tracing::debug!(
+        event = "sp1_submission_history_scan_completed",
+        scanned_count,
+        structurally_matching_count = recovered.len(),
+        pages = page,
+        elapsed_ms = started.elapsed().as_millis(),
+        "completed bounded SP1 submission-history recovery scan"
+    );
     Ok(recovered)
 }
 
@@ -1092,6 +1391,11 @@ async fn resolve_pending_submission(
     context: &NetworkProofContext<'_>,
 ) -> Result<bool> {
     let key = format!("0x{}", hex::encode(swap_id));
+    tracing::debug!(
+        event = "sp1_pending_submission_resolution_started",
+        swap_id = key,
+        "evaluating durable SP1 submission ambiguity state"
+    );
     let latest = {
         let mut store = open_state(state)?;
         let (pending, latest, has_candidate) = {
@@ -1109,6 +1413,12 @@ async fn resolve_pending_submission(
             (record.proof_submission_pending, latest, has_candidate)
         };
         if !pending {
+            tracing::debug!(
+                event = "sp1_pending_submission_resolution_completed",
+                swap_id = key,
+                resolution = "nothing_pending",
+                "no SP1 submission ambiguity remains"
+            );
             return Ok(true);
         }
         let latest = latest.context("pending proof submission has no attempt")?;
@@ -1121,12 +1431,30 @@ async fn resolve_pending_submission(
                 .status = ProofSubmissionStatus::Confirmed;
             record.proof_submission_pending = false;
             store.save()?;
+            tracing::info!(
+                event = "sp1_pending_submission_resolution_completed",
+                swap_id = key,
+                requester_nonce = latest.requester_nonce,
+                resolution = "candidate_already_recovered",
+                "resolved ambiguous SP1 submission from recovered history candidate"
+            );
             return Ok(true);
         }
         latest.clone()
     };
 
     let now = unix_time()?;
+    tracing::debug!(
+        event = "sp1_pending_submission_observed",
+        swap_id = key,
+        requester_nonce = latest.requester_nonce,
+        status = ?latest.status,
+        request.started_at = latest.started_at,
+        request.deadline = latest.deadline,
+        request.last_sent_at = ?latest.last_sent_at,
+        observed_at = now,
+        "observed latest durable SP1 submission attempt"
+    );
     if latest.status == ProofSubmissionStatus::Prepared {
         if now >= latest.deadline {
             let mut store = open_state(state)?;
@@ -1148,8 +1476,22 @@ async fn resolve_pending_submission(
                 .status = ProofSubmissionStatus::DefinitelyNotSent;
             record.proof_submission_pending = false;
             store.save()?;
+            tracing::warn!(
+                event = "sp1_pending_submission_resolution_completed",
+                swap_id = key,
+                requester_nonce = latest.requester_nonce,
+                resolution = "prepared_window_expired_unsent",
+                "retired provably unsent prepared SP1 request"
+            );
             return Ok(true);
         }
+        tracing::warn!(
+            event = "sp1_prepared_request_invocation_selected",
+            swap_id = key,
+            requester_nonce = latest.requester_nonce,
+            request.deadline = latest.deadline,
+            "invoking durable prepared SP1 request"
+        );
         let _irreversible = acquire_prover_operation().await;
         let request_id = invoke_pending_proof_request_once(config, state, swap_id, context).await?;
         record_proof_request_response(state, swap_id, request_id)?;
@@ -1161,7 +1503,18 @@ async fn resolve_pending_submission(
     );
 
     let current_nonce = context.clients.client.lock().await.get_nonce().await?;
-    match ambiguous_submission_action(&latest, current_nonce, now)? {
+    let action = ambiguous_submission_action(&latest, current_nonce, now)?;
+    tracing::debug!(
+        event = "sp1_ambiguous_submission_action_selected",
+        swap_id = key,
+        attempt.requester_nonce = latest.requester_nonce,
+        network.requester_nonce = current_nonce,
+        request.deadline = latest.deadline,
+        observed_at = now,
+        action = ?action,
+        "selected safe recovery action for ambiguous paid request"
+    );
+    match action {
         AmbiguousSubmissionAction::ResolveTombstone => {
             let mut store = open_state(state)?;
             let record = store.state.record_mut(&key)?;
@@ -1185,9 +1538,25 @@ async fn resolve_pending_submission(
             // and conservatively consumes one of the three paid-attempt slots.
             record.proof_submission_pending = false;
             store.save()?;
+            tracing::info!(
+                event = "sp1_pending_submission_resolution_completed",
+                swap_id = key,
+                requester_nonce = latest.requester_nonce,
+                network.requester_nonce = current_nonce,
+                resolution = "nonce_or_deadline_tombstone",
+                "released SP1 requester after nonce advancement or immutable deadline"
+            );
             return Ok(true);
         }
-        AmbiguousSubmissionAction::Wait => return Ok(false),
+        AmbiguousSubmissionAction::Wait => {
+            tracing::debug!(
+                event = "sp1_pending_submission_resolution_deferred",
+                swap_id = key,
+                requester_nonce = latest.requester_nonce,
+                "waiting before replaying exact ambiguous SP1 request"
+            );
+            return Ok(false);
+        }
         AmbiguousSubmissionAction::ReplayExactRequest => {}
     }
 
@@ -1196,6 +1565,12 @@ async fn resolve_pending_submission(
     // uniqueness makes this idempotent even if the earlier handler commits
     // after the client lost its response.
     let _irreversible = acquire_prover_operation().await;
+    tracing::warn!(
+        event = "sp1_exact_request_replay_selected",
+        swap_id = key,
+        requester_nonce = latest.requester_nonce,
+        "replaying only the exact durable nonce-bound SP1 request bytes"
+    );
     let request_id = invoke_pending_proof_request_once(config, state, swap_id, context).await?;
     record_proof_request_response(state, swap_id, request_id)?;
     Ok(true)
@@ -1241,6 +1616,11 @@ pub(crate) async fn resolve_terminal_proof_submission(
     swap_id: [u8; 32],
 ) -> Result<bool> {
     let key = format!("0x{}", hex::encode(swap_id));
+    tracing::debug!(
+        event = "sp1_terminal_tombstone_resolution_started",
+        swap_id = key,
+        "resolving paid-request tombstone for terminal swap"
+    );
     let latest = {
         let store = open_state(state)?;
         let record = store
@@ -1252,6 +1632,12 @@ pub(crate) async fn resolve_terminal_proof_submission(
             "proof tombstone cleanup requires a terminal swap"
         );
         if !record.proof_submission_pending {
+            tracing::debug!(
+                event = "sp1_terminal_tombstone_resolution_completed",
+                swap_id = key,
+                resolution = "nothing_pending",
+                "terminal swap has no pending SP1 request tombstone"
+            );
             return Ok(true);
         }
         record
@@ -1281,6 +1667,13 @@ pub(crate) async fn resolve_terminal_proof_submission(
         current.status = ProofSubmissionStatus::DefinitelyNotSent;
         record.proof_submission_pending = false;
         store.save()?;
+        tracing::info!(
+            event = "sp1_terminal_tombstone_resolution_completed",
+            swap_id = key,
+            requester_nonce = latest.requester_nonce,
+            resolution = "prepared_unsent",
+            "retired terminal swap's provably unsent SP1 request"
+        );
         return Ok(true);
     }
     ensure!(
@@ -1307,6 +1700,13 @@ pub(crate) async fn resolve_terminal_proof_submission(
             "SP1 requester nonce moved backwards"
         );
         if current_nonce == latest.requester_nonce {
+            tracing::debug!(
+                event = "sp1_terminal_tombstone_resolution_deferred",
+                swap_id = key,
+                requester_nonce = latest.requester_nonce,
+                request.deadline = latest.deadline,
+                "terminal swap still reserves requester nonce until history, advancement, or deadline"
+            );
             return Ok(false);
         }
     }
@@ -1328,6 +1728,14 @@ pub(crate) async fn resolve_terminal_proof_submission(
     // At the signed deadline the request is likewise no longer admissible.
     record.proof_submission_pending = false;
     store.save()?;
+    tracing::info!(
+        event = "sp1_terminal_tombstone_resolution_completed",
+        swap_id = key,
+        requester_nonce = latest.requester_nonce,
+        request.deadline = latest.deadline,
+        resolution = "nonce_or_deadline",
+        "released terminal swap's SP1 requester tombstone"
+    );
     Ok(true)
 }
 
@@ -1356,6 +1764,16 @@ async fn poll_candidates(
     };
     let mut poll = CandidatePoll::default();
     let now = unix_time()?;
+    tracing::debug!(
+        event = "sp1_candidate_poll_started",
+        swap_id = key,
+        candidate_count = candidates.len(),
+        attempt_count = attempts.len(),
+        observed_at = now,
+        settlement_deadline,
+        orphan_final_examined = *orphan_final_examined,
+        "evaluating every durable and recoverable SP1 proof candidate"
+    );
     for attempt in &attempts {
         let tracked = candidates.iter().any(|candidate| {
             candidate.requester_nonce == attempt.requester_nonce
@@ -1381,36 +1799,84 @@ async fn poll_candidates(
     let mut skip_network = HashSet::new();
     for candidate in &candidates {
         if candidate.locally_rejected || now >= settlement_deadline {
+            tracing::debug!(
+                event = "sp1_local_candidate_skipped",
+                swap_id = key,
+                request.id = candidate.request_id,
+                locally_rejected = candidate.locally_rejected,
+                settlement_deadline_reached = now >= settlement_deadline,
+                "skipped ineligible local proof candidate"
+            );
             continue;
         }
         if candidate
             .artifact_next_retry_at
             .is_some_and(|retry_at| now < retry_at)
         {
+            tracing::debug!(
+                event = "sp1_local_candidate_skipped",
+                swap_id = key,
+                request.id = candidate.request_id,
+                reason = "artifact_retry_backoff",
+                retry_at = ?candidate.artifact_next_retry_at,
+                "deferred local proof candidate by durable artifact backoff"
+            );
             continue;
         }
         let request_id =
             B256::from_str(&candidate.request_id).context("parsing proof request candidate ID")?;
         let recovery_path = output_paths.managed.downloaded_proof(request_id.into());
         let artifact = match read_local_artifact_bounded(&recovery_path)? {
-            LocalArtifact::Missing => continue,
-            LocalArtifact::Oversized => {
-                remove_managed_artifact(&recovery_path, "oversized downloaded proof")?;
-                eprintln!(
-                    "warning: removed oversized local proof recovery artifact {}",
-                    recovery_path.display()
+            LocalArtifact::Missing => {
+                tracing::debug!(
+                    event = "sp1_local_recovery_artifact_missing",
+                    swap_id = key,
+                    request.id = %request_id,
+                    artifact.path = %recovery_path.display(),
+                    "no downloaded recovery artifact exists for candidate"
                 );
                 continue;
             }
-            LocalArtifact::Bytes(artifact) => artifact,
+            LocalArtifact::Oversized => {
+                remove_managed_artifact(&recovery_path, "oversized downloaded proof")?;
+                tracing::warn!(
+                    event = "sp1_local_recovery_artifact_removed",
+                    swap_id = key,
+                    request.id = %request_id,
+                    artifact.path = %recovery_path.display(),
+                    reason = "oversized",
+                    maximum_bytes = MAX_PROOF_ARTIFACT_BYTES,
+                    "removed oversized local proof recovery artifact"
+                );
+                continue;
+            }
+            LocalArtifact::Bytes(artifact) => {
+                tracing::debug!(
+                    event = "sp1_local_recovery_artifact_loaded",
+                    swap_id = key,
+                    request.id = %request_id,
+                    artifact.path = %recovery_path.display(),
+                    artifact.bytes = artifact.len(),
+                    "loaded bounded local proof recovery artifact"
+                );
+                artifact
+            }
         };
         let proof = match decode_proof_artifact_bounded(artifact).await {
             Ok(proof) => proof,
             Err(error) => {
-                if error
+                let deterministically_invalid = error
                     .downcast_ref::<DeterministicallyInvalidArtifact>()
-                    .is_some()
-                {
+                    .is_some();
+                tracing::warn!(
+                    event = "sp1_local_recovery_artifact_decode_failed",
+                    swap_id = key,
+                    request.id = %request_id,
+                    deterministically_invalid,
+                    error = render_error(&error),
+                    "could not decode local proof recovery artifact"
+                );
+                if deterministically_invalid {
                     // This is the same already-observed response, not a second
                     // independent malformed observation. Discard it before
                     // retrying the network and do not advance the digest count.
@@ -1436,11 +1902,25 @@ async fn poll_candidates(
             locally_verify_candidate(context.clients, &proof, &context.job.expected_public_values)
                 .await?
         {
+            tracing::info!(
+                event = "sp1_local_recovery_artifact_verified",
+                swap_id = key,
+                request.id = %request_id,
+                evm_proof.bytes = evm_bytes.len(),
+                "local recovery artifact passed all proof and route checks"
+            );
             save_verified_candidate(state, swap_id, request_id, &proof, &evm_bytes, output_paths)?;
             remove_recovery_after_state_save(&recovery_path);
             return Ok((Some(request_id), poll));
         }
         remove_managed_artifact(&recovery_path, "locally invalid downloaded proof")?;
+        tracing::warn!(
+            event = "sp1_candidate_locally_rejected",
+            swap_id = key,
+            request.id = %request_id,
+            source = "local_recovery_artifact",
+            "proof candidate failed full local verification"
+        );
         reject_candidate(state, swap_id, request_id)?;
         skip_network.insert(request_id);
     }
@@ -1459,12 +1939,24 @@ async fn poll_candidates(
             let request_id = B256::from_str(&candidate.request_id)
                 .context("parsing proof request candidate ID")?;
             match read_local_artifact_bounded(output_paths.sdk)? {
-                LocalArtifact::Missing => *orphan_final_examined = true,
+                LocalArtifact::Missing => {
+                    *orphan_final_examined = true;
+                    tracing::debug!(
+                        event = "sp1_orphan_final_artifact_missing",
+                        swap_id = key,
+                        artifact.path = %output_paths.sdk.display(),
+                        "no orphan final SDK proof requires crash recovery"
+                    );
+                }
                 LocalArtifact::Oversized => {
                     *orphan_final_examined = true;
-                    eprintln!(
-                        "warning: ignoring oversized orphan SDK proof {}",
-                        output_paths.sdk.display()
+                    tracing::warn!(
+                        event = "sp1_orphan_final_artifact_ignored",
+                        swap_id = key,
+                        artifact.path = %output_paths.sdk.display(),
+                        reason = "oversized",
+                        maximum_bytes = MAX_PROOF_ARTIFACT_BYTES,
+                        "ignored oversized orphan SDK proof"
                     );
                 }
                 LocalArtifact::Bytes(artifact) => {
@@ -1486,11 +1978,21 @@ async fn poll_candidates(
                                     &evm_bytes,
                                     output_paths,
                                 )?;
+                                tracing::info!(
+                                    event = "sp1_orphan_final_artifact_recovered",
+                                    swap_id = key,
+                                    request.id = %request_id,
+                                    evm_proof.bytes = evm_bytes.len(),
+                                    "recovered locally verified final SDK proof after interrupted state save"
+                                );
                                 return Ok((Some(request_id), poll));
                             }
-                            eprintln!(
-                                "warning: ignoring orphan SDK proof that failed full local verification: {}",
-                                output_paths.sdk.display()
+                            tracing::warn!(
+                                event = "sp1_orphan_final_artifact_ignored",
+                                swap_id = key,
+                                artifact.path = %output_paths.sdk.display(),
+                                reason = "local_verification_failed",
+                                "ignored orphan SDK proof that failed full local verification"
                             );
                         }
                         Err(error)
@@ -1498,12 +2000,23 @@ async fn poll_candidates(
                                 .downcast_ref::<DeterministicallyInvalidArtifact>()
                                 .is_some() =>
                         {
-                            eprintln!(
-                                "warning: ignoring malformed orphan SDK proof {}: {error:#}",
-                                output_paths.sdk.display()
+                            tracing::warn!(
+                                event = "sp1_orphan_final_artifact_ignored",
+                                swap_id = key,
+                                artifact.path = %output_paths.sdk.display(),
+                                reason = "malformed",
+                                error = render_error(&error),
+                                "ignored malformed orphan SDK proof"
                             );
                         }
-                        Err(_error) => {
+                        Err(error) => {
+                            tracing::warn!(
+                                event = "sp1_orphan_final_artifact_retry_deferred",
+                                swap_id = key,
+                                request.id = %request_id,
+                                error = render_error(&error),
+                                "deferred retry after transient orphan-proof decoding failure"
+                            );
                             *orphan_final_examined = false;
                             apply_candidate_artifact_retry(
                                 &mut poll,
@@ -1532,9 +2045,23 @@ async fn poll_candidates(
 
     for candidate in candidates {
         if candidate.locally_rejected {
+            tracing::debug!(
+                event = "sp1_network_candidate_skipped",
+                swap_id = key,
+                request.id = candidate.request_id,
+                reason = "locally_rejected",
+                "skipped network poll for rejected proof candidate"
+            );
             continue;
         }
         if now >= settlement_deadline {
+            tracing::debug!(
+                event = "sp1_network_candidate_skipped",
+                swap_id = key,
+                request.id = candidate.request_id,
+                reason = "settlement_deadline_reached",
+                "skipped network poll after settlement deadline"
+            );
             continue;
         }
         if candidate
@@ -1550,13 +2077,38 @@ async fn poll_candidates(
                     && candidate.artifact_retry_count <= ARTIFACT_QUICK_RETRY_LIMIT;
                 poll.schedule(retry_at);
             }
+            tracing::debug!(
+                event = "sp1_network_candidate_backoff",
+                swap_id = key,
+                request.id = candidate.request_id,
+                artifact.retry_count = candidate.artifact_retry_count,
+                artifact.retry_at = retry_at,
+                "honoring durable proof-artifact retry backoff"
+            );
             continue;
         }
         let request_id =
             B256::from_str(&candidate.request_id).context("parsing proof request candidate ID")?;
         if skip_network.contains(&request_id) {
+            tracing::debug!(
+                event = "sp1_network_candidate_skipped",
+                swap_id = key,
+                request.id = %request_id,
+                reason = "local_artifact_examined_this_poll",
+                "avoided duplicate network fetch in same candidate poll"
+            );
             continue;
         }
+        tracing::debug!(
+            event = "sp1_network_candidate_poll_started",
+            swap_id = key,
+            request.id = %request_id,
+            requester_nonce = candidate.requester_nonce,
+            request.created_at = candidate.created_at,
+            request.deadline = candidate.deadline,
+            artifact.retry_count = candidate.artifact_retry_count,
+            "polling SP1 proof candidate"
+        );
         let status_result = context
             .clients
             .one_shot
@@ -1567,6 +2119,18 @@ async fn poll_candidates(
         let (status, artifact) = match status_result {
             Ok(result) => result,
             Err(error) => {
+                let malformed_digest = error
+                    .downcast_ref::<DeterministicallyInvalidArtifact>()
+                    .map(|invalid| invalid.digest().to_owned());
+                tracing::warn!(
+                    event = "sp1_network_candidate_poll_failed",
+                    swap_id = key,
+                    request.id = %request_id,
+                    deterministically_invalid = malformed_digest.is_some(),
+                    malformed_artifact_sha256 = malformed_digest.as_deref().unwrap_or("none"),
+                    error = render_error(&error),
+                    "SP1 status or artifact retrieval failed; applying durable retry policy"
+                );
                 if let Some(invalid) = error.downcast_ref::<DeterministicallyInvalidArtifact>() {
                     apply_candidate_artifact_retry(
                         &mut poll,
@@ -1599,6 +2163,15 @@ async fn poll_candidates(
             }
         };
         if status.deadline() != candidate.deadline {
+            tracing::warn!(
+                event = "sp1_candidate_status_rejected",
+                swap_id = key,
+                request.id = %request_id,
+                reason = "deadline_mismatch",
+                expected_deadline = candidate.deadline,
+                observed_deadline = status.deadline(),
+                "SP1 status response did not match durable candidate"
+            );
             apply_candidate_artifact_retry(
                 &mut poll,
                 defer_candidate_artifact_retry(
@@ -1617,6 +2190,15 @@ async fn poll_candidates(
             FulfillmentStatus::try_from(status.fulfillment_status()),
             ExecutionStatus::try_from(status.execution_status()),
         ) else {
+            tracing::warn!(
+                event = "sp1_candidate_status_rejected",
+                swap_id = key,
+                request.id = %request_id,
+                reason = "unknown_status_value",
+                fulfillment_status = status.fulfillment_status(),
+                execution_status = status.execution_status(),
+                "SP1 returned unknown candidate status enum"
+            );
             apply_candidate_artifact_retry(
                 &mut poll,
                 defer_candidate_artifact_retry(
@@ -1631,8 +2213,23 @@ async fn poll_candidates(
             );
             continue;
         };
+        tracing::debug!(
+            event = "sp1_candidate_status_observed",
+            swap_id = key,
+            request.id = %request_id,
+            fulfillment_status = ?fulfillment,
+            execution_status = ?execution,
+            artifact_present = artifact.is_some(),
+            "observed bound SP1 proof candidate status"
+        );
         if fulfillment == FulfillmentStatus::Fulfilled {
             let Some(artifact) = artifact else {
+                tracing::warn!(
+                    event = "sp1_fulfilled_candidate_artifact_missing",
+                    swap_id = key,
+                    request.id = %request_id,
+                    "fulfilled SP1 response omitted retrievable proof artifact"
+                );
                 apply_candidate_artifact_retry(
                     &mut poll,
                     defer_candidate_artifact_retry(
@@ -1648,6 +2245,14 @@ async fn poll_candidates(
                 continue;
             };
             let recovery_path = output_paths.managed.downloaded_proof(request_id.into());
+            tracing::info!(
+                event = "sp1_fulfilled_candidate_artifact_received",
+                swap_id = key,
+                request.id = %request_id,
+                artifact.bytes = artifact.len(),
+                recovery.path = %recovery_path.display(),
+                "received fulfilled SP1 proof and persisting crash-recovery copy"
+            );
             write_private_atomic(
                 &recovery_path,
                 &artifact,
@@ -1664,6 +2269,15 @@ async fn poll_candidates(
                         // recovery could mistake it for a fresh observation.
                         remove_managed_artifact(&recovery_path, "malformed downloaded proof")?;
                     }
+                    tracing::warn!(
+                        event = "sp1_fulfilled_candidate_decode_failed",
+                        swap_id = key,
+                        request.id = %request_id,
+                        deterministically_invalid = malformed_digest.is_some(),
+                        malformed_artifact_sha256 = malformed_digest.as_deref().unwrap_or("none"),
+                        error = render_error(&error),
+                        "fulfilled SP1 artifact failed bounded decoding"
+                    );
                     apply_candidate_artifact_retry(
                         &mut poll,
                         defer_candidate_artifact_retry(
@@ -1686,6 +2300,13 @@ async fn poll_candidates(
             )
             .await?
             {
+                tracing::info!(
+                    event = "sp1_fulfilled_candidate_verified",
+                    swap_id = key,
+                    request.id = %request_id,
+                    evm_proof.bytes = evm_bytes.len(),
+                    "fulfilled SP1 proof passed all local verification and route checks"
+                );
                 save_verified_candidate(
                     state,
                     swap_id,
@@ -1698,6 +2319,13 @@ async fn poll_candidates(
                 return Ok((Some(request_id), poll));
             }
             remove_managed_artifact(&recovery_path, "locally invalid downloaded proof")?;
+            tracing::error!(
+                event = "sp1_candidate_locally_rejected",
+                swap_id = key,
+                request.id = %request_id,
+                source = "fresh_network_artifact",
+                "fulfilled proof failed local verification and was rejected"
+            );
             reject_candidate(state, swap_id, request_id)?;
             continue;
         }
@@ -1713,6 +2341,18 @@ async fn poll_candidates(
             ExecutionStatus::Unexecutable | ExecutionStatus::ValidationFailed
         );
         let before_deadline = candidate.created_at < candidate.deadline && now < candidate.deadline;
+        tracing::debug!(
+            event = "sp1_unfulfilled_candidate_evaluated",
+            swap_id = key,
+            request.id = %request_id,
+            fulfillment_status = ?fulfillment,
+            execution_status = ?execution,
+            terminal,
+            before_deadline,
+            observed_at = now,
+            request.deadline = candidate.deadline,
+            "evaluated unfulfilled SP1 candidate scheduling state"
+        );
         if !terminal && before_deadline {
             poll.possible = true;
             poll.timely |= match fulfillment {
@@ -1729,6 +2369,15 @@ async fn poll_candidates(
             poll.schedule(now.saturating_add(2));
         }
     }
+    tracing::debug!(
+        event = "sp1_candidate_poll_completed",
+        swap_id = key,
+        verified = false,
+        possible = poll.possible,
+        timely = poll.timely,
+        next_poll_at = ?poll.next_poll_at,
+        "completed proof-candidate poll without verified proof"
+    );
     Ok((None, poll))
 }
 
@@ -1794,8 +2443,17 @@ fn remove_managed_artifact(path: &Path, description: &str) -> Result<()> {
 
 fn remove_recovery_after_state_save(path: &Path) {
     if let Err(error) = remove_managed_artifact(path, "downloaded proof recovery artifact") {
-        eprintln!(
-            "warning: ProofReady is durable but its redundant recovery artifact could not be removed: {error:#}"
+        tracing::warn!(
+            event = "sp1_redundant_recovery_artifact_removal_failed",
+            artifact.path = %path.display(),
+            error = render_error(&error),
+            "ProofReady is durable but redundant recovery artifact could not be removed"
+        );
+    } else {
+        tracing::debug!(
+            event = "sp1_redundant_recovery_artifact_removed",
+            artifact.path = %path.display(),
+            "removed redundant downloaded proof after durable ProofReady state"
         );
     }
 }
@@ -1837,6 +2495,13 @@ fn defer_candidate_artifact_retry(
         .find(|candidate| candidate.request_id.eq_ignore_ascii_case(&request_text))
         .context("retryable proof artifact is absent from candidate history")?;
     if candidate.locally_rejected {
+        tracing::debug!(
+            event = "sp1_artifact_retry_not_scheduled",
+            swap_id = key,
+            request.id = %request_id,
+            reason = "candidate_locally_rejected",
+            "did not schedule artifact retry for rejected candidate"
+        );
         return Ok(ArtifactRetry {
             timely: false,
             possible: false,
@@ -1853,9 +2518,20 @@ fn defer_candidate_artifact_retry(
             candidate.malformed_artifact_observations = 1;
         }
         if candidate.malformed_artifact_observations >= 2 {
+            let observations = candidate.malformed_artifact_observations;
+            let retry_count = candidate.artifact_retry_count;
             candidate.locally_rejected = true;
             candidate.artifact_next_retry_at = None;
             store.save()?;
+            tracing::error!(
+                event = "sp1_candidate_rejected_after_repeated_malformed_artifact",
+                swap_id = key,
+                request.id = %request_id,
+                malformed_artifact_sha256 = digest,
+                malformed_observations = observations,
+                artifact.retry_count = retry_count,
+                "rejected candidate after independently observing identical malformed artifact twice"
+            );
             return Ok(ArtifactRetry {
                 timely: false,
                 possible: false,
@@ -1872,8 +2548,21 @@ fn defer_candidate_artifact_retry(
     };
     let next_retry_at = now.saturating_add(delay);
     candidate.artifact_next_retry_at = Some(next_retry_at);
+    let retry_count = candidate.artifact_retry_count;
+    let malformed_observations = candidate.malformed_artifact_observations;
     store.save()?;
     let possible = next_retry_at < settlement_deadline;
+    tracing::warn!(
+        event = "sp1_artifact_retry_scheduled",
+        swap_id = key,
+        request.id = %request_id,
+        artifact.retry_count = retry_count,
+        artifact.quick_retry = quick,
+        artifact.next_retry_at = next_retry_at,
+        malformed_observations,
+        before_settlement_deadline = possible,
+        "durably scheduled bounded proof-artifact retry"
+    );
     Ok(ArtifactRetry {
         timely: quick && possible,
         possible,
@@ -1907,7 +2596,14 @@ fn clear_candidate_artifact_retry(
     candidate.artifact_next_retry_at = None;
     candidate.malformed_artifact_sha256 = None;
     candidate.malformed_artifact_observations = 0;
-    store.save()
+    store.save()?;
+    tracing::debug!(
+        event = "sp1_artifact_retry_state_cleared",
+        swap_id = key,
+        request.id = %request_id,
+        "cleared durable artifact retry state after valid status response"
+    );
+    Ok(())
 }
 
 fn proof_request_attempt_count(record: &SwapRecord) -> usize {
@@ -1928,9 +2624,19 @@ async fn locally_verify_candidate(
     proof: &SP1ProofWithPublicValues,
     expected_public_values: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    let started = Instant::now();
     if !matches!(&proof.proof, SP1Proof::Groth16(_))
         || proof.public_values.as_slice() != expected_public_values
     {
+        tracing::warn!(
+            event = "sp1_local_proof_verification_failed",
+            reason = "proof_mode_or_public_values_mismatch",
+            proof.groth16 = matches!(&proof.proof, SP1Proof::Groth16(_)),
+            proof.public_values_bytes = proof.public_values.as_slice().len(),
+            expected.public_values_bytes = expected_public_values.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "proof failed local shape or exact public-values binding"
+        );
         return Ok(None);
     }
     let proving_key = clients.proving_key().await?;
@@ -1941,12 +2647,31 @@ async fn locally_verify_candidate(
         .verify(proof, proving_key.verifying_key(), None)
         .is_err()
     {
+        tracing::warn!(
+            event = "sp1_local_proof_verification_failed",
+            reason = "cryptographic_verification_failed",
+            elapsed_ms = started.elapsed().as_millis(),
+            "SP1 SDK rejected Groth16 proof against reviewed verifying key"
+        );
         return Ok(None);
     }
     let evm_bytes = proof.bytes();
     if !evm_bytes.starts_with(&SP1_GROTH16_SELECTOR) {
+        tracing::warn!(
+            event = "sp1_local_proof_verification_failed",
+            reason = "evm_selector_mismatch",
+            evm_proof.bytes = evm_bytes.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "verified proof did not use expected on-chain Groth16 selector"
+        );
         return Ok(None);
     }
+    tracing::debug!(
+        event = "sp1_local_proof_verification_passed",
+        evm_proof.bytes = evm_bytes.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "proof passed exact public-values, vkey, Groth16, and EVM selector checks"
+    );
     Ok(Some(evm_bytes))
 }
 
@@ -1958,6 +2683,16 @@ fn save_verified_candidate(
     evm_bytes: &[u8],
     output_paths: ProofOutputPaths<'_>,
 ) -> Result<()> {
+    let started = Instant::now();
+    tracing::info!(
+        event = "sp1_verified_candidate_persistence_started",
+        swap_id = %B256::from(swap_id),
+        request.id = %request_id,
+        sdk_proof.path = %output_paths.sdk.display(),
+        evm_proof.path = %output_paths.evm.display(),
+        evm_proof.bytes = evm_bytes.len(),
+        "persisting locally verified proof artifacts before ProofReady state"
+    );
     save_sdk_proof(proof, output_paths.sdk)?;
     write_private_atomic(
         output_paths.evm,
@@ -1983,7 +2718,15 @@ fn save_verified_candidate(
     record.sdk_proof_path = Some(output_paths.sdk.to_path_buf());
     record.evm_proof_path = Some(output_paths.evm.to_path_buf());
     record.advance(PaymentPhase::ProofReady)?;
-    store.save()
+    store.save()?;
+    tracing::info!(
+        event = "sp1_verified_candidate_persisted",
+        swap_id = key,
+        request.id = %request_id,
+        elapsed_ms = started.elapsed().as_millis(),
+        "durably recorded locally verified proof as ProofReady"
+    );
+    Ok(())
 }
 
 fn reconcile_pending_submission_after_verified_candidate(record: &mut SwapRecord) {
@@ -2015,7 +2758,14 @@ fn reject_candidate(state: &StateStore, swap_id: [u8; 32], request_id: B256) -> 
         .context("locally rejected proof is absent from candidate history")?;
     candidate.locally_rejected = true;
     candidate.artifact_next_retry_at = None;
-    store.save()
+    store.save()?;
+    tracing::warn!(
+        event = "sp1_candidate_rejection_persisted",
+        swap_id = key,
+        request.id = %request_id,
+        "durably marked SP1 proof candidate as locally rejected"
+    );
+    Ok(())
 }
 
 fn unix_time() -> Result<u64> {
@@ -2048,6 +2798,12 @@ pub async fn resume(
             PaymentPhase::ProofSubmitting | PaymentPhase::ProofRequested
         ),
         "proof resume is allowed only while proof generation is pending"
+    );
+    tracing::info!(
+        event = "sp1_proof_resume_started",
+        swap_id = key,
+        phase = ?phase,
+        "resuming durable SP1 proof candidates and request recovery"
     );
     drive_proof(
         config,
@@ -2100,7 +2856,16 @@ pub fn adopt_request(state: &StateStore, swap_id: [u8; 32], request_id: B256) ->
     if record.phase == PaymentPhase::ProofSubmitting {
         record.advance(PaymentPhase::ProofRequested)?;
     }
-    store.save()
+    store.save()?;
+    tracing::warn!(
+        event = "sp1_request_candidate_adopted",
+        swap_id = key,
+        request.id = %request_id,
+        requester_nonce = latest.requester_nonce,
+        request.deadline = latest.deadline,
+        "operator adopted request ID for an exact durable ambiguous attempt; local verification remains mandatory"
+    );
+    Ok(())
 }
 
 fn load_job(
@@ -2108,6 +2873,7 @@ fn load_job(
     swap_id: [u8; 32],
     minimum_phase: PaymentPhase,
 ) -> Result<ProofJob> {
+    let started = Instant::now();
     let key = format!("0x{}", hex::encode(swap_id));
     let store = open_state(state)?;
     let record = store
@@ -2148,6 +2914,18 @@ fn load_job(
         txid,
     }
     .abi_encode();
+    tracing::debug!(
+        event = "sp1_proof_job_loaded",
+        swap_id = key,
+        phase = ?record.phase,
+        witness.path = %witness_path.display(),
+        witness.bytes = witness.len(),
+        witness.sha256 = digest,
+        public_values.bytes = expected_public_values.len(),
+        payment.txid = %B256::from(txid),
+        elapsed_ms = started.elapsed().as_millis(),
+        "validated durable witness and derived expected public values without logging witness contents"
+    );
     Ok(ProofJob {
         witness,
         expected_public_values,
@@ -2160,6 +2938,13 @@ async fn ensure_live_proof_context(
     contract: &crate::ethereum::ChainjumpContract,
     job: &ProofJob,
 ) -> Result<()> {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "sp1_live_context_validation_started",
+        swap_id = %B256::from(job.statement.swap_id),
+        payment.txid = %B256::from(job.txid),
+        "revalidating live award and settlement window before paid proof operation"
+    );
     let live = contract.live_swap(job.statement.swap_id).await?;
     ensure!(
         live.best_solver == contract.signer_address()?,
@@ -2189,6 +2974,19 @@ async fn ensure_live_proof_context(
         clock.timestamp,
         "buy or recover a proof",
     )?;
+    tracing::debug!(
+        event = "sp1_live_context_validation_completed",
+        swap_id = %B256::from(job.statement.swap_id),
+        winning_xmr_atomic = live.best_xmr_amount,
+        minimum_payment_height = live.min_payment_height,
+        randomx_difficulty = %live.randomx_difficulty,
+        chain.block_number = clock.number,
+        chain.timestamp = clock.timestamp,
+        auction_end_timestamp = auction_end,
+        settlement_deadline = %live.deadline_timestamp,
+        elapsed_ms = started.elapsed().as_millis(),
+        "live proof context remains bound and within settlement deadline"
+    );
     Ok(())
 }
 
@@ -2197,8 +2995,18 @@ async fn query_quote(
     clients: &ProverClients,
     requester: String,
 ) -> Result<NetworkQuote> {
+    let started = Instant::now();
     let maximum_price_per_pgu_wei = config.proof.maximum_price_per_pgu_wei()?;
     let maximum_total_cost_wei = config.proof.maximum_total_cost_wei()?;
+    tracing::debug!(
+        event = "sp1_network_quote_started",
+        requester = requester,
+        configured.maximum_price_per_pgu_wei = maximum_price_per_pgu_wei,
+        configured.maximum_total_cost_wei = maximum_total_cost_wei,
+        configured.maximum_market_price_age_seconds = config.proof.maximum_market_price_age_seconds,
+        configured.requester_balance_cushion_wei = config.proof.requester_balance_cushion_wei()?,
+        "querying live SP1 price, balance, and auction parameters"
+    );
     let client = clients.client.lock().await;
     let balance = client
         .get_balance()
@@ -2267,7 +3075,7 @@ async fn query_quote(
     let executor = parse_network_address(&params.executor, "executor")?;
     let verifier = parse_network_address(&params.verifier, "verifier")?;
     let treasury = parse_network_address(&params.treasury, "treasury")?;
-    Ok(NetworkQuote {
+    let quote = NetworkQuote {
         requester,
         balance_wei,
         market_price_per_pgu_wei: market.wei,
@@ -2283,7 +3091,29 @@ async fn query_quote(
         verifier,
         treasury,
         domain: params.domain,
-    })
+    };
+    tracing::info!(
+        event = "sp1_network_quote_validated",
+        requester = %quote.requester,
+        balance.wei = quote.balance_wei,
+        market_price_per_pgu.wei = quote.market_price_per_pgu_wei,
+        market_price_as_of = quote.market_price_as_of,
+        market_price_age_seconds = now.saturating_sub(quote.market_price_as_of),
+        rpc_base_fee.wei = quote.base_fee_wei,
+        configured_price_per_pgu.wei = quote.configured_price_per_pgu_wei,
+        network_tick_size.wei = params.tick_size,
+        pgu_limit = quote.pgu_limit,
+        maximum_cost.wei = quote.maximum_cost_wei,
+        maximum_total_cost_cap.wei = quote.maximum_total_cost_cap_wei,
+        requester_balance_cushion.wei = quote.requester_balance_cushion_wei,
+        auctioneer = %quote.auctioneer,
+        executor = %quote.executor,
+        verifier = %quote.verifier,
+        treasury = %quote.treasury,
+        elapsed_ms = started.elapsed().as_millis(),
+        "validated live SP1 paid-request quote and requester capacity"
+    );
+    Ok(quote)
 }
 
 fn parse_network_address(value: &[u8], description: &str) -> Result<Address> {
@@ -2295,6 +3125,11 @@ fn parse_network_address(value: &[u8], description: &str) -> Result<Address> {
 }
 
 fn read_network_signer(config: &Config) -> Result<NetworkSigner> {
+    tracing::debug!(
+        event = "sp1_requester_key_loading",
+        key_file = %config.proof.requester_key_file.display(),
+        "loading SP1 requester key from private file without logging key material"
+    );
     let key = read_secret_file(&config.proof.requester_key_file)?;
     NetworkSigner::local(key.trim()).context("parsing SP1 requester private key")
 }

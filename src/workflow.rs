@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::primitives::{B256, U256};
@@ -109,7 +109,24 @@ pub async fn check_preflight(
     swap_id: [u8; 32],
     bid: u64,
 ) -> Result<PreflightReport> {
-    preflight(config, clients, swap_id, bid).await
+    let started = Instant::now();
+    tracing::info!(
+        event = "manual_preflight_started",
+        swap_id = %B256::from(swap_id),
+        bid.xmr_atomic = bid,
+        "running all mandatory bid checks without signing"
+    );
+    let report = preflight(config, clients, swap_id, bid).await?;
+    tracing::info!(
+        event = "manual_preflight_completed",
+        swap_id = %B256::from(swap_id),
+        bid.xmr = report.proposed_bid_xmr,
+        bond.wei = report.solver_bond_wei,
+        qualification_probability_ppm = report.qualification_probability_ppm,
+        elapsed_ms = started.elapsed().as_millis(),
+        "all mandatory bid checks passed"
+    );
+    Ok(report)
 }
 
 /// Resume broadcast and confirmation of a bid already signed and persisted by
@@ -165,8 +182,17 @@ async fn place_bid_inner(
     creation_anchor: Option<(u64, B256)>,
     proof_service: Option<&dyn ProofService>,
 ) -> Result<ConfirmedReceipt> {
+    let started = Instant::now();
     let contract = &clients.ethereum;
     let key = format_bytes32(swap_id);
+    tracing::info!(
+        event = "bid_workflow_started",
+        swap_id = key,
+        bid.xmr_atomic = bid,
+        autonomous_quote_supplied = supplied_quote.is_some(),
+        creation_anchor_supplied = creation_anchor.is_some(),
+        "starting or resuming crash-safe bid workflow"
+    );
     // A crash before an EVM bid becomes durable leaves no financial
     // commitment. Discard that stale economic decision and let fresh pricing
     // reconsider it instead of signing after an arbitrary restart delay.
@@ -179,6 +205,12 @@ async fn place_bid_inner(
         }
         phase
     };
+    tracing::debug!(
+        event = "bid_existing_state_checked",
+        swap_id = key,
+        existing_phase = ?existing_phase,
+        "checked durable state before bid workflow"
+    );
     ensure_fresh_bid_has_creation_anchor(existing_phase, creation_anchor)?;
     if existing_phase.is_none() {
         ensure_artifact_capacity_for_new_bid(config)?;
@@ -216,6 +248,17 @@ async fn place_bid_inner(
             bond.to_string() == report.solver_bond_wei,
             "preflight bond changed before signing"
         );
+        tracing::info!(
+            event = "fresh_bid_preflight_completed",
+            swap_id = key,
+            bid.xmr_atomic = bid,
+            bond.wei = %bond,
+            principal.wei = %live.eth_principal,
+            auction_end_timestamp = %live.auction_end_timestamp,
+            deadline_timestamp = %live.deadline_timestamp,
+            qualification_probability_ppm = report.qualification_probability_ppm,
+            "fresh bid passed all economic, timing, chain, wallet, and difficulty checks"
+        );
         Some((live, bond, deployment.bond_bps, fiat_quote))
     } else {
         None
@@ -223,10 +266,20 @@ async fn place_bid_inner(
     // The prover setup/quote path may be slow. Run it without holding any
     // admission or state lock so committed swaps can continue recovering.
     if fresh.is_some() {
+        tracing::debug!(
+            event = "proof_prebid_readiness_started",
+            swap_id = key,
+            "checking prover identity, market, and requester funding before new exposure"
+        );
         proof_service
             .context("fresh bid omitted its proof service")?
             .ensure_prebid_ready(config)
             .await?;
+        tracing::info!(
+            event = "proof_prebid_readiness_completed",
+            swap_id = key,
+            "prover pre-bid readiness checks passed"
+        );
     }
     let (transaction, irreversible, already_confirmed) = if let Some(phase) = existing_phase {
         let irreversible = acquire_ethereum_operation().await;
@@ -257,6 +310,15 @@ async fn place_bid_inner(
         ensure!(
             Some(format!("{:#x}", transaction.hash)) == record.bid_transaction_hash,
             "stored bid hash does not match signed transaction"
+        );
+        tracing::info!(
+            event = "bid_transaction_recovered",
+            swap_id = key,
+            phase = ?phase,
+            transaction.hash = %transaction.hash,
+            transaction.nonce = transaction.nonce,
+            already_confirmed = phase >= PaymentPhase::BidConfirmed,
+            "recovered exact durable bid transaction for rebroadcast"
         );
         (
             transaction,
@@ -304,6 +366,13 @@ async fn place_bid_inner(
                 ))),
             };
         }
+
+        tracing::info!(
+            event = "bid_payment_reservation_completed",
+            swap_id = key,
+            bid.xmr_atomic = bid,
+            "prepared and froze the exact Monero payment before bid signing"
+        );
 
         if let Err(error) = contract
             .wait_until_block(successor)
@@ -409,6 +478,15 @@ async fn place_bid_inner(
             record.bid_raw_transaction = Some(transaction.raw_hex());
             record.advance(PaymentPhase::BidBroadcast)?;
             store.save()?;
+            tracing::info!(
+                event = "bid_transaction_persisted",
+                swap_id = key,
+                transaction.hash = %transaction.hash,
+                transaction.nonce = transaction.nonce,
+                bid.xmr_atomic = bid,
+                bond.wei = %bond,
+                "persisted exact signed bid before first broadcast"
+            );
             Ok::<_, anyhow::Error>(transaction)
         }
         .await;
@@ -429,6 +507,13 @@ async fn place_bid_inner(
         drop(admission);
         (transaction, irreversible, false)
     };
+    tracing::debug!(
+        event = "bid_broadcast_boundary_entered",
+        swap_id = key,
+        transaction.hash = %transaction.hash,
+        transaction.nonce = transaction.nonce,
+        "broadcasting exact durable bid transaction"
+    );
     contract.broadcast(&transaction).await?;
     drop(irreversible);
     let receipt = contract.wait_confirmed(transaction.hash).await?;
@@ -450,6 +535,16 @@ async fn place_bid_inner(
         );
     }
     ensure!(receipt.succeeded, "bid transaction reverted");
+    tracing::info!(
+        event = "bid_workflow_completed",
+        swap_id = key,
+        transaction.hash = %receipt.transaction_hash,
+        receipt.block_number = receipt.block_number,
+        receipt.block_hash = %receipt.block_hash,
+        confirmations = contract.confirmations(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "bid transaction succeeded at configured canonical depth"
+    );
     Ok(receipt)
 }
 
@@ -475,10 +570,19 @@ async fn prepare_bid_payment_reservation(
     creation_block: Option<u64>,
     expected_live: &LiveSwap,
 ) -> Result<String> {
+    let started = Instant::now();
     let key = format_bytes32(swap_id);
     let contract = &clients.ethereum;
     let daemon = &clients.monero;
     let wallet = &clients.wallet;
+    tracing::info!(
+        event = "payment_reservation_started",
+        swap_id = key,
+        payment.amount_atomic = bid,
+        payment.priority = config.monero.transfer_priority,
+        creation.block_number = ?creation_block,
+        "starting pre-bid Monero payment reservation"
+    );
     let current = contract.live_swap(swap_id).await?;
     ensure!(
         &current == expected_live,
@@ -491,12 +595,32 @@ async fn prepare_bid_payment_reservation(
         config.policy.minimum_seconds_before_payment,
         "reserve the Monero payment before bidding",
     )?;
+    let deadline_timestamp = u64::try_from(current.deadline_timestamp)
+        .context("settlement deadline does not fit host clock")?;
+    tracing::debug!(
+        event = "payment_reservation_deadline_checked",
+        swap_id = key,
+        chain.timestamp = clock.timestamp,
+        deadline_timestamp,
+        remaining_seconds = deadline_timestamp - clock.timestamp,
+        required_remaining_seconds = config.policy.minimum_seconds_before_payment,
+        "payment reservation has sufficient settlement time remaining"
+    );
     let (current_monero_tip, _) = trusted_daemon_state(daemon).await?;
     let (wallet_primary_address, _) = ensure_wallet_ready(wallet, current_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, current.min_payment_height)?;
     let address = std::str::from_utf8(&current.recipient_address)
         .context("recipient address is not UTF-8")?;
     ensure_recipient_differs_from_wallet_primary(address, &wallet_primary_address)?;
+    tracing::debug!(
+        event = "payment_reservation_chain_readiness_checked",
+        swap_id = key,
+        monero.trusted_tip = current_monero_tip,
+        monero.minimum_payment_height = current.min_payment_height,
+        wallet.ready = true,
+        recipient.validated = true,
+        "validated wallet, trusted daemon, payment height, and recipient without logging addresses"
+    );
 
     let _wallet_operation = acquire_monero_operation().await;
     {
@@ -572,6 +696,18 @@ async fn prepare_bid_payment_reservation(
         !contract.transaction_used(txid).await?,
         "payment txid is already consumed on chain"
     );
+    tracing::info!(
+        event = "payment_reservation_transaction_validated",
+        swap_id = key,
+        payment.txid = normalized_txid,
+        payment.amount_atomic = bid,
+        payment.fee_atomic = prepared.fee,
+        payment.fee_reserve_atomic = config.monero.fee_reserve_atomic()?,
+        payment.input_count = transaction_key_images.len(),
+        payment.raw_transaction_bytes = prepared.tx_blob.len() / 2,
+        payment.proof_bytes = payment_out_proof.len(),
+        "cross-bound prepared payment, fee, txid, inputs, and durable proof material"
+    );
 
     // Journal the complete logical reservation before mutating wallet freeze
     // flags. A crash from this point is recoverable solely from this record.
@@ -607,6 +743,13 @@ async fn prepare_bid_payment_reservation(
         record.advance(PaymentPhase::PaymentPreparing)?;
         store.save()?;
     }
+    tracing::info!(
+        event = "payment_reservation_journaled",
+        swap_id = key,
+        payment.txid = normalized_txid,
+        payment.input_count = transaction_key_images.len(),
+        "journaled complete logical reservation before wallet freeze mutations"
+    );
 
     for key_image in &transaction_key_images {
         wallet.freeze_output(key_image).await?;
@@ -625,6 +768,14 @@ async fn prepare_bid_payment_reservation(
     );
     record.advance(PaymentPhase::PaymentPrepared)?;
     store.save()?;
+    tracing::info!(
+        event = "payment_reservation_completed",
+        swap_id = key,
+        payment.txid = normalized_txid,
+        payment.input_count = transaction_key_images.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "verified every selected wallet input is frozen"
+    );
     Ok(normalized_txid)
 }
 
@@ -646,6 +797,7 @@ async fn reconcile_wallet_payment_reservations_locked(
     wallet: &MoneroWallet,
     state: &StateStore,
 ) -> Result<()> {
+    let started = Instant::now();
     let reserved = {
         let store = open_state(state)?;
         store.state.reserved_payment_input_key_images()
@@ -658,6 +810,13 @@ async fn reconcile_wallet_payment_reservations_locked(
         .into_iter()
         .filter(|key_image| !reserved_set.contains(key_image.as_str()))
         .collect::<Vec<_>>();
+    tracing::debug!(
+        event = "wallet_reservation_reconciliation_plan",
+        reserved_input_count = reserved.len(),
+        orphaned_frozen_input_count = orphaned.len(),
+        reapplied_missing_freezes = changed,
+        "computed wallet freeze reconciliation without logging key images"
+    );
     let mut attempted_thaws = Vec::new();
     let result = async {
         for key_image in orphaned {
@@ -683,6 +842,14 @@ async fn reconcile_wallet_payment_reservations_locked(
     if let Err(error) = result {
         return Err(refreeze_after_wallet_error(wallet, &attempted_thaws, error).await);
     }
+    tracing::info!(
+        event = "wallet_reservation_reconciliation_completed",
+        reserved_input_count = reserved.len(),
+        thawed_orphan_count = attempted_thaws.len(),
+        wallet_store_required = changed,
+        elapsed_ms = started.elapsed().as_millis(),
+        "reconciled wallet freeze flags with durable reservations"
+    );
     Ok(())
 }
 
@@ -705,6 +872,11 @@ async fn ensure_payment_inputs_frozen_locked(
 }
 
 async fn thaw_payment_inputs_locked(wallet: &MoneroWallet, key_images: &[String]) -> Result<()> {
+    tracing::debug!(
+        event = "wallet_payment_inputs_release_started",
+        input_count = key_images.len(),
+        "thawing released wallet inputs without logging key images"
+    );
     let result = async {
         for key_image in key_images {
             wallet.thaw_output(key_image).await?;
@@ -723,6 +895,11 @@ async fn thaw_payment_inputs_locked(wallet: &MoneroWallet, key_images: &[String]
     if let Err(error) = result {
         return Err(refreeze_after_wallet_error(wallet, key_images, error).await);
     }
+    tracing::info!(
+        event = "wallet_payment_inputs_released",
+        input_count = key_images.len(),
+        "thawed, verified, and persisted released wallet inputs"
+    );
     Ok(())
 }
 
@@ -732,7 +909,14 @@ async fn refreeze_after_wallet_error(
     error: anyhow::Error,
 ) -> anyhow::Error {
     match ensure_payment_inputs_frozen_locked(wallet, key_images).await {
-        Ok(_) => error,
+        Ok(_) => {
+            tracing::warn!(
+                event = "wallet_reservation_rollback_completed",
+                input_count = key_images.len(),
+                "restored in-memory wallet reservations after wallet operation failure"
+            );
+            error
+        }
         Err(rollback_error) => error.context(format!(
             "also failed to restore in-memory wallet reservations: {rollback_error:#}"
         )),
@@ -765,6 +949,14 @@ async fn discard_uncommitted_payment_reservation_with_wallet(
     ) {
         return Ok(());
     }
+    tracing::info!(
+        event = "uncommitted_payment_reservation_discard_started",
+        swap_id = key,
+        phase = ?record.phase,
+        input_count = record.payment_input_key_images.len(),
+        inputs_reserved = record.payment_inputs_reserved,
+        "discarding stale uncommitted payment reservation"
+    );
     ensure!(
         record.bid_raw_transaction.is_none(),
         "uncommitted payment reservation unexpectedly contains a signed bid"
@@ -790,7 +982,13 @@ async fn discard_uncommitted_payment_reservation_with_wallet(
         "payment reservation changed during cleanup"
     );
     store.state.swaps.remove(key);
-    store.save()
+    store.save()?;
+    tracing::info!(
+        event = "uncommitted_payment_reservation_discarded",
+        swap_id = key,
+        "removed uncommitted payment reservation after wallet cleanup"
+    );
+    Ok(())
 }
 
 /// Mark a swap expired while releasing its Monero reservation when doing so
@@ -827,6 +1025,13 @@ async fn expire_swap_with_payment_release_inner(
     bond_loss: Option<BondLoss>,
 ) -> Result<bool> {
     let key = format_bytes32(swap_id);
+    let records_bond_loss = bond_loss.is_some();
+    tracing::info!(
+        event = "swap_expiration_started",
+        swap_id = key,
+        bond_loss = records_bond_loss,
+        "starting terminal transition and safe Monero reservation release"
+    );
     if let Some(loss) = &bond_loss {
         ensure!(
             loss.swap_id == key,
@@ -863,6 +1068,15 @@ async fn expire_swap_with_payment_release_inner(
         return Ok(!record.payment_inputs_reserved);
     }
     if record.payment_relay_tip.is_some() && record.payment_height.is_none() {
+        tracing::error!(
+            event = "swap_expired_with_ambiguous_payment",
+            swap_id = key,
+            phase = ?record.phase,
+            payment.txid = record.payment_txid.as_deref().unwrap_or("none"),
+            payment.relay_tip = ?record.payment_relay_tip,
+            input_count = record.payment_input_key_images.len(),
+            "retaining reservation because Monero payment may have been relayed but is unconfirmed"
+        );
         let mut store = open_state(state)?;
         {
             let current = store.state.record_mut(&key)?;
@@ -910,6 +1124,14 @@ async fn expire_swap_with_payment_release_inner(
         store.state.record_bond_loss(loss)?;
     }
     store.save()?;
+    tracing::info!(
+        event = "swap_expired",
+        swap_id = key,
+        released_payment_inputs = record.payment_inputs_reserved,
+        input_count = record.payment_input_key_images.len(),
+        bond_loss = records_bond_loss,
+        "persisted terminal expiration and safe payment-input release"
+    );
     Ok(true)
 }
 
@@ -920,8 +1142,15 @@ pub async fn confirm_award(
     state: &StateStore,
     swap_id: [u8; 32],
 ) -> Result<u64> {
+    let started = Instant::now();
     let contract = &clients.ethereum;
     let key = format_bytes32(swap_id);
+    tracing::info!(
+        event = "award_confirmation_started",
+        swap_id = key,
+        confirmations = contract.confirmations(),
+        "confirming auction-close anchor and final winning bid"
+    );
     let record = {
         let store = open_state(state)?;
         store
@@ -949,15 +1178,43 @@ pub async fn confirm_award(
             award.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
             "winning quote differs from the locally confirmed bid"
         );
+        tracing::info!(
+            event = "award_confirmation_revalidated",
+            swap_id = key,
+            anchor.block_number = ?record.award_anchor_block_number,
+            anchor.block_hash = record.award_anchor_block_hash.as_deref().unwrap_or("none"),
+            confirmation_block,
+            elapsed_ms = started.elapsed().as_millis(),
+            "revalidated durable award anchor and winning solver"
+        );
         return Ok(confirmation_block);
     }
     let first = contract.latest_clock().await?;
     let anchor = contract.block_clock(first.number).await?;
     if anchor.timestamp < auction_end {
+        tracing::debug!(
+            event = "auction_close_pending",
+            swap_id = key,
+            anchor.block_number = anchor.number,
+            anchor.block_hash = %anchor.hash,
+            anchor.timestamp = anchor.timestamp,
+            auction_end_timestamp = auction_end,
+            "freshest canonical block has not reached auction end"
+        );
         return Err(AuctionPending.into());
     }
     let anchor_number = anchor.number;
     let anchor_hash = anchor.hash;
+    tracing::info!(
+        event = "auction_close_anchor_selected",
+        swap_id = key,
+        anchor.block_number = anchor_number,
+        anchor.block_hash = %anchor_hash,
+        anchor.timestamp = anchor.timestamp,
+        auction_end_timestamp = auction_end,
+        confirmations = contract.confirmations(),
+        "selected first observed auction-closed block as award anchor"
+    );
     let confirmation_block = contract
         .wait_canonical_confirmations(anchor_number, anchor_hash)
         .await?;
@@ -988,6 +1245,17 @@ pub async fn confirm_award(
         record.advance(PaymentPhase::Awarded)?;
         store.save()?;
     }
+    tracing::info!(
+        event = "award_confirmation_completed",
+        swap_id = key,
+        anchor.block_number = anchor_number,
+        anchor.block_hash = %anchor_hash,
+        confirmation_block,
+        winning_solver = %award.best_solver,
+        winning_xmr_atomic = award.best_xmr_amount,
+        elapsed_ms = started.elapsed().as_millis(),
+        "award reached configured canonical depth and this solver remains winner"
+    );
     Ok(confirmation_block)
 }
 
@@ -1001,6 +1269,11 @@ pub async fn prepare_payment(
     swap_id: [u8; 32],
 ) -> Result<String> {
     let key = format_bytes32(swap_id);
+    tracing::debug!(
+        event = "prepared_payment_inspection_started",
+        swap_id = key,
+        "revalidating prepared Monero payment for operator inspection"
+    );
     confirm_award(clients, state, swap_id).await?;
     let record = {
         let store = open_state(state)?;
@@ -1030,7 +1303,14 @@ pub async fn relay_payment(
     state: &StateStore,
     swap_id: [u8; 32],
 ) -> Result<String> {
+    let started = Instant::now();
     let key = format_bytes32(swap_id);
+    tracing::info!(
+        event = "payment_relay_workflow_started",
+        swap_id = key,
+        minimum_remaining_seconds = config.policy.minimum_seconds_before_payment,
+        "starting exact prepared Monero payment relay workflow"
+    );
     confirm_award(clients, state, swap_id).await?;
     let contract = &clients.ethereum;
     let daemon = &clients.monero;
@@ -1069,6 +1349,13 @@ pub async fn relay_payment(
         "durable payment input reservation does not match its signed transaction"
     );
     if record.phase >= PaymentPhase::PaymentRelayed {
+        tracing::debug!(
+            event = "payment_relay_already_durable",
+            swap_id = key,
+            payment.txid = expected,
+            phase = ?record.phase,
+            "payment relay was already durably recorded"
+        );
         return Ok(expected);
     }
     ensure!(
@@ -1106,6 +1393,15 @@ pub async fn relay_payment(
         config.policy.minimum_seconds_before_payment,
         record.payment_relay_tip.is_some(),
     )?;
+    tracing::debug!(
+        event = "payment_relay_prelock_checks_passed",
+        swap_id = key,
+        payment.txid = expected,
+        chain.timestamp = clock.timestamp,
+        deadline_timestamp = %live.deadline_timestamp,
+        relay_may_have_started = record.payment_relay_tip.is_some(),
+        "award, amount, anchor, and deadline checks passed before wallet serialization"
+    );
     let _irreversible = acquire_monero_operation().await;
     open_state(state)?
         .state
@@ -1138,6 +1434,13 @@ pub async fn relay_payment(
         if record.payment_relay_tip.is_none() {
             record.payment_relay_tip = Some(current_monero_tip);
             store.save()?;
+            tracing::warn!(
+                event = "payment_relay_ambiguity_marker_persisted",
+                swap_id = key,
+                payment.txid = expected,
+                monero.trusted_tip = current_monero_tip,
+                "persisted marker that Monero relay may start before invoking wallet RPC"
+            );
         }
     }
     let metadata = record
@@ -1150,6 +1453,14 @@ pub async fn relay_payment(
             "wallet relayed a different payment transaction"
         ),
         Err(relay_error) => {
+            let error_chain = crate::logging::render_error(&relay_error);
+            tracing::warn!(
+                event = "payment_relay_response_ambiguous",
+                swap_id = key,
+                payment.txid = expected,
+                error = error_chain,
+                "wallet relay failed or lost its response; checking exact txid through trusted daemon"
+            );
             // A lost wallet-RPC response is safe to recover only when the
             // exact precommitted txid is already visible to the daemon.
             let expected_unprefixed = expected.trim_start_matches("0x");
@@ -1173,6 +1484,14 @@ pub async fn relay_payment(
                 !observed.double_spend_seen,
                 "daemon marks the precommitted payment double-spent"
             );
+            tracing::info!(
+                event = "payment_relay_ambiguity_recovered",
+                swap_id = key,
+                payment.txid = expected,
+                payment.in_pool = observed.in_pool,
+                payment.block_height = observed.block_height,
+                "trusted daemon sees exact precommitted payment after ambiguous wallet response"
+            );
         }
     }
     let mut store = open_state(state)?;
@@ -1185,6 +1504,14 @@ pub async fn relay_payment(
         record.advance(PaymentPhase::PaymentRelayed)?;
         store.save()?;
     }
+    tracing::info!(
+        event = "payment_relay_workflow_completed",
+        swap_id = key,
+        payment.txid = expected,
+        monero.relay_tip = current_monero_tip,
+        elapsed_ms = started.elapsed().as_millis(),
+        "exact prepared Monero payment relay is durably recorded"
+    );
     Ok(expected)
 }
 
@@ -1196,6 +1523,7 @@ pub async fn confirm_payment(
     state: &StateStore,
     swap_id: [u8; 32],
 ) -> Result<u64> {
+    let started = Instant::now();
     let key = format_bytes32(swap_id);
     let record = {
         let store = open_state(state)?;
@@ -1206,8 +1534,23 @@ pub async fn confirm_payment(
             .context("swap has no local state")?
     };
     if let Some(payment_height) = durable_confirmed_payment_height(&record)? {
+        tracing::debug!(
+            event = "payment_confirmation_cache_hit",
+            swap_id = key,
+            payment.txid = record.payment_txid.as_deref().unwrap_or("none"),
+            payment.height = payment_height,
+            "using already durable Monero payment inclusion"
+        );
         return Ok(payment_height);
     }
+    tracing::info!(
+        event = "payment_confirmation_started",
+        swap_id = key,
+        payment.txid = record.payment_txid.as_deref().unwrap_or("none"),
+        payment.poll_seconds = config.monero.payment_poll_seconds,
+        monero.rebroadcast_delay_blocks = crate::PAYMENT_REBROADCAST_DELAY_BLOCKS,
+        "waiting for one-block Monero payment inclusion"
+    );
 
     // Only an unconfirmed PaymentRelayed record needs wallet readiness and
     // transaction-proof RPCs. Once PaymentConfirmed is durable, wallet state
@@ -1266,6 +1609,16 @@ pub async fn confirm_payment(
         let checked = wallet
             .check_transaction_proof(&txid_owned, address, &message, proof)
             .await?;
+        tracing::debug!(
+            event = "payment_inclusion_poll_completed",
+            swap_id = key,
+            payment.txid = txid_owned,
+            payment.received_atomic = checked.received,
+            payment.in_pool = checked.in_pool,
+            payment.confirmations = checked.confirmations,
+            elapsed_ms = started.elapsed().as_millis(),
+            "checked exact durable Monero payment proof"
+        );
         ensure!(
             checked.received == live.best_xmr_amount,
             "payment proof authenticates an amount different from the award"
@@ -1289,6 +1642,14 @@ pub async fn confirm_payment(
             ensure!(
                 daemon_tx.block_height != 0,
                 "daemon reports an included payment with zero height"
+            );
+            tracing::info!(
+                event = "payment_inclusion_observed",
+                swap_id = key,
+                payment.txid = txid_owned,
+                payment.height = daemon_tx.block_height,
+                payment.wallet_confirmations = checked.confirmations,
+                "wallet proof and trusted daemon agree on included payment"
             );
             break daemon_tx.block_height;
         }
@@ -1319,6 +1680,15 @@ pub async fn confirm_payment(
             clock.timestamp,
             "wait for Monero payment inclusion",
         )?;
+        tracing::debug!(
+            event = "payment_inclusion_waiting",
+            swap_id = key,
+            payment.txid = txid_owned,
+            chain.timestamp = clock.timestamp,
+            deadline_timestamp = %live.deadline_timestamp,
+            sleep_seconds = config.monero.payment_poll_seconds,
+            "payment remains unconfirmed; deadline permits another poll"
+        );
         sleep(Duration::from_secs(config.monero.payment_poll_seconds)).await;
     };
     ensure!(
@@ -1335,6 +1705,16 @@ pub async fn confirm_payment(
         apply_verified_payment_inclusion(record, &transaction_key_images, payment_height)?;
         store.save()?;
     }
+    tracing::info!(
+        event = "payment_confirmation_completed",
+        swap_id = key,
+        payment.txid = txid_owned,
+        payment.height = payment_height,
+        payment.minimum_height = live.min_payment_height,
+        payment.input_count = transaction_key_images.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "durably recorded verified Monero inclusion and released spent-input reservation"
+    );
     Ok(payment_height)
 }
 
@@ -1378,6 +1758,13 @@ pub async fn build_witness(
     swap_id: [u8; 32],
     output_path: &Path,
 ) -> Result<String> {
+    let started = Instant::now();
+    tracing::info!(
+        event = "witness_build_started",
+        swap_id = %B256::from(swap_id),
+        output.path = %output_path.display(),
+        "starting canonical private guest witness construction"
+    );
     confirm_payment(config, clients, state, swap_id).await?;
     let contract = &clients.ethereum;
     let daemon = &clients.monero;
@@ -1400,10 +1787,18 @@ pub async fn build_witness(
             "state records a different witness path"
         );
         let encoded = fs::read(output_path).context("reading recorded witness")?;
-        let digest = hex::encode(Sha256::digest(encoded));
+        let digest = hex::encode(Sha256::digest(&encoded));
         ensure!(
             Some(&digest) == record.witness_sha256.as_ref(),
             "recorded witness digest mismatch"
+        );
+        tracing::debug!(
+            event = "witness_revalidated",
+            swap_id = key,
+            output.path = %output_path.display(),
+            output.bytes = encoded.len(),
+            output.sha256 = digest,
+            "revalidated existing durable witness artifact"
         );
         return Ok(digest);
     }
@@ -1443,6 +1838,9 @@ pub async fn build_witness(
         .await?;
     prepared.write_atomic(output_path)?;
     let digest = hex::encode(prepared.sha256());
+    let output_bytes = fs::metadata(output_path)
+        .with_context(|| format!("reading witness metadata {}", output_path.display()))?
+        .len();
     let mut store = open_state(state)?;
     let record = store.state.record_mut(&key)?;
     if record.phase < PaymentPhase::WitnessBuilt {
@@ -1456,6 +1854,17 @@ pub async fn build_witness(
         record.advance(PaymentPhase::WitnessBuilt)?;
         store.save()?;
     }
+    tracing::info!(
+        event = "witness_build_completed",
+        swap_id = key,
+        payment.txid = %B256::from(txid),
+        payment.height = prepared.payment_height,
+        output.path = %output_path.display(),
+        output.bytes = output_bytes,
+        output.sha256 = digest,
+        elapsed_ms = started.elapsed().as_millis(),
+        "atomically wrote and durably recorded canonical witness"
+    );
     Ok(digest)
 }
 
@@ -1466,8 +1875,14 @@ pub async fn settle(
     state: &StateStore,
     swap_id: [u8; 32],
 ) -> Result<ConfirmedReceipt> {
+    let started = Instant::now();
     let contract = &clients.ethereum;
     let key = format_bytes32(swap_id);
+    tracing::info!(
+        event = "settlement_workflow_started",
+        swap_id = key,
+        "starting or resuming crash-safe settlement workflow"
+    );
     let irreversible = acquire_ethereum_operation().await;
     let (record, local_next_nonce) = {
         let store = open_state(state)?;
@@ -1510,6 +1925,15 @@ pub async fn settle(
             Some(format!("{:#x}", transaction.hash)) == record.settlement_transaction_hash,
             "stored settlement hash does not match raw transaction"
         );
+        tracing::info!(
+            event = "settlement_transaction_recovered",
+            swap_id = key,
+            phase = ?record.phase,
+            transaction.hash = %transaction.hash,
+            transaction.nonce = transaction.nonce,
+            nonce_consumed = record.settlement_nonce_consumed,
+            "recovered exact durable settlement transaction"
+        );
         transaction
     } else {
         ensure!(
@@ -1536,6 +1960,13 @@ pub async fn settle(
             .as_deref()
             .context("proof state omitted EVM proof")?;
         let proof = read_hex_file(proof_path, "EVM proof")?;
+        tracing::debug!(
+            event = "settlement_proof_loaded",
+            swap_id = key,
+            proof.path = %proof_path.display(),
+            proof.bytes = proof.len(),
+            "loaded verified EVM proof without logging its contents"
+        );
         let transaction = contract
             .sign_settlement(swap_id, txid, proof, local_next_nonce)
             .await?;
@@ -1575,6 +2006,14 @@ pub async fn settle(
         record.settlement_nonce_consumed = false;
         record.advance(PaymentPhase::SettlementBroadcast)?;
         store.save()?;
+        tracing::info!(
+            event = "settlement_transaction_persisted",
+            swap_id = key,
+            payment.txid = %B256::from(txid),
+            transaction.hash = %transaction.hash,
+            transaction.nonce = transaction.nonce,
+            "persisted exact signed settlement before first broadcast"
+        );
         transaction
     };
     contract.broadcast(&transaction).await?;
@@ -1602,6 +2041,18 @@ pub async fn settle(
     }
     store.save()?;
     ensure!(receipt.succeeded, "settlement transaction reverted");
+    tracing::info!(
+        event = "settlement_workflow_completed",
+        swap_id = key,
+        payment.txid = %B256::from(txid),
+        transaction.hash = %receipt.transaction_hash,
+        receipt.block_number = receipt.block_number,
+        receipt.block_hash = %receipt.block_hash,
+        txid_consumed = txid_used,
+        confirmations = contract.confirmations(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "settlement succeeded and exact payment txid was consumed"
+    );
     Ok(receipt)
 }
 
@@ -1663,6 +2114,16 @@ pub fn resume_bidding(state: &StateStore, swap_id: [u8; 32]) -> Result<ResumeBid
 
     let unacknowledged_bond_loss_count = store.state.unacknowledged_bond_loss_count();
     let new_bidding_allowed = store.state.ensure_new_bid_allowed().is_ok();
+    tracing::warn!(
+        event = "bond_loss_acknowledged",
+        swap_id = key,
+        reason = ?acknowledged_loss.reason,
+        evidence.block_number = acknowledged_loss.evidence_block_number,
+        acknowledged_at_unix_seconds,
+        unacknowledged_bond_loss_count,
+        new_bidding_allowed,
+        "operator acknowledged investigated bond-loss evidence"
+    );
     Ok(ResumeBiddingReport {
         acknowledged_loss,
         unacknowledged_bond_loss_count,
@@ -1722,6 +2183,17 @@ fn ensure_non_monero_capacity(
         capacity.bidder_balance >= required_eth,
         "bidder ETH cannot cover all outstanding bonds and transaction gas reserves"
     );
+    tracing::debug!(
+        event = "ethereum_capacity_reserved",
+        swap_id = current_key,
+        bidder.balance_wei = %capacity.bidder_balance,
+        bidder.required_wei = %required_eth,
+        current.bond_wei = %capacity.current_bond,
+        bid.gas_reserve_wei = %bid_gas,
+        settlement.gas_reserve_wei = %settlement_gas,
+        outstanding_swap_count = state.swaps.len(),
+        "validated aggregate ETH bond and gas capacity"
+    );
 
     // Reserve every policy-permitted attempt at the configured worst-case cost,
     // not merely the current quote, for each swap that can still need a proof.
@@ -1750,6 +2222,16 @@ fn ensure_non_monero_capacity(
         capacity.requester_balance_wei >= required_prove,
         "SP1 requester balance cannot cover every outstanding swap's three maximum proof attempts plus the configured cushion"
     );
+    tracing::debug!(
+        event = "proof_capacity_reserved",
+        swap_id = current_key,
+        requester.balance_wei = %capacity.requester_balance_wei,
+        requester.required_wei = %required_prove,
+        per_swap_maximum_wei = %maximum_swap_proof_cost,
+        per_attempt_maximum_wei = %maximum_total_cost_wei,
+        maximum_attempts = crate::MAX_PROOF_REQUEST_ATTEMPTS,
+        "validated aggregate PROVE requester capacity"
+    );
     Ok(())
 }
 
@@ -1767,7 +2249,17 @@ async fn maybe_rebroadcast_payment(
     payment: PaymentRebroadcast<'_>,
 ) -> Result<()> {
     let (current_tip, _) = trusted_daemon_state(trusted_daemon).await?;
-    if !payment_rebroadcast_due(payment.relay_tip, current_tip)? {
+    let due = payment_rebroadcast_due(payment.relay_tip, current_tip)?;
+    tracing::debug!(
+        event = "payment_rebroadcast_evaluated",
+        payment.txid = payment.txid,
+        monero.relay_tip = payment.relay_tip,
+        monero.current_tip = current_tip,
+        delay_blocks = crate::PAYMENT_REBROADCAST_DELAY_BLOCKS,
+        due,
+        "evaluated propagation-only Monero rebroadcast threshold"
+    );
+    if !due {
         return Ok(());
     }
     let record = {
@@ -1794,6 +2286,13 @@ async fn maybe_rebroadcast_payment(
             "trusted Monero daemon marks the stalled payment double-spent"
         );
         if transaction.block_height != 0 && !transaction.in_pool {
+            tracing::debug!(
+                event = "payment_rebroadcast_skipped",
+                payment.txid = payment.txid,
+                reason = "trusted_daemon_reports_inclusion",
+                payment.block_height = transaction.block_height,
+                "skipped remote propagation because trusted daemon already reports inclusion"
+            );
             return Ok(());
         }
     }
@@ -1805,11 +2304,20 @@ async fn maybe_rebroadcast_payment(
     let mut accepted = 0usize;
     let mut first_accepted_url = None;
     let mut failures = Vec::new();
-    for (url, daemon) in config
+    tracing::info!(
+        event = "payment_rebroadcast_started",
+        payment.txid = payment.txid,
+        monero.relay_tip = payment.relay_tip,
+        monero.current_tip = current_tip,
+        provider.count = rebroadcast_daemons.len(),
+        "offering exact stored Monero transaction to propagation-only daemons"
+    );
+    for (index, (url, daemon)) in config
         .monero
         .rebroadcast_daemon_urls
         .iter()
         .zip(rebroadcast_daemons)
+        .enumerate()
     {
         // The trusted-daemon and state checks above can take long enough to
         // cross the immutable EVM deadline. Fail closed at every outbound
@@ -1825,8 +2333,26 @@ async fn maybe_rebroadcast_payment(
             Ok(()) => {
                 accepted += 1;
                 first_accepted_url.get_or_insert(url.as_str());
+                tracing::debug!(
+                    event = "payment_rebroadcast_provider_accepted",
+                    payment.txid = payment.txid,
+                    provider.index = index,
+                    provider.host = url.host_str().unwrap_or("unknown"),
+                    "propagation-only daemon accepted exact stored transaction"
+                );
             }
-            Err(error) => failures.push(format!("{url}: {error:#}")),
+            Err(error) => {
+                let error_chain = crate::logging::render_error(&error);
+                tracing::warn!(
+                    event = "payment_rebroadcast_provider_failed",
+                    payment.txid = payment.txid,
+                    provider.index = index,
+                    provider.host = url.host_str().unwrap_or("unknown"),
+                    error = error_chain,
+                    "propagation-only daemon rejected or failed exact stored transaction"
+                );
+                failures.push(format!("provider {index}: {error:#}"));
+            }
         }
     }
     ensure!(
@@ -1835,10 +2361,21 @@ async fn maybe_rebroadcast_payment(
         failures.join("; ")
     );
     if !failures.is_empty() {
-        eprintln!(
-            "stored Monero transaction was accepted by {accepted} relay(s); {} relay attempt(s) failed: {}",
-            failures.len(),
-            failures.join("; ")
+        tracing::warn!(
+            event = "payment_rebroadcast_partially_completed",
+            payment.txid = payment.txid,
+            provider.accepted_count = accepted,
+            provider.failed_count = failures.len(),
+            provider.configured_count = rebroadcast_daemons.len(),
+            "stored Monero transaction reached at least one but not every relay"
+        );
+    } else {
+        tracing::info!(
+            event = "payment_rebroadcast_completed",
+            payment.txid = payment.txid,
+            provider.accepted_count = accepted,
+            provider.configured_count = rebroadcast_daemons.len(),
+            "stored Monero transaction reached every propagation-only daemon"
         );
     }
     let mut store = open_state(state)?;
@@ -1958,6 +2495,14 @@ async fn revalidate_award_anchor(
     let recorded_confirmation = record
         .award_confirmation_block
         .context("award state omitted confirmation block")?;
+    tracing::debug!(
+        event = "award_anchor_revalidation_started",
+        anchor.block_number = anchor_number,
+        anchor.block_hash = %anchor_hash,
+        recorded_confirmation_block = recorded_confirmation,
+        confirmations = contract.confirmations(),
+        "revalidating durable auction-close/award anchor"
+    );
     let confirmation = contract
         .wait_canonical_confirmations(anchor_number, anchor_hash)
         .await?;
@@ -1973,6 +2518,15 @@ async fn revalidate_award_anchor(
         canonical_anchor.hash == anchor_hash && canonical_anchor.timestamp >= auction_end,
         "award anchor is no longer the canonical auction-closed block"
     );
+    tracing::debug!(
+        event = "award_anchor_revalidated",
+        anchor.block_number = anchor_number,
+        anchor.block_hash = %anchor_hash,
+        anchor.timestamp = canonical_anchor.timestamp,
+        auction_end_timestamp = auction_end,
+        confirmation_block = confirmation,
+        "durable award anchor remains canonical at configured depth"
+    );
     Ok(confirmation)
 }
 
@@ -1984,6 +2538,15 @@ pub fn ensure_before_settlement_deadline(
 ) -> Result<()> {
     let deadline =
         u64::try_from(deadline).context("settlement deadline does not fit host clock")?;
+    tracing::debug!(
+        event = "settlement_deadline_checked",
+        action,
+        chain.timestamp = now,
+        deadline_timestamp = deadline,
+        before_deadline = now < deadline,
+        remaining_seconds = deadline.saturating_sub(now),
+        "checked exclusive settlement deadline"
+    );
     ensure!(
         now < deadline,
         "settlement deadline has been reached; cannot {action}"
@@ -1999,10 +2562,19 @@ fn ensure_payment_deadline_reserve(
 ) -> Result<()> {
     let deadline =
         u64::try_from(deadline).context("settlement deadline does not fit host clock")?;
+    let remaining = deadline.checked_sub(now);
+    tracing::debug!(
+        event = "payment_deadline_reserve_checked",
+        action,
+        chain.timestamp = now,
+        deadline_timestamp = deadline,
+        remaining_seconds = ?remaining,
+        required_remaining_seconds = minimum_remaining,
+        sufficient = remaining.is_some_and(|seconds| seconds >= minimum_remaining),
+        "checked pre-payment settlement-time reserve"
+    );
     ensure!(
-        deadline
-            .checked_sub(now)
-            .is_some_and(|remaining| remaining >= minimum_remaining),
+        remaining.is_some_and(|remaining| remaining >= minimum_remaining),
         "fewer than {minimum_remaining} seconds remain before the settlement deadline; cannot {action}"
     );
     Ok(())

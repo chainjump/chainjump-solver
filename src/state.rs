@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr as _,
     sync::{Mutex, MutexGuard},
+    time::Instant,
 };
 
 use alloy::primitives::Address;
@@ -1505,10 +1506,13 @@ pub struct StateSession<'a> {
 impl StateStore {
     /// Load or initialize the one state snapshot owned by this process.
     pub fn open(path: &Path, domain: &StateDomain) -> Result<Self> {
+        let started = Instant::now();
         let parent = parent_directory(path);
         prepare_state_directory(parent)?;
         ensure_not_symlink(path)?;
 
+        let existed = path.exists();
+        let mut encoded_bytes = 0u64;
         let mut state = if path.exists() {
             let metadata = fs::metadata(path)
                 .with_context(|| format!("reading state metadata {}", path.display()))?;
@@ -1518,6 +1522,7 @@ impl StateStore {
                 metadata.len() <= MAX_STATE_FILE_BYTES as u64,
                 "solver state file exceeds the 16 MiB limit"
             );
+            encoded_bytes = metadata.len();
             let encoded = fs::read(path)
                 .with_context(|| format!("reading solver state {}", path.display()))?;
             decode_state(&encoded, path)?
@@ -1526,6 +1531,21 @@ impl StateStore {
         };
         state.synchronize_next_evm_nonce()?;
         state.validate(domain)?;
+        tracing::info!(
+            event = "state_opened",
+            state.path = %path.display(),
+            state.existed = existed,
+            state.encoded_bytes = encoded_bytes,
+            state.swap_count = state.swaps.len(),
+            state.recovery_required = state.recovery_required(),
+            state.bond_loss_count = state.bond_loss_count(),
+            state.unacknowledged_bond_loss_count = state.unacknowledged_bond_loss_count(),
+            ethereum.chain_id = domain.chain_id,
+            ethereum.contract_address = domain.contract_address,
+            ethereum.signer_address = domain.ethereum_signer_address,
+            elapsed_ms = started.elapsed().as_millis(),
+            "opened and validated durable solver state"
+        );
         Ok(Self {
             path: path.to_path_buf(),
             domain: domain.clone(),
@@ -1554,18 +1574,48 @@ impl StateStore {
 impl StateSession<'_> {
     /// Validate, fsync, and atomically replace the durable snapshot.
     pub fn save(&mut self) -> Result<()> {
+        let started = Instant::now();
         let mut next = self.state.clone();
+        tracing::debug!(
+            event = "state_persist_started",
+            state.path = %self.store.path.display(),
+            state.swap_count = next.swaps.len(),
+            state.recovery_required = next.recovery_required(),
+            state.bond_loss_count = next.bond_loss_count(),
+            "validating and atomically persisting durable state"
+        );
         let result = (|| {
             next.synchronize_next_evm_nonce()?;
             next.validate(&self.store.domain)?;
             persist_state(&self.store.path, &next)
         })();
-        if let Err(error) = result {
-            *self.state = self.original.clone();
-            return Err(error);
-        }
+        let encoded_bytes = match result {
+            Ok(encoded_bytes) => encoded_bytes,
+            Err(error) => {
+                let error_chain = crate::logging::render_error(&error);
+                tracing::error!(
+                    event = "state_persist_failed",
+                    state.path = %self.store.path.display(),
+                    error = error_chain,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "durable state persistence failed; restoring the prior in-memory snapshot"
+                );
+                *self.state = self.original.clone();
+                return Err(error);
+            }
+        };
+        log_state_changes(&self.original, &next);
         *self.state = next;
         self.original = self.state.clone();
+        tracing::debug!(
+            event = "state_persist_completed",
+            state.path = %self.store.path.display(),
+            state.encoded_bytes = encoded_bytes,
+            state.swap_count = self.state.swaps.len(),
+            state.next_evm_nonce = ?self.state.next_evm_nonce,
+            elapsed_ms = started.elapsed().as_millis(),
+            "durable state was fsynced and atomically replaced"
+        );
         Ok(())
     }
 }
@@ -1582,7 +1632,7 @@ fn decode_state(encoded: &[u8], path: &Path) -> Result<SolverState> {
         .with_context(|| format!("decoding solver state {}", path.display()))
 }
 
-fn persist_state(path: &Path, state: &SolverState) -> Result<()> {
+fn persist_state(path: &Path, state: &SolverState) -> Result<usize> {
     let encoded = serde_json::to_vec_pretty(state).context("encoding solver state")?;
     ensure!(
         encoded.len() <= MAX_STATE_FILE_BYTES,
@@ -1609,7 +1659,93 @@ fn persist_state(path: &Path, state: &SolverState) -> Result<()> {
     File::open(parent)
         .with_context(|| format!("opening state directory {}", parent.display()))?
         .sync_all()
-        .with_context(|| format!("syncing state directory {}", parent.display()))
+        .with_context(|| format!("syncing state directory {}", parent.display()))?;
+    Ok(encoded.len())
+}
+
+fn log_state_changes(previous: &SolverState, current: &SolverState) {
+    for (swap_id, record) in &current.swaps {
+        let Some(before) = previous.swaps.get(swap_id) else {
+            tracing::info!(
+                event = "state_swap_created",
+                swap_id,
+                phase = ?record.phase,
+                bid_xmr_atomic = ?record.bid_xmr_amount,
+                deadline_timestamp = ?record.intent_deadline_timestamp,
+                "created durable swap record"
+            );
+            continue;
+        };
+        let changed = before.phase != record.phase
+            || before.recovery_required != record.recovery_required
+            || before.bid_transaction_hash != record.bid_transaction_hash
+            || before.bid_nonce_consumed != record.bid_nonce_consumed
+            || before.payment_txid != record.payment_txid
+            || before.payment_inputs_reserved != record.payment_inputs_reserved
+            || before.payment_relay_tip != record.payment_relay_tip
+            || before.payment_rebroadcast_tip != record.payment_rebroadcast_tip
+            || before.payment_height != record.payment_height
+            || before.witness_sha256 != record.witness_sha256
+            || before.proof_submission_pending != record.proof_submission_pending
+            || before.proof_submission_attempts.len() != record.proof_submission_attempts.len()
+            || before.proof_request_candidates.len() != record.proof_request_candidates.len()
+            || before.proof_request_id != record.proof_request_id
+            || before.settlement_transaction_hash != record.settlement_transaction_hash
+            || before.settlement_nonce_consumed != record.settlement_nonce_consumed
+            || before.external_settlement_evidence != record.external_settlement_evidence;
+        if changed {
+            tracing::debug!(
+                event = "state_swap_changed",
+                swap_id,
+                phase.previous = ?before.phase,
+                phase.current = ?record.phase,
+                recovery_required.previous = before.recovery_required,
+                recovery_required.current = record.recovery_required,
+                bid.transaction_hash = record.bid_transaction_hash.as_deref().unwrap_or("none"),
+                bid.nonce_consumed = record.bid_nonce_consumed,
+                payment.txid = record.payment_txid.as_deref().unwrap_or("none"),
+                payment.input_count = record.payment_input_key_images.len(),
+                payment.inputs_reserved = record.payment_inputs_reserved,
+                payment.relay_tip = ?record.payment_relay_tip,
+                payment.rebroadcast_tip = ?record.payment_rebroadcast_tip,
+                payment.height = ?record.payment_height,
+                witness.sha256 = record.witness_sha256.as_deref().unwrap_or("none"),
+                proof.submission_pending = record.proof_submission_pending,
+                proof.attempt_count = record.proof_submission_attempts.len(),
+                proof.candidate_count = record.proof_request_candidates.len(),
+                proof.request_id = record.proof_request_id.as_deref().unwrap_or("none"),
+                settlement.transaction_hash = record
+                    .settlement_transaction_hash
+                    .as_deref()
+                    .unwrap_or("none"),
+                settlement.nonce_consumed = record.settlement_nonce_consumed,
+                settlement.external = record.external_settlement_evidence.is_some(),
+                "persisted funds-relevant swap state changes"
+            );
+        }
+    }
+    for swap_id in previous.swaps.keys() {
+        if !current.swaps.contains_key(swap_id) {
+            tracing::info!(
+                event = "state_swap_removed",
+                swap_id,
+                "removed swap record from durable snapshot"
+            );
+        }
+    }
+    if previous.next_evm_nonce != current.next_evm_nonce
+        || previous.bond_losses != current.bond_losses
+    {
+        tracing::debug!(
+            event = "state_global_changed",
+            next_evm_nonce.previous = ?previous.next_evm_nonce,
+            next_evm_nonce.current = ?current.next_evm_nonce,
+            bond_loss_count.previous = previous.bond_losses.len(),
+            bond_loss_count.current = current.bond_losses.len(),
+            unacknowledged_bond_loss_count = current.unacknowledged_bond_loss_count(),
+            "persisted global solver-state changes"
+        );
+    }
 }
 
 fn parent_directory(path: &Path) -> &Path {

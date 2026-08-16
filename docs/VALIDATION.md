@@ -10,11 +10,12 @@ On 2026-08-15, the solver simplification and the subsequent restart, concurrency
 proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
 cache was preserved. The current results are:
 
-- `cargo test --locked -p chainjump-solver`: 155 core library tests and one public-values
+- `cargo test --locked -p chainjump-solver`: 161 core library tests and one public-values
   integration test passed. This package has no `sp1-sdk`, SP1 prover, or SP1 JIT dependency.
-- `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests and one CLI
-  test passed. Together the split packages retain the same 184-test corpus.
-- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 184 tests passed again
+- `cargo test --locked -p chainjump-solver-sp1 --all-targets`: 27 proof-adapter tests, one CLI
+  test, and one process-level logging integration test passed. Together the split packages contain
+  191 tests.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 191 tests passed again
   serially across the exact production composition.
 - `cargo check --locked --workspace --all-targets` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
@@ -35,6 +36,16 @@ disabled cost-floor bypass, and enabled cost-floor/rejection behavior. The 155-t
 the serial 184-test workspace matrix including the public-values integration test, workspace
 clippy with warnings denied, formatting, the checked example, and the real `check-config`
 executable all passed.
+
+On 2026-08-16, synchronous structured logging was added to both production binaries and every
+funds-relevant core/prover boundary. Configuration tests cover debug/JSON defaults, optional compact
+and trace selections, mandatory output, and separation from state/key/password/ELF files. Writer
+tests cover owner-only creation, append behavior, rejection of public and symlinked files, resolved
+config-path and hard-link aliases, and URL redaction in rendered error chains. A real
+solver subprocess test verifies parseable JSON metadata and `0600` direct-file output for both
+startup and failure events. The serial 191-test workspace matrix, locked workspace check, clippy
+with warnings denied, formatting, `git diff --check`, example `check-config`, and both binary builds
+passed without an Ethereum/Monero write or SP1 request.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

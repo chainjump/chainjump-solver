@@ -1,6 +1,6 @@
 //! Canonical Monero host parsing and Chainjump witness construction.
 
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use chainjump_protocol::{
@@ -93,6 +93,16 @@ impl<'a> WitnessBuilder<'a> {
         expected_txid: [u8; 32],
         proof_text: &str,
     ) -> Result<PreparedWitness> {
+        let started = Instant::now();
+        tracing::info!(
+            event = "monero_witness_material_started",
+            swap_id = %alloy::primitives::B256::from(statement.swap_id),
+            payment.txid = %alloy::primitives::B256::from(expected_txid),
+            payment.winning_xmr_atomic = statement.winning_xmr_amount,
+            payment.minimum_height = statement.min_payment_height,
+            randomx.required_difficulty = %statement.randomx_difficulty,
+            "building trusted-daemon material for canonical witness"
+        );
         validate_mainnet_address(std::str::from_utf8(&statement.recipient_address)?)?;
         let txid_hex = hex::encode(expected_txid);
         let payment_tx = self.payment_transaction(&txid_hex).await?;
@@ -113,6 +123,14 @@ impl<'a> WitnessBuilder<'a> {
             "payment block is below the intent's minimum height"
         );
         let payment_height = payment_tx.block_height;
+        tracing::debug!(
+            event = "monero_witness_payment_observed",
+            payment.txid = %alloy::primitives::B256::from(expected_txid),
+            payment.height = payment_height,
+            payment.minimum_height = statement.min_payment_height,
+            payment.pruned_bytes = payment_tx.pruned_as_hex.len() / 2,
+            "trusted daemon returned included payment transaction"
+        );
 
         let tip = self.daemon.info().await?.height - 1;
         ensure!(
@@ -121,6 +139,16 @@ impl<'a> WitnessBuilder<'a> {
         );
         let maximum_work_height = payment_height.saturating_add(MAX_BLOCK_LINKS as u64);
         let last_height = maximum_work_height.min(tip);
+        tracing::debug!(
+            event = "randomx_work_scan_started",
+            payment.height = payment_height,
+            daemon.tip = tip,
+            scan.last_available_height = last_height,
+            scan.maximum_link_height = maximum_work_height,
+            scan.maximum_links = MAX_BLOCK_LINKS,
+            randomx.required_difficulty = %statement.randomx_difficulty,
+            "scanning earliest linked blocks for qualifying RandomX work"
+        );
 
         let mut blocks: Vec<DaemonBlock> = Vec::new();
         let mut work_index = None;
@@ -142,8 +170,18 @@ impl<'a> WitnessBuilder<'a> {
                     .context("daemon omitted requested RandomX PoW hash")?,
                 "RandomX PoW hash",
             )?;
+            let qualifies = meets_difficulty(pow_hash, statement.randomx_difficulty);
+            tracing::debug!(
+                event = "randomx_work_block_checked",
+                block.height = block.height,
+                block.hash = block.block_hash,
+                randomx.pow_hash = %alloy::primitives::B256::from(pow_hash),
+                randomx.required_difficulty = %statement.randomx_difficulty,
+                randomx.qualifies = qualifies,
+                "checked trusted Monero block against intent difficulty"
+            );
             blocks.push(block);
-            if meets_difficulty(pow_hash, statement.randomx_difficulty) {
+            if qualifies {
                 work_index = Some(blocks.len() - 1);
                 break;
             }
@@ -151,6 +189,12 @@ impl<'a> WitnessBuilder<'a> {
         let work_index = match work_index {
             Some(work_index) => work_index,
             None if last_height < maximum_work_height => {
+                tracing::debug!(
+                    event = "randomx_work_pending",
+                    daemon.tip = tip,
+                    scan.maximum_link_height = maximum_work_height,
+                    "no qualifying work is available yet; linked window remains incomplete"
+                );
                 return Err(QualifyingWorkPending {
                     current_tip: tip,
                     maximum_height: maximum_work_height,
@@ -163,11 +207,26 @@ impl<'a> WitnessBuilder<'a> {
         };
         blocks.truncate(work_index + 1);
         let work_height = blocks[work_index].height;
+        tracing::info!(
+            event = "randomx_work_selected",
+            payment.height = payment_height,
+            work.height = work_height,
+            linked_block_count = blocks.len(),
+            randomx.required_difficulty = %statement.randomx_difficulty,
+            "selected earliest available qualifying RandomX work block"
+        );
 
         let seed_height = randomx_seed_height(work_height);
         let seed_header = self.daemon.header(seed_height, false).await?;
         ensure!(!seed_header.orphan_status, "RandomX seed block is orphaned");
         let randomx_key = decode_hash(&seed_header.hash, "RandomX seed block hash")?;
+        tracing::debug!(
+            event = "randomx_seed_validated",
+            work.height = work_height,
+            seed.height = seed_height,
+            seed.hash = %alloy::primitives::B256::from(randomx_key),
+            "validated RandomX seed block"
+        );
 
         let payment_block = &blocks[0];
         let payment_position = payment_block
@@ -236,10 +295,23 @@ impl<'a> WitnessBuilder<'a> {
         );
 
         let proof_tuples = decode_out_proof(proof_text, additional_count)?;
+        tracing::debug!(
+            event = "monero_payment_witness_components_validated",
+            payment.txid = %alloy::primitives::B256::from(expected_txid),
+            payment.transaction_output_count = output_count,
+            payment.additional_key_count = additional_count,
+            payment.proof_tuple_count = proof_tuples.len(),
+            payment.merkle_leaf_count = leaves.len(),
+            payment.miner_path_depth = miner_path.len(),
+            payment.transaction_path_depth = payment_path.len(),
+            payment.linked_block_count = linked_blocks.len(),
+            "validated transaction, proof tuples, Merkle paths, and linked block blobs"
+        );
 
         let payment_block_hash = decode_hash(&payment_block.block_hash, "payment block hash")?;
         let work_block_hash = decode_hash(&blocks[work_index].block_hash, "work block hash")?;
         let mut accepted = None;
+        let mut accepted_binding = None;
         for output_index in 0..output_count {
             let mut candidates = vec![(KeySelector::Primary, proof_tuples[0].clone())];
             if additional_count != 0 {
@@ -278,6 +350,7 @@ impl<'a> WitnessBuilder<'a> {
                             "more than one recipient output/proof association satisfies the predicate"
                         );
                     }
+                    accepted_binding = Some((output_index, key_selector));
                     accepted = Some((witness, encoded, public_values));
                 }
             }
@@ -285,7 +358,9 @@ impl<'a> WitnessBuilder<'a> {
         let (witness, encoded, public_values) = accepted.context(
             "no transaction output and OutProofV2 tuple satisfies the awarded payment predicate",
         )?;
-        Ok(PreparedWitness {
+        let (output_index, key_selector) =
+            accepted_binding.expect("accepted witness records its output binding");
+        let prepared = PreparedWitness {
             witness,
             encoded,
             public_values,
@@ -293,7 +368,22 @@ impl<'a> WitnessBuilder<'a> {
             work_height,
             payment_block_hash,
             work_block_hash,
-        })
+        };
+        tracing::info!(
+            event = "monero_witness_material_completed",
+            payment.txid = %alloy::primitives::B256::from(expected_txid),
+            payment.height = prepared.payment_height,
+            payment.block_hash = %alloy::primitives::B256::from(prepared.payment_block_hash),
+            work.height = prepared.work_height,
+            work.block_hash = %alloy::primitives::B256::from(prepared.work_block_hash),
+            recipient.output_index = output_index,
+            recipient.key_selector = ?key_selector,
+            witness.encoded_bytes = prepared.encoded.len(),
+            witness.sha256 = %alloy::primitives::B256::from(prepared.sha256()),
+            elapsed_ms = started.elapsed().as_millis(),
+            "locally verified complete canonical witness without logging private witness contents"
+        );
+        Ok(prepared)
     }
 
     async fn payment_transaction(&self, txid: &str) -> Result<DaemonTransaction> {
@@ -382,6 +472,14 @@ pub fn create_payment_out_proof(
     swap_id: [u8; 32],
     expected_txid: [u8; 32],
 ) -> Result<String> {
+    tracing::debug!(
+        event = "monero_payment_proof_construction_started",
+        swap_id = %alloy::primitives::B256::from(swap_id),
+        payment.txid = %alloy::primitives::B256::from(expected_txid),
+        payment.raw_transaction_bytes = encoded_transaction.len() / 2,
+        transaction_key_count = transaction_keys.len() / 64,
+        "constructing OutProofV2 without logging recipient or transaction secrets"
+    );
     let parts = split_transaction_parts(encoded_transaction, "full transaction")?;
     ensure!(
         !parts.prunable.is_empty(),
@@ -484,6 +582,15 @@ pub fn create_payment_out_proof(
                 separator,
             )),
         "wallet transaction keys do not produce a valid proof for any transaction public key"
+    );
+    tracing::info!(
+        event = "monero_payment_proof_constructed",
+        swap_id = %alloy::primitives::B256::from(swap_id),
+        payment.txid = %alloy::primitives::B256::from(expected_txid),
+        address.kind = ?address.kind,
+        proof.tuple_count = proof_tuples.len(),
+        proof.encoded_bytes = proof_text.len(),
+        "constructed and locally verified OutProofV2; proof contents and secrets are omitted"
     );
     Ok(proof_text)
 }

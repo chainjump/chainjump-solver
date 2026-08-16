@@ -22,12 +22,56 @@
    refreshed. Independently derive and check the configured Ethereum signer and SP1 requester, and
    the wallet-reported account-zero primary address.
 7. Confirm wallet unlocked balance, bidder ETH balance, prover balance, fee caps, and deadlines.
-8. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
+8. Verify the `[logging]` destination is owner-only, its filesystem and service journal have
+   monitored retention/capacity, and the operator can alert on `error`/`warn` events and immutable
+   deadlines. Keep the early-deployment `debug` level unless an approved incident policy says
+   otherwise.
+9. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
    read-only `preflight` command separately only when retaining its JSON as operational evidence.
 
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
 the configured contract address/runtime hash and the current guest's measured proof limits cannot
 be inferred from the example configuration.
+
+## Logging and incident evidence
+
+Both `chainjump-solver` and `chainjump-prover` initialize the same configured structured logger
+before opening state or connecting clients. `check-config` is the exception: it remains a
+side-effect-free local validation command and does not create a log file. The recommended JSON/debug
+mode emits UTC timestamp, severity, target, source file/line, thread identity, event name, message,
+and typed fields. Important correlation keys include `swap_id`, `phase`, `action`, transaction and
+request IDs, provider index/host, block number/hash, requester or EVM nonce, deadline, attempt
+number, retry time, and `elapsed_ms`. Process start/completion/failure and panics bound the timeline;
+a panic event includes a forced backtrace.
+
+Debug intentionally captures public financial and operational metadata needed to reconstruct a
+funds incident: exact bid/payment/bond/gas/proof amounts, balances and reserves, quote formula
+intermediates, canonical anchors, provider selection, every durable state transition, ambiguity
+marker, serialized gate wait, RPC method/status/body-size timing, rebroadcast result, and proof
+candidate decision. It does not emit private keys, passwords, authentication headers, recipient
+addresses, Monero key images or transaction secrets, raw/signed transactions, witness/proof or
+signed-request contents, resource URLs, request/response bodies, or full RPC URLs. Nevertheless,
+txids, public identities, balances, amounts, provider hosts, local paths, and timing make the log
+sensitive. Restrict both direct-file and service-journal access to the solver operator and include
+them in the host's encrypted incident-data policy.
+
+Direct file output is synchronous, append-mode, and owner-only. Startup rejects a missing or
+symlinked parent, a symlink/non-regular target, or an existing file accessible by group/others. The
+logger does not `fsync` each event and logs are not durable workflow state; a kernel or storage
+failure can still lose the tail. It does not rotate, truncate, compress, or delete. A renamed file
+continues receiving writes through the old open descriptor, so rotation requires a process restart.
+Prefer journal-managed retention. If using the direct file, monitor capacity and rotate only after
+all swaps are terminal and the solver is intentionally stopped; never overlap replacement
+processes. Do not use copy-truncate rotation because it can lose or reorder the exact incident tail.
+
+For an incident, do not stop a committed swap merely to collect logs. First preserve the current
+service journal and a read-only snapshot of the direct log while recovery continues. Record the UTC
+window, binary/config hashes, service restart history, host clock status, and the affected
+`swap_id`; then preserve the owner-only state file and managed artifacts separately. A copied log
+may end mid-event while the source is active, so copy it again after the swap reaches a terminal
+phase. Never edit state based only on a log line: durable state and canonical network evidence remain
+authoritative. Redact public operational metadata before sharing evidence outside the reviewed
+response team.
 
 ## State phases
 

@@ -110,6 +110,27 @@ suffixes, and the default operational `config/solver.toml`. Keep all secret file
 state directory even when using a different filename; Git cannot infer that an arbitrary configured
 path contains a secret.
 
+The `[logging]` section controls both production binaries. It defaults to `level = "debug"`,
+`format = "json"`, and stderr output when the section is omitted. The example additionally appends
+every event to `state/solver.log`. Debug is deliberately detailed during early deployment: it
+records per-swap phases and actions, state-save deltas, provider tips and selection, RPC
+method/status/size/timing metadata, quotes and checked arithmetic, monetary amounts, block and
+transaction identifiers, serialized-operation queue time, retry decisions, and the complete SP1
+request/candidate lifecycle. A panic produces a structured event with its source location, thread,
+message, and forced backtrace before the normal Rust panic report.
+
+Logging never authorizes recovery and is not a substitute for the state file. Events intentionally
+omit secret-file contents, credentials, authorization headers, raw or signed EVM/Monero
+transactions, Monero key images and transaction secrets, recipient addresses, witness/proof
+contents, signed proof requests, artifact URLs, RPC bodies, and full RPC URLs. Logs still contain
+sensitive operational metadata such as balances, amounts, public identities, txids, request IDs,
+deadlines, provider hosts, and filesystem paths. Protect stderr/journal access accordingly. A direct
+log file is created mode `0600` on Unix and an existing public, symlinked, or non-regular target is
+rejected. Its directory must already exist. File output is synchronous and append-mode; the solver
+does not rotate or delete it. Prefer service-manager journal rotation, or restart a drained solver
+when rotating the direct file so its open handle is replaced. Monitor both log and state/artifact
+filesystem capacity. See [docs/OPERATIONS.md](docs/OPERATIONS.md) before collecting incident data.
+
 `contract_code_keccak` is the Keccak-256 of the actual deployed runtime, including constructor
 immutables. Obtain it independently from the reviewed deployment record. A source-build hash is
 not a substitute. `deployment_block` is the block containing that deployment; the runner uses it as

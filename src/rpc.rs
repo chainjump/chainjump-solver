@@ -4,6 +4,7 @@ use std::{
     convert::TryFrom as _,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -55,8 +56,31 @@ impl HttpJsonClient {
         })
     }
 
-    async fn post<T: DeserializeOwned>(&self, endpoint: &Url, body: &[u8]) -> Result<T> {
+    async fn post<T: DeserializeOwned>(
+        &self,
+        endpoint: &Url,
+        operation: &str,
+        body: &[u8],
+    ) -> Result<T> {
+        let queued_at = Instant::now();
+        tracing::debug!(
+            event = "monero_rpc_queued",
+            rpc.operation = operation,
+            rpc.host = endpoint.host_str().unwrap_or("unknown"),
+            rpc.request_bytes = body.len(),
+            rpc.authentication_configured = self.credentials.is_some(),
+            "queued serialized Monero RPC request"
+        );
         let _request = self.request_lock.lock().await;
+        let started = Instant::now();
+        tracing::debug!(
+            event = "monero_rpc_started",
+            rpc.operation = operation,
+            rpc.host = endpoint.host_str().unwrap_or("unknown"),
+            rpc.queue_ms = queued_at.elapsed().as_millis(),
+            rpc.request_bytes = body.len(),
+            "sending Monero RPC request"
+        );
         let response = self
             .client
             .post(endpoint.clone())
@@ -64,9 +88,18 @@ impl HttpJsonClient {
             .body(body.to_vec())
             .send()
             .await
-            .with_context(|| format!("sending RPC request to {endpoint}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("sending {operation} RPC request"))?;
 
+        let mut authentication_challenged = false;
         let response = if response.status() == StatusCode::UNAUTHORIZED {
+            authentication_challenged = true;
+            tracing::debug!(
+                event = "monero_rpc_authentication_challenged",
+                rpc.operation = operation,
+                rpc.host = endpoint.host_str().unwrap_or("unknown"),
+                "Monero RPC requested challenge authentication"
+            );
             let credentials = self.credentials.as_ref().context(
                 "RPC endpoint requested authentication but no credentials are configured",
             )?;
@@ -99,7 +132,8 @@ impl HttpJsonClient {
                 .body(body.to_vec())
                 .send()
                 .await
-                .with_context(|| format!("sending authenticated RPC request to {endpoint}"))?
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("sending authenticated {operation} RPC request"))?
         } else {
             response
         };
@@ -110,23 +144,34 @@ impl HttpJsonClient {
         while let Some(chunk) = response
             .chunk()
             .await
-            .with_context(|| format!("reading RPC response from {endpoint}"))?
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("reading {operation} RPC response"))?
         {
             ensure!(
                 bytes.len().saturating_add(chunk.len()) <= MAX_RPC_RESPONSE_BYTES,
-                "RPC response from {endpoint} exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
+                "{operation} RPC response exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
             );
             bytes.extend_from_slice(&chunk);
         }
+        tracing::debug!(
+            event = "monero_rpc_completed",
+            rpc.operation = operation,
+            rpc.host = endpoint.host_str().unwrap_or("unknown"),
+            rpc.http_status = status.as_u16(),
+            rpc.response_bytes = bytes.len(),
+            rpc.authentication_challenged = authentication_challenged,
+            rpc.elapsed_ms = started.elapsed().as_millis(),
+            "received bounded Monero RPC response"
+        );
         ensure!(
             status.is_success(),
-            "RPC HTTP failure from {endpoint}: {status}: {}",
-            bounded_body(&bytes)
+            "{operation} RPC returned HTTP status {status} with {} response bytes",
+            bytes.len()
         );
         serde_json::from_slice(&bytes).with_context(|| {
             format!(
-                "decoding RPC JSON from {endpoint}: {}",
-                bounded_body(&bytes)
+                "decoding {operation} RPC JSON from {} response bytes",
+                bytes.len()
             )
         })
     }
@@ -141,7 +186,7 @@ impl HttpJsonClient {
             "params": params,
         }))
         .context("encoding JSON-RPC request")?;
-        let envelope: JsonRpcEnvelope<T> = self.post(&endpoint, &body).await?;
+        let envelope: JsonRpcEnvelope<T> = self.post(&endpoint, method, &body).await?;
         ensure!(
             envelope.jsonrpc.as_deref() == Some("2.0"),
             "{method} JSON-RPC response has the wrong version"
@@ -151,7 +196,11 @@ impl HttpJsonClient {
             "{method} JSON-RPC response has the wrong request ID"
         );
         if let Some(error) = envelope.error {
-            bail!("{method} JSON-RPC error {}: {}", error.code, error.message);
+            bail!(
+                "{method} JSON-RPC error {} (message length {} bytes)",
+                error.code,
+                error.message.len()
+            );
         }
         envelope
             .result
@@ -165,7 +214,7 @@ impl HttpJsonClient {
     ) -> Result<T> {
         let endpoint = endpoint(&self.base_url, path)?;
         let body = serde_json::to_vec(body).context("encoding RPC request")?;
-        self.post(&endpoint, &body).await
+        self.post(&endpoint, path, &body).await
     }
 }
 
@@ -212,6 +261,15 @@ impl MoneroDaemon {
         ensure!(
             is_hash(&info.top_block_hash),
             "Monero daemon returned a malformed top block hash"
+        );
+        tracing::debug!(
+            event = "monero_daemon_info_validated",
+            chain.height = info.height,
+            chain.target_height = info.target_height,
+            chain.top_block_hash = info.top_block_hash,
+            chain.mainnet = info.mainnet,
+            chain.synchronized = info.synchronized,
+            "validated trusted Monero daemon status"
         );
         Ok(info)
     }
@@ -262,7 +320,7 @@ impl MoneroDaemon {
                 .eq_ignore_ascii_case(&result.block_header.miner_tx_hash),
             "miner transaction hash mismatch"
         );
-        Ok(DaemonBlock {
+        let block = DaemonBlock {
             height,
             blob_hex: result.blob,
             block_hash: result.block_header.hash,
@@ -276,7 +334,20 @@ impl MoneroDaemon {
             pow_hash: nonempty(result.block_header.pow_hash),
             wide_difficulty: result.block_header.wide_difficulty,
             orphan: result.block_header.orphan_status,
-        })
+        };
+        tracing::debug!(
+            event = "monero_block_validated",
+            block.height = block.height,
+            block.hash = block.block_hash,
+            block.timestamp = block.timestamp,
+            block.transaction_count = block.tx_hashes.len(),
+            block.orphan = block.orphan,
+            block.pow_hash_requested = fill_pow_hash,
+            block.pow_hash_present = block.pow_hash.is_some(),
+            block.wide_difficulty = block.wide_difficulty,
+            "validated trusted Monero block"
+        );
+        Ok(block)
     }
 
     pub async fn header(&self, height: u64, fill_pow_hash: bool) -> Result<BlockHeader> {
@@ -291,6 +362,16 @@ impl MoneroDaemon {
         ensure!(
             result.block_header.height == height,
             "daemon returned the wrong block height"
+        );
+        tracing::debug!(
+            event = "monero_block_header_validated",
+            block.height = result.block_header.height,
+            block.hash = result.block_header.hash,
+            block.timestamp = result.block_header.timestamp,
+            block.orphan = result.block_header.orphan_status,
+            block.pow_hash_requested = fill_pow_hash,
+            block.wide_difficulty = result.block_header.wide_difficulty,
+            "validated trusted Monero block header"
         );
         Ok(result.block_header)
     }
@@ -325,6 +406,15 @@ impl MoneroDaemon {
         ensure!(
             result.txs.len() == hashes.len(),
             "daemon returned the wrong transaction count"
+        );
+        tracing::debug!(
+            event = "monero_transactions_validated",
+            transaction.count = result.txs.len(),
+            transaction.pruned = prune,
+            transaction.pool_count = result.txs.iter().filter(|tx| tx.in_pool).count(),
+            transaction.double_spend_count =
+                result.txs.iter().filter(|tx| tx.double_spend_seen).count(),
+            "validated requested Monero transactions"
         );
         Ok(result.txs)
     }
@@ -362,6 +452,11 @@ impl MoneroDaemon {
             "remote Monero daemon rejected transaction propagation: {}",
             result.reason
         );
+        tracing::info!(
+            event = "monero_raw_transaction_accepted",
+            transaction.encoded_bytes = tx_blob.len() / 2,
+            "propagation-only daemon accepted stored Monero transaction"
+        );
         Ok(())
     }
 }
@@ -380,7 +475,8 @@ impl MoneroWallet {
     }
 
     pub async fn validate_address(&self, address: &str) -> Result<WalletAddressValidation> {
-        self.http
+        let result: WalletAddressValidation = self
+            .http
             .json_rpc(
                 "validate_address",
                 json!({
@@ -389,7 +485,16 @@ impl MoneroWallet {
                     "allow_openalias": false,
                 }),
             )
-            .await
+            .await?;
+        tracing::debug!(
+            event = "monero_address_validated",
+            address.valid = result.valid,
+            address.integrated = result.integrated,
+            address.subaddress = result.subaddress,
+            address.nettype = result.nettype,
+            "wallet validated recipient address without logging it"
+        );
+        Ok(result)
     }
 
     /// Return and strictly validate the primary address of account zero.
@@ -411,22 +516,40 @@ impl MoneroWallet {
                 && result.addresses[0].address == result.address,
             "wallet returned an inconsistent primary account address"
         );
+        tracing::debug!(
+            event = "monero_wallet_identity_validated",
+            "validated account-zero primary wallet address without logging it"
+        );
         Ok(result.address)
     }
 
     pub async fn height(&self) -> Result<u64> {
         let result: WalletHeight = self.http.json_rpc("get_height", json!({})).await?;
         ensure!(result.height != 0, "wallet returned zero blockchain height");
+        tracing::debug!(
+            event = "monero_wallet_height_observed",
+            wallet.height = result.height,
+            "observed Monero wallet height"
+        );
         Ok(result.height)
     }
 
     pub async fn balance(&self) -> Result<WalletBalance> {
-        self.http
+        let balance: WalletBalance = self
+            .http
             // `strict = false` excludes inputs spent by an unconfirmed outgoing
             // transaction, matching the wallet's transaction-selection rules.
             // `strict = true` excludes them only after their spend is mined.
             .json_rpc("get_balance", json!({"account_index": 0, "strict": false}))
-            .await
+            .await?;
+        tracing::debug!(
+            event = "monero_wallet_balance_observed",
+            wallet.balance_atomic = balance.balance,
+            wallet.unlocked_balance_atomic = balance.unlocked_balance,
+            wallet.blocks_to_unlock = balance.blocks_to_unlock,
+            "observed account-zero Monero wallet balance"
+        );
+        Ok(balance)
     }
 
     /// Create and sign exactly one unrelayed transaction. The returned secret
@@ -494,6 +617,18 @@ impl MoneroWallet {
                 }),
             "wallet returned malformed or duplicate payment input key images"
         );
+        tracing::info!(
+            event = "monero_payment_prepared",
+            payment.txid = transfer.tx_hash,
+            payment.amount_atomic = transfer.amount,
+            payment.fee_atomic = transfer.fee,
+            payment.input_count = transfer.spent_key_images.key_images.len(),
+            payment.metadata_bytes = transfer.tx_metadata.len() / 2,
+            payment.raw_transaction_bytes = transfer.tx_blob.len() / 2,
+            payment.priority = request.priority,
+            payment.relayed = false,
+            "wallet constructed one signed, unrelayed Monero payment"
+        );
         Ok(transfer)
     }
 
@@ -503,6 +638,10 @@ impl MoneroWallet {
             .http
             .json_rpc("freeze", json!({"key_image": key_image}))
             .await?;
+        tracing::debug!(
+            event = "monero_output_frozen",
+            "wallet froze one reserved output without logging its key image"
+        );
         Ok(())
     }
 
@@ -512,6 +651,10 @@ impl MoneroWallet {
             .http
             .json_rpc("thaw", json!({"key_image": key_image}))
             .await?;
+        tracing::debug!(
+            event = "monero_output_thawed",
+            "wallet thawed one released output without logging its key image"
+        );
         Ok(())
     }
 
@@ -521,6 +664,11 @@ impl MoneroWallet {
             .http
             .json_rpc("frozen", json!({"key_image": key_image}))
             .await?;
+        tracing::debug!(
+            event = "monero_output_freeze_checked",
+            output.frozen = result.frozen,
+            "checked one output freeze flag without logging its key image"
+        );
         Ok(result.frozen)
     }
 
@@ -554,12 +702,21 @@ impl MoneroWallet {
                 frozen.push(transfer.key_image);
             }
         }
+        tracing::debug!(
+            event = "monero_frozen_outputs_observed",
+            output.count = frozen.len(),
+            "enumerated frozen unspent account-zero outputs without logging key images"
+        );
         Ok(frozen)
     }
 
     /// Persist the wallet cache after changing output freeze flags.
     pub async fn store(&self) -> Result<()> {
         let _: EmptyWalletResponse = self.http.json_rpc("store", json!({})).await?;
+        tracing::info!(
+            event = "monero_wallet_cache_stored",
+            "wallet persisted its cache after freeze-state changes"
+        );
         Ok(())
     }
 
@@ -571,6 +728,11 @@ impl MoneroWallet {
         ensure!(
             is_hash(&result.tx_hash),
             "wallet returned malformed relayed txid"
+        );
+        tracing::info!(
+            event = "monero_payment_relay_accepted",
+            payment.txid = result.tx_hash,
+            "wallet accepted the stored payment for relay"
         );
         Ok(result.tx_hash)
     }
@@ -601,11 +763,20 @@ impl MoneroWallet {
             !result.in_pool || result.confirmations == 0,
             "wallet returned confirmations for a pooled payment"
         );
-        Ok(CheckedTransactionProof {
+        let checked = CheckedTransactionProof {
             received: result.received,
             in_pool: result.in_pool,
             confirmations: result.confirmations,
-        })
+        };
+        tracing::debug!(
+            event = "monero_payment_proof_checked",
+            payment.txid = txid,
+            payment.received_atomic = checked.received,
+            payment.in_pool = checked.in_pool,
+            payment.confirmations = checked.confirmations,
+            "wallet verified durable payment proof against its daemon"
+        );
+        Ok(checked)
     }
 }
 
@@ -897,16 +1068,6 @@ fn is_hex_blob(value: &str) -> bool {
     !value.is_empty()
         && value.len().is_multiple_of(2)
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn bounded_body(body: &[u8]) -> String {
-    const LIMIT: usize = 512;
-    let slice = &body[..body.len().min(LIMIT)];
-    let mut rendered = String::from_utf8_lossy(slice).into_owned();
-    if body.len() > LIMIT {
-        rendered.push('…');
-    }
-    rendered
 }
 
 #[cfg(test)]

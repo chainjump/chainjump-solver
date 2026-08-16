@@ -10,6 +10,7 @@ pub mod operation;
 
 pub mod config;
 pub mod ethereum;
+pub mod logging;
 pub mod monero;
 pub mod preflight;
 pub mod pricing;

@@ -3,12 +3,13 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy::primitives::B256;
 use anyhow::{Context, Result, ensure};
 use tokio::{task::JoinSet, time::sleep};
+use tracing::Instrument as _;
 
 use crate::{
     Config, ETHEREUM_BLOCK_SECONDS,
@@ -60,6 +61,15 @@ enum NextAction {
 /// Discover intents forever and run a bounded set of nonterminal swaps.
 /// Committed work is never pruned and remains resumable across Ctrl-C/restart.
 pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Result<()> {
+    tracing::info!(
+        event = "runner_initializing",
+        ethereum.provider_count = config.ethereum.secondary_rpc_urls.len() + 1,
+        ethereum.confirmations = config.ethereum.confirmations,
+        monero.relay_provider_count = config.monero.rebroadcast_daemon_urls.len(),
+        concurrency.limit = config.policy.maximum_concurrent_swaps,
+        state.path = %config.storage.state_file.display(),
+        "autonomous runner is initializing"
+    );
     let clients = Arc::new(ProcessClients::new(config).await?);
     let state = Arc::new(StateStore::open(
         &config.storage.state_file,
@@ -75,27 +85,57 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
     let poll = Duration::from_secs(config.pricing.poll_seconds);
     let mut startup_wallet_reconciliation_pending = true;
 
+    {
+        let store = open_state(&state)?;
+        tracing::info!(
+            event = "runner_ready",
+            state.swap_count = store.state.swaps.len(),
+            state.recovery_required = store.state.recovery_required(),
+            state.bond_loss_count = store.state.bond_loss_count(),
+            state.unacknowledged_bond_loss_count = store.state.unacknowledged_bond_loss_count(),
+            poll_seconds = config.pricing.poll_seconds,
+            "autonomous runner initialized"
+        );
+    }
+
     loop {
+        tracing::debug!(
+            event = "runner_iteration",
+            workers.running = running.len(),
+            concurrency.limit = config.policy.maximum_concurrent_swaps,
+            "runner scheduling iteration"
+        );
         for swap_id in active_swap_ids(&state)? {
             if running.insert(swap_id) {
                 let worker_config = config.clone();
                 let worker_clients = Arc::clone(&clients);
                 let worker_state = Arc::clone(&state);
                 let worker_proof_service = Arc::clone(&proof_service);
-                let task = workers.spawn(async move {
-                    (
-                        swap_id,
-                        run_swap(
-                            &worker_config,
-                            &worker_clients,
-                            &worker_state,
-                            worker_proof_service.as_ref(),
+                let swap_label = format_swap_id(swap_id);
+                tracing::debug!(
+                    event = "swap_worker_spawned",
+                    swap_id = swap_label,
+                    source = "durable_state",
+                    "spawned recovery worker"
+                );
+                let span = tracing::info_span!("swap_worker", swap_id = swap_label);
+                let task = workers.spawn(
+                    async move {
+                        (
                             swap_id,
-                            None,
+                            run_swap(
+                                &worker_config,
+                                &worker_clients,
+                                &worker_state,
+                                worker_proof_service.as_ref(),
+                                swap_id,
+                                None,
+                            )
+                            .await,
                         )
-                        .await,
-                    )
-                });
+                    }
+                    .instrument(span),
+                );
                 task_swaps.insert(task.id(), swap_id);
             }
         }
@@ -106,10 +146,27 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
             // until this best-effort startup attempt finishes, and every fresh
             // bid repeats the same check as a mandatory preflight boundary.
             startup_wallet_reconciliation_pending = false;
-            if let Err(error) = reconcile_wallet_payment_reservations(&clients, &state).await {
-                eprintln!(
-                    "warning: could not reconcile persisted Monero output freezes at startup: {error:#}; existing swap recovery is already running and every fresh bid will retry this fail-closed boundary"
-                );
+            tracing::debug!(
+                event = "wallet_reservation_reconciliation_started",
+                reason = "runner_startup",
+                "reconciling Monero wallet freezes"
+            );
+            match reconcile_wallet_payment_reservations(&clients, &state).await {
+                Ok(()) => tracing::info!(
+                    event = "wallet_reservation_reconciliation_completed",
+                    reason = "runner_startup",
+                    "reconciled Monero wallet freezes"
+                ),
+                Err(error) => {
+                    let error_chain = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "wallet_reservation_reconciliation_failed",
+                        reason = "runner_startup",
+                        error = error_chain,
+                        recovery_workers_running = true,
+                        "could not reconcile persisted Monero output freezes; fresh bids will retry this fail-closed boundary"
+                    );
+                }
             }
         }
         let available = config
@@ -119,6 +176,12 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
         if available != 0 {
             match discover_intents(config, &clients, &state, available).await {
                 Ok(candidates) => {
+                    tracing::debug!(
+                        event = "intent_discovery_completed",
+                        candidate_count = candidates.len(),
+                        slots_available = available,
+                        "intent discovery iteration completed"
+                    );
                     for candidate in candidates {
                         if running.insert(candidate.swap_id) {
                             let worker_config = config.clone();
@@ -126,32 +189,59 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                             let worker_state = Arc::clone(&state);
                             let worker_proof_service = Arc::clone(&proof_service);
                             let swap_id = candidate.swap_id;
-                            let task = workers.spawn(async move {
-                                (
-                                    swap_id,
-                                    run_swap(
-                                        &worker_config,
-                                        &worker_clients,
-                                        &worker_state,
-                                        worker_proof_service.as_ref(),
+                            let swap_label = format_swap_id(swap_id);
+                            tracing::info!(
+                                event = "intent_candidate_admitted",
+                                swap_id = swap_label,
+                                intent.creation_block = candidate.creation_block,
+                                intent.creation_block_hash = %candidate.creation_block_hash,
+                                intent.auction_end_timestamp = candidate.auction_end_timestamp,
+                                "admitted transient intent candidate"
+                            );
+                            let span = tracing::info_span!("swap_worker", swap_id = swap_label);
+                            let task = workers.spawn(
+                                async move {
+                                    (
                                         swap_id,
-                                        Some(candidate),
+                                        run_swap(
+                                            &worker_config,
+                                            &worker_clients,
+                                            &worker_state,
+                                            worker_proof_service.as_ref(),
+                                            swap_id,
+                                            Some(candidate),
+                                        )
+                                        .await,
                                     )
-                                    .await,
-                                )
-                            });
+                                }
+                                .instrument(span),
+                            );
                             task_swaps.insert(task.id(), swap_id);
                         }
                     }
                 }
-                Err(error) => eprintln!("intent discovery failed: {error:#}; retrying"),
+                Err(error) => {
+                    let error_chain = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "intent_discovery_failed",
+                        error = error_chain,
+                        retry_seconds = config.pricing.poll_seconds,
+                        "intent discovery failed; new exposure remains stopped for this iteration"
+                    );
+                }
             }
         }
 
         tokio::select! {
             _ = &mut shutdown => {
+                tracing::info!(
+                    event = "runner_shutdown_requested",
+                    workers.running = running.len(),
+                    "Ctrl-C received; cancelling workers"
+                );
                 workers.abort_all();
                 while workers.join_next().await.is_some() {}
+                tracing::info!(event = "runner_stopped", "autonomous runner stopped");
                 return Ok(());
             }
             completed = workers.join_next_with_id(), if !workers.is_empty() => {
@@ -160,11 +250,23 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                         Ok((task_id, (swap_id, Ok(())))) => {
                             task_swaps.remove(&task_id);
                             running.remove(&swap_id);
+                            tracing::info!(
+                                event = "swap_worker_completed",
+                                swap_id = %format_swap_id(swap_id),
+                                "swap worker completed"
+                            );
                         }
                         Ok((task_id, (swap_id, Err(error)))) => {
                             task_swaps.remove(&task_id);
                             running.remove(&swap_id);
                             let _ = set_recovery_required(&state, swap_id, true);
+                            let error_chain = crate::logging::render_error(&error);
+                            tracing::error!(
+                                event = "swap_worker_failed_fatally",
+                                swap_id = %format_swap_id(swap_id),
+                                error = error_chain,
+                                "swap worker stopped unexpectedly; stopping runner"
+                            );
                             workers.abort_all();
                             while workers.join_next().await.is_some() {}
                             return Err(error).with_context(|| format!(
@@ -173,10 +275,18 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                             ));
                         }
                         Err(error) => {
+                            let task_id = error.id();
                             if let Some(swap_id) = task_swaps.remove(&error.id()) {
                                 running.remove(&swap_id);
                                 let _ = set_recovery_required(&state, swap_id, true);
                             }
+                            let rendered = crate::logging::redact_text(&error.to_string());
+                            tracing::error!(
+                                event = "swap_worker_join_failed",
+                                task.id = ?task_id,
+                                error = rendered,
+                                "swap worker panicked or was cancelled; stopping runner"
+                            );
                             workers.abort_all();
                             while workers.join_next().await.is_some() {}
                             return Err(error).context("swap worker panicked or was cancelled");
@@ -195,10 +305,22 @@ async fn discover_intents(
     state: &StateStore,
     maximum: usize,
 ) -> Result<Vec<IntentCandidate>> {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "intent_discovery_started",
+        slots_available = maximum,
+        "checking providers and scanning open auctions"
+    );
     clients.ensure_new_exposure_provider_agreement().await?;
     let contract = &clients.ethereum;
     let clock = contract.latest_clock().await?;
     if clock.number < config.ethereum.deployment_block {
+        tracing::debug!(
+            event = "intent_discovery_before_deployment",
+            chain.block_number = clock.number,
+            deployment.block_number = config.ethereum.deployment_block,
+            "provider tip precedes configured deployment block"
+        );
         return Ok(Vec::new());
     }
     let known = {
@@ -209,6 +331,16 @@ async fn discover_intents(
     let (from, to) =
         intent_scan_range(config, clock.number, u64::from(deployment.auction_seconds))?;
     let events = contract.intent_events(from, to).await?;
+    tracing::debug!(
+        event = "intent_logs_scanned",
+        scan.from_block = from,
+        scan.to_block = to,
+        scan.event_count = events.len(),
+        state.known_swap_count = known.len(),
+        chain.timestamp = clock.timestamp,
+        elapsed_ms = started.elapsed().as_millis(),
+        "scanned canonical intent logs"
+    );
 
     // Observations remain transient. A hard restart simply scans the bounded
     // open-auction tail again; only a signed bid becomes durable state.
@@ -217,7 +349,7 @@ async fn discover_intents(
     let mut selected_ids = HashSet::new();
     for event in events {
         let key = format_swap_id(event.swap_id);
-        if known.contains(&key) || !selected_ids.insert(key) {
+        if known.contains(&key) || !selected_ids.insert(key.clone()) {
             continue;
         }
         let creation = match creation_blocks.get(&event.block_number).cloned() {
@@ -237,6 +369,14 @@ async fn discover_intents(
             .checked_add(u64::from(deployment.auction_seconds))
             .context("intent auction timestamp overflow")?;
         if clock.timestamp >= auction_end {
+            tracing::debug!(
+                event = "intent_candidate_skipped",
+                swap_id = key,
+                reason = "auction_closed",
+                intent.auction_end_timestamp = auction_end,
+                chain.timestamp = clock.timestamp,
+                "skipped discovered intent"
+            );
             continue;
         }
         candidates.push(IntentCandidate {
@@ -289,13 +429,31 @@ async fn run_swap(
     let mut last_phase = None;
     let mut last_error = None;
 
+    tracing::debug!(
+        event = "swap_worker_started",
+        source = if candidate.is_some() {
+            "intent_discovery"
+        } else {
+            "durable_state"
+        },
+        retry_seconds = config.pricing.poll_seconds,
+        "swap worker started"
+    );
+
     loop {
         let current = status(state, swap_id)?;
         if last_phase != Some(current.phase) {
-            eprintln!(
-                "swap {} phase: {:?}",
-                format_swap_id(swap_id),
-                current.phase
+            tracing::info!(
+                event = "swap_phase_observed",
+                phase = ?current.phase,
+                recovery_required = current.recovery_required,
+                bid_transaction_hash = current.bid_transaction_hash.as_deref().unwrap_or("none"),
+                payment_txid = current.payment_txid.as_deref().unwrap_or("none"),
+                settlement_transaction_hash = current
+                    .settlement_transaction_hash
+                    .as_deref()
+                    .unwrap_or("none"),
+                "swap durable phase observed"
             );
             last_phase = Some(current.phase);
             last_error = None;
@@ -312,12 +470,21 @@ async fn run_swap(
                     set_recovery_required(state, swap_id, true)?;
                     let rendered = format!("selecting freshest Ethereum provider: {error:#}");
                     if last_error.as_deref() != Some(rendered.as_str()) {
-                        eprintln!(
-                            "swap {} phase {:?} failed: {rendered}; retrying",
-                            format_swap_id(swap_id),
-                            current.phase
+                        tracing::warn!(
+                            event = "freshest_provider_selection_failed",
+                            phase = ?current.phase,
+                            error = rendered,
+                            retry_seconds = config.pricing.poll_seconds,
+                            "could not select a safe freshest provider view; retrying"
                         );
                         last_error = Some(rendered);
+                    } else {
+                        tracing::debug!(
+                            event = "freshest_provider_selection_still_failing",
+                            phase = ?current.phase,
+                            error = rendered,
+                            "freshest provider selection remains unavailable"
+                        );
                     }
                     sleep(retry_delay).await;
                     continue;
@@ -328,7 +495,20 @@ async fn run_swap(
         };
         let clients = in_progress_clients.as_ref().unwrap_or(clients);
 
-        let (operation, exit_on_success) = match next_action(current.phase) {
+        let action = next_action(current.phase);
+        let operation_started = Instant::now();
+        tracing::debug!(
+            event = "swap_action_started",
+            phase = ?current.phase,
+            action = ?action,
+            ethereum.read_view = if in_progress_clients.is_some() {
+                "freshest_in_progress"
+            } else {
+                "strict_all_provider"
+            },
+            "starting swap action"
+        );
+        let (operation, exit_on_success) = match action {
             NextAction::DetermineBid => (
                 determine_and_place_bid(config, clients, state, proof_service, swap_id, candidate)
                     .await,
@@ -396,6 +576,12 @@ async fn run_swap(
 
         if let Err(mut error) = operation {
             if error.downcast_ref::<AuctionNotAwarded>().is_some() {
+                tracing::info!(
+                    event = "auction_not_awarded",
+                    phase = ?current.phase,
+                    action = ?action,
+                    "auction ended without an award to this solver"
+                );
                 if status(state, swap_id)?.known {
                     match expire_swap_with_payment_release(clients, state, swap_id).await {
                         Ok(_) => continue,
@@ -409,16 +595,40 @@ async fn run_swap(
                 }
             }
             if error.downcast_ref::<AuctionPending>().is_some() {
+                tracing::debug!(
+                    event = "auction_confirmation_pending",
+                    phase = ?current.phase,
+                    action = ?action,
+                    elapsed_ms = operation_started.elapsed().as_millis(),
+                    retry_seconds = config.pricing.poll_seconds,
+                    "auction is not yet ready for the next action"
+                );
                 set_recovery_required(state, swap_id, false)?;
                 sleep(retry_delay).await;
                 continue;
             }
             if error.downcast_ref::<QualifyingWorkPending>().is_some() {
+                tracing::debug!(
+                    event = "qualifying_work_pending",
+                    phase = ?current.phase,
+                    action = ?action,
+                    elapsed_ms = operation_started.elapsed().as_millis(),
+                    retry_seconds = config.pricing.poll_seconds,
+                    "waiting for qualifying Monero work"
+                );
                 set_recovery_required(state, swap_id, false)?;
                 sleep(retry_delay).await;
                 continue;
             }
             if error.downcast_ref::<SharedStagePending>().is_some() {
+                tracing::debug!(
+                    event = "shared_stage_pending",
+                    phase = ?current.phase,
+                    action = ?action,
+                    error = %error,
+                    retry_seconds = config.pricing.poll_seconds,
+                    "another swap currently has priority for a serialized stage"
+                );
                 sleep(retry_delay).await;
                 continue;
             }
@@ -430,23 +640,49 @@ async fn run_swap(
                 match reconcile_committed_terminal_state(config, clients, state, swap_id).await {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(reconciliation_error) => eprintln!(
-                        "swap {} could not reconcile terminal state: {reconciliation_error:#}",
-                        format_swap_id(swap_id)
-                    ),
+                    Err(reconciliation_error) => {
+                        let error_chain = crate::logging::render_error(&reconciliation_error);
+                        tracing::warn!(
+                            event = "terminal_state_reconciliation_failed",
+                            phase = ?phase,
+                            error = error_chain,
+                            "could not reconcile committed swap terminal state"
+                        );
+                    }
                 }
             }
-            let rendered = format!("{error:#}");
+            let rendered = crate::logging::render_error(&error);
             if last_error.as_deref() != Some(rendered.as_str()) {
-                eprintln!(
-                    "swap {} phase {:?} failed: {rendered}; retrying",
-                    format_swap_id(swap_id),
-                    phase
+                tracing::warn!(
+                    event = "swap_action_failed",
+                    phase = ?phase,
+                    action = ?action,
+                    error = rendered,
+                    elapsed_ms = operation_started.elapsed().as_millis(),
+                    retry_seconds = config.pricing.poll_seconds,
+                    "swap action failed; retrying"
                 );
                 last_error = Some(rendered);
+            } else {
+                tracing::debug!(
+                    event = "swap_action_still_failing",
+                    phase = ?phase,
+                    action = ?action,
+                    error = rendered,
+                    elapsed_ms = operation_started.elapsed().as_millis(),
+                    "swap action remains unsuccessful"
+                );
             }
             sleep(retry_delay).await;
         } else {
+            tracing::debug!(
+                event = "swap_action_completed",
+                phase = ?current.phase,
+                action = ?action,
+                elapsed_ms = operation_started.elapsed().as_millis(),
+                worker_exiting = exit_on_success,
+                "swap action completed"
+            );
             if exit_on_success {
                 return Ok(());
             }
@@ -470,6 +706,14 @@ async fn determine_and_place_bid(
     // an expired/deleted contract record cannot strand this worker before it
     // reaches the auction-end decision.
     let clock = contract.latest_clock().await?;
+    tracing::debug!(
+        event = "bid_candidate_revalidated",
+        chain.block_number = clock.number,
+        chain.timestamp = clock.timestamp,
+        intent.creation_block = candidate.creation_block,
+        intent.auction_end_timestamp = candidate.auction_end_timestamp,
+        "revalidating transient intent before pricing"
+    );
     validate_transient_candidate_before_live_read(candidate, swap_id, clock.timestamp)?;
     let live = contract.live_swap(swap_id).await?;
     ensure!(
@@ -487,14 +731,17 @@ async fn determine_and_place_bid(
         "fiat-derived bid {bid} does not improve current best {}",
         live.best_xmr_amount
     );
-    eprintln!(
-        "swap {} bidding {} XMR (KuCoin ETH-USDT bid {}/XMR-USDT ask {}; Kraken ETH/USD bid {}/XMR/USD ask {})",
-        format_swap_id(swap_id),
-        format_xmr(bid),
-        quote.kucoin_eth_usdt_bid,
-        quote.kucoin_xmr_usdt_ask,
-        quote.kraken_eth_usd_bid,
-        quote.kraken_xmr_usd_ask,
+    tracing::info!(
+        event = "bid_amount_derived",
+        bid.xmr_atomic = bid,
+        bid.xmr = format_xmr(bid),
+        current_best.xmr_atomic = live.best_xmr_amount,
+        intent.eth_principal_wei = %live.eth_principal,
+        kucoin.eth_usdt_bid = quote.kucoin_eth_usdt_bid,
+        kucoin.xmr_usdt_ask = quote.kucoin_xmr_usdt_ask,
+        kraken.eth_usd_bid = quote.kraken_eth_usd_bid,
+        kraken.xmr_usd_ask = quote.kraken_xmr_usd_ask,
+        "derived and selected an improving XMR bid"
     );
     place_bid_with_quote(
         config,
@@ -555,6 +802,14 @@ async fn reconcile_committed_terminal_state(
     let contract = &clients.ethereum;
     let signer = contract.signer_address()?;
     let clock = contract.latest_clock().await?;
+    tracing::debug!(
+        event = "terminal_state_reconciliation_started",
+        phase = ?record.phase,
+        chain.block_number = clock.number,
+        chain.timestamp = clock.timestamp,
+        deadline_timestamp = record.intent_deadline_timestamp,
+        "reconciling committed swap against canonical terminal state"
+    );
     match contract.live_swap(swap_id).await {
         Ok(live) => {
             ensure_live_matches_snapshot(&live, &record)?;
@@ -570,6 +825,15 @@ async fn reconcile_committed_terminal_state(
             if anchor.timestamp < deadline {
                 return Ok(false);
             }
+            tracing::info!(
+                event = "settlement_deadline_anchor_observed",
+                anchor.block_number = anchor.number,
+                anchor.block_hash = %anchor.hash,
+                anchor.timestamp = anchor.timestamp,
+                deadline_timestamp = deadline,
+                confirmations = config.ethereum.confirmations,
+                "observed deadline anchor; waiting for canonical depth"
+            );
             contract
                 .wait_canonical_confirmations(anchor.number, anchor.hash)
                 .await?;
@@ -633,8 +897,23 @@ async fn reconcile_terminal_event(
         return Ok(false);
     }
     let Some(event) = contract.terminal_event(swap_id, from, clock.number).await? else {
+        tracing::debug!(
+            event = "terminal_event_not_found",
+            scan.from_block = from,
+            scan.to_block = clock.number,
+            "no terminal event found for committed swap"
+        );
         return Ok(false);
     };
+    tracing::info!(
+        event = "terminal_event_observed",
+        outcome = ?event.outcome,
+        transaction_hash = %event.transaction_hash,
+        block_number = event.block_number,
+        block_hash = %event.block_hash,
+        confirmations = config.ethereum.confirmations,
+        "observed terminal event; waiting for canonical depth"
+    );
     contract
         .wait_canonical_confirmations(event.block_number, event.block_hash)
         .await?;
@@ -722,10 +1001,13 @@ async fn consume_terminal_evm_nonce(
         expected_hash == Some(transaction_hash.as_str()),
         "unconsumed {description} hash does not match its signed transaction"
     );
-    eprintln!(
-        "swap {} is terminal with an unconsumed {description}; finalizing EVM nonce {} before releasing recovery",
-        format_swap_id(swap_id),
-        transaction.nonce
+    tracing::warn!(
+        event = "terminal_nonce_recovery_started",
+        swap_id = %format_swap_id(swap_id),
+        transaction.kind = description,
+        transaction.hash = %transaction.hash,
+        transaction.nonce = transaction.nonce,
+        "terminal swap has an unconsumed EVM transaction; finalizing nonce before releasing recovery"
     );
     contract.broadcast(&transaction).await?;
     drop(irreversible);
@@ -746,6 +1028,14 @@ async fn consume_terminal_evm_nonce(
         current.bid_nonce_consumed = true;
     }
     store.save()?;
+    tracing::info!(
+        event = "terminal_nonce_recovery_completed",
+        swap_id = %format_swap_id(swap_id),
+        transaction.kind = description,
+        transaction.hash = %transaction.hash,
+        transaction.nonce = transaction.nonce,
+        "terminal EVM nonce was canonically consumed"
+    );
     Ok(())
 }
 
@@ -792,12 +1082,26 @@ fn mark_settled_from_event(
             return Ok(false);
         }
         record.advance(PaymentPhase::Settled)?;
+        tracing::info!(
+            event = "local_settlement_event_reconciled",
+            swap_id = %format_swap_id(swap_id),
+            transaction_hash = settlement_transaction_hash,
+            block_number = event.block_number,
+            "reconciled canonical event from the locally signed settlement"
+        );
     } else {
         // `settle` is permissionless. A different caller's canonical event is
         // authoritative once its txid matches our durable payment and this
         // solver was independently confirmed as the final winner. Never copy
         // that caller's transaction into the local nonce fields.
         record.advance_external_settlement(evidence)?;
+        tracing::warn!(
+            event = "external_settlement_event_reconciled",
+            swap_id = %format_swap_id(swap_id),
+            transaction_hash = settlement_transaction_hash,
+            block_number = event.block_number,
+            "reconciled permissionless settlement submitted by another caller"
+        );
     }
     store.save()?;
     Ok(true)
@@ -822,8 +1126,15 @@ async fn record_bond_loss(
         acknowledged_at_unix_seconds: None,
     };
     expire_swap_with_bond_loss(clients, state, swap_id, loss).await?;
-    eprintln!(
-        "CRITICAL: confirmed bond loss on {key} ({reason:?} at EVM block {evidence_block_number}); all new bidding is halted pending operator investigation and acknowledgement"
+    tracing::error!(
+        event = "bond_loss_confirmed",
+        swap_id = key,
+        reason = ?reason,
+        evidence.block_number = evidence_block_number,
+        evidence.block_hash = %evidence_block_hash,
+        evidence.transaction_hash = evidence_transaction_hash.map(|hash| format!("{hash:#x}")),
+        new_bidding_halted = true,
+        "confirmed bond loss; all new bidding is halted pending operator investigation and acknowledgement"
     );
     Ok(())
 }
@@ -831,12 +1142,13 @@ async fn record_bond_loss(
 fn report_bond_loss_halt(state: &StateStore) -> Result<()> {
     let store = open_state(state)?;
     if let Some(loss) = store.state.unacknowledged_bond_losses().next() {
-        eprintln!(
-            "CRITICAL: new bidding remains halted pending acknowledgement of {} confirmed bond loss(es); first: {} ({:?} at EVM block {})",
-            store.state.unacknowledged_bond_loss_count(),
-            loss.swap_id,
-            loss.reason,
-            loss.evidence_block_number
+        tracing::error!(
+            event = "bond_loss_halt_active",
+            unacknowledged_loss_count = store.state.unacknowledged_bond_loss_count(),
+            first.swap_id = loss.swap_id,
+            first.reason = ?loss.reason,
+            first.evidence_block_number = loss.evidence_block_number,
+            "new bidding remains halted pending acknowledgement of confirmed bond loss"
         );
     }
     Ok(())
@@ -902,6 +1214,11 @@ fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
             .map(|(swap_id, _)| parse_state_swap_id(swap_id))
             .collect::<Result<Vec<_>>>()?
     };
+    tracing::debug!(
+        event = "startup_terminal_cleanup_scanned",
+        finished_swap_count = finished.len(),
+        "scanned durable state for completed swap cleanup"
+    );
     for swap_id in finished {
         remove_finished_swap(config, state, swap_id)?;
     }
@@ -945,6 +1262,12 @@ async fn finalize_terminal_swap(
         .record(&format_swap_id(swap_id))?
         .is_some_and(|record| record.proof_submission_pending)
     {
+        tracing::debug!(
+            event = "terminal_proof_submission_pending",
+            swap_id = %format_swap_id(swap_id),
+            retry_seconds = 2,
+            "waiting to resolve terminal proof submission ambiguity"
+        );
         if proof_service
             .resolve_terminal_submission(config, clients, state, swap_id)
             .await?
@@ -958,9 +1281,11 @@ async fn finalize_terminal_swap(
         .record(&format_swap_id(swap_id))?
         .is_some_and(|record| record.payment_inputs_reserved)
     {
-        eprintln!(
-            "CRITICAL: terminal swap {} retains inputs for a possibly relayed, unconfirmed Monero transaction; state is preserved and new bidding remains halted",
-            format_swap_id(swap_id)
+        tracing::error!(
+            event = "terminal_payment_reservation_retained",
+            swap_id = %format_swap_id(swap_id),
+            new_bidding_halted = true,
+            "terminal swap retains inputs for a possibly relayed, unconfirmed Monero transaction; state is preserved"
         );
         return Ok(());
     }
@@ -981,9 +1306,20 @@ fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) 
             .collect::<Result<Vec<_>>>()?
     };
     if let Err(error) = artifacts.remove(&proof_request_ids) {
-        eprintln!(
-            "warning: could not remove artifacts for completed swap {}: {error:#}",
-            format_swap_id(swap_id)
+        let error_chain = crate::logging::render_error(&error);
+        tracing::warn!(
+            event = "terminal_artifact_cleanup_failed",
+            swap_id = %format_swap_id(swap_id),
+            proof_request_count = proof_request_ids.len(),
+            error = error_chain,
+            "could not remove artifacts for completed swap"
+        );
+    } else {
+        tracing::debug!(
+            event = "terminal_artifact_cleanup_completed",
+            swap_id = %format_swap_id(swap_id),
+            proof_request_count = proof_request_ids.len(),
+            "removed managed artifacts for completed swap"
         );
     }
     forget_terminal_swap(state, swap_id)
@@ -996,15 +1332,25 @@ fn ensure_bid_admission_open(state: &StateStore) -> Result<()> {
 
 fn arm_recovery_after_restart(state: &StateStore) -> Result<()> {
     let mut store = open_state(state)?;
-    let mut changed = false;
+    let mut armed = 0usize;
     for record in store.state.swaps.values_mut() {
         if should_arm_recovery_after_restart(record) {
             record.recovery_required = true;
-            changed = true;
+            armed += 1;
         }
     }
-    if changed {
+    if armed != 0 {
         store.save()?;
+        tracing::warn!(
+            event = "recovery_rearmed_after_restart",
+            swap_count = armed,
+            "re-armed ambiguous committed operations after process restart"
+        );
+    } else {
+        tracing::debug!(
+            event = "recovery_rearm_not_needed",
+            "no ambiguous committed operations required re-arming"
+        );
     }
     Ok(())
 }
@@ -1031,8 +1377,29 @@ fn set_recovery_required(state: &StateStore, swap_id: [u8; 32], required: bool) 
         && !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired);
     let next = required && permitted;
     if record.recovery_required != next {
+        let previous = record.recovery_required;
+        let phase = record.phase;
         record.recovery_required = next;
         store.save()?;
+        if next {
+            tracing::warn!(
+                event = "recovery_hold_changed",
+                swap_id = key,
+                phase = ?phase,
+                previous,
+                current = next,
+                "committed swap entered recovery-only mode"
+            );
+        } else {
+            tracing::info!(
+                event = "recovery_hold_changed",
+                swap_id = key,
+                phase = ?phase,
+                previous,
+                current = next,
+                "committed swap cleared its recovery hold after progress"
+            );
+        }
     }
     Ok(())
 }
@@ -1061,7 +1428,13 @@ fn forget_terminal_swap(state: &StateStore, swap_id: [u8; 32]) -> Result<()> {
         "refusing to remove a terminal swap with an unresolved proof submission"
     );
     store.state.swaps.remove(&key);
-    store.save()
+    store.save()?;
+    tracing::info!(
+        event = "terminal_swap_removed",
+        swap_id = key,
+        "removed fully cleaned terminal swap from active durable state"
+    );
+    Ok(())
 }
 
 fn open_state(state: &StateStore) -> Result<StateSession<'_>> {

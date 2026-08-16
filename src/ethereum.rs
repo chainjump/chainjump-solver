@@ -218,12 +218,13 @@ pub struct BestBidChanged {
 struct EthereumRpc {
     client: Client,
     url: Url,
+    index: usize,
     request_lock: Arc<Mutex<()>>,
     attested: Arc<Mutex<bool>>,
 }
 
 impl EthereumRpc {
-    fn new(url: Url) -> Result<Self> {
+    fn new(url: Url, index: usize) -> Result<Self> {
         Ok(Self {
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -231,6 +232,7 @@ impl EthereumRpc {
                 .build()
                 .context("building Ethereum RPC client")?,
             url,
+            index,
             request_lock: Arc::new(Mutex::new(())),
             attested: Arc::new(Mutex::new(false)),
         })
@@ -239,8 +241,23 @@ impl EthereumRpc {
     async fn attest(&self, address: Address, expected_code_hash: B256) -> Result<()> {
         let mut attested = self.attested.lock().await;
         if *attested {
+            tracing::debug!(
+                event = "ethereum_provider_attestation_cache_hit",
+                provider.index = self.index,
+                provider.host = self.url.host_str().unwrap_or("unknown"),
+                "Ethereum provider was already attested"
+            );
             return Ok(());
         }
+        let started = Instant::now();
+        tracing::debug!(
+            event = "ethereum_provider_attestation_started",
+            provider.index = self.index,
+            provider.host = self.url.host_str().unwrap_or("unknown"),
+            contract.address = %address,
+            contract.expected_code_hash = %expected_code_hash,
+            "attesting Ethereum provider chain and contract runtime"
+        );
         let chain_id = parse_quantity_u64(
             &self
                 .request::<String>("eth_chainId", json!([]))
@@ -265,6 +282,16 @@ impl EthereumRpc {
             "settlement contract runtime hash is not approved through Ethereum provider"
         );
         *attested = true;
+        tracing::info!(
+            event = "ethereum_provider_attested",
+            provider.index = self.index,
+            provider.host = self.url.host_str().unwrap_or("unknown"),
+            ethereum.chain_id = chain_id,
+            contract.code_bytes = code.len(),
+            contract.code_hash = %expected_code_hash,
+            elapsed_ms = started.elapsed().as_millis(),
+            "attested Ethereum provider"
+        );
         Ok(())
     }
 
@@ -273,13 +300,31 @@ impl EthereumRpc {
         method: &str,
         params: Value,
     ) -> Result<T> {
+        let queued_at = Instant::now();
+        tracing::debug!(
+            event = "ethereum_rpc_queued",
+            provider.index = self.index,
+            provider.host = self.url.host_str().unwrap_or("unknown"),
+            rpc.method = method,
+            "queued serialized Ethereum RPC request"
+        );
         let _request = self.request_lock.lock().await;
+        let started = Instant::now();
+        tracing::debug!(
+            event = "ethereum_rpc_started",
+            provider.index = self.index,
+            provider.host = self.url.host_str().unwrap_or("unknown"),
+            rpc.method = method,
+            rpc.queue_ms = queued_at.elapsed().as_millis(),
+            "sending Ethereum RPC request"
+        );
         let response = self
             .client
             .post(self.url.clone())
             .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("sending Ethereum {method}"))?;
         let status = response.status();
         let mut response = response;
@@ -287,6 +332,7 @@ impl EthereumRpc {
         while let Some(chunk) = response
             .chunk()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("reading Ethereum {method}"))?
         {
             ensure!(
@@ -295,19 +341,37 @@ impl EthereumRpc {
             );
             bytes.extend_from_slice(&chunk);
         }
+        tracing::debug!(
+            event = "ethereum_rpc_completed",
+            provider.index = self.index,
+            provider.host = self.url.host_str().unwrap_or("unknown"),
+            rpc.method = method,
+            rpc.http_status = status.as_u16(),
+            rpc.response_bytes = bytes.len(),
+            rpc.elapsed_ms = started.elapsed().as_millis(),
+            "received bounded Ethereum RPC response"
+        );
         ensure!(
             status.is_success(),
-            "Ethereum {method} HTTP failure {status}: {}",
-            bounded_body(&bytes)
+            "Ethereum {method} returned HTTP status {status} with {} response bytes",
+            bytes.len()
         );
-        let envelope: RpcEnvelope<T> = serde_json::from_slice(&bytes)
-            .with_context(|| format!("decoding Ethereum {method}: {}", bounded_body(&bytes)))?;
+        let envelope: RpcEnvelope<T> = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "decoding Ethereum {method} from {} response bytes",
+                bytes.len()
+            )
+        })?;
         ensure!(
             envelope.jsonrpc.as_deref() == Some("2.0") && envelope.id == Some(Value::from(1)),
             "Ethereum {method} response has the wrong JSON-RPC version or ID"
         );
         if let Some(error) = envelope.error {
-            bail!("Ethereum {method} error {}: {}", error.code, error.message);
+            bail!(
+                "Ethereum {method} error {} (message length {} bytes)",
+                error.code,
+                error.message.len()
+            );
         }
         envelope
             .result
@@ -347,7 +411,8 @@ impl ChainjumpContract {
         let rpcs = std::iter::once(&config.rpc_url)
             .chain(config.secondary_rpc_urls.iter())
             .cloned()
-            .map(EthereumRpc::new)
+            .enumerate()
+            .map(|(index, url)| EthereumRpc::new(url, index))
             .collect::<Result<Vec<_>>>()?;
         ensure!(
             rpcs.len() >= 2,
@@ -362,7 +427,7 @@ impl ChainjumpContract {
         } else {
             None
         };
-        Ok(Self {
+        let contract = Self {
             rpcs: rpcs.clone(),
             broadcast_rpcs: rpcs,
             expected_code_hash,
@@ -376,7 +441,26 @@ impl ChainjumpContract {
             max_priority_fee_per_gas: config.max_priority_fee_per_gas_wei()?,
             confirmations: config.confirmations,
             receipt_timeout: Duration::from_secs(config.receipt_timeout_seconds),
-        })
+        };
+        tracing::info!(
+            event = "ethereum_client_connected",
+            ethereum.chain_id = contract.chain_id,
+            contract.address = %contract.address,
+            provider.count = contract.rpcs.len(),
+            signer.loaded = contract.signer.is_some(),
+            signer.address = contract
+                .signer
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |signer| format!("{:#x}", signer.address())),
+            gas.bid_limit = contract.bid_gas_limit,
+            gas.settle_limit = contract.settle_gas_limit,
+            fee.max_wei_per_gas = %contract.max_fee_per_gas,
+            fee.priority_wei_per_gas = %contract.max_priority_fee_per_gas,
+            confirmations = contract.confirmations,
+            receipt_timeout_seconds = contract.receipt_timeout.as_secs(),
+            "initialized Ethereum contract client"
+        );
+        Ok(contract)
     }
 
     pub const fn address(&self) -> Address {
@@ -395,6 +479,12 @@ impl ChainjumpContract {
     where
         T: DeserializeOwned + Send + 'static,
     {
+        tracing::debug!(
+            event = "ethereum_provider_request_all_started",
+            rpc.method = method,
+            provider.count = self.rpcs.len(),
+            "starting attested all-provider Ethereum request"
+        );
         attest_all(&self.rpcs, self.address, self.expected_code_hash).await?;
         request_all_from(&self.rpcs, method, params).await
     }
@@ -411,6 +501,12 @@ impl ChainjumpContract {
             values.iter().skip(1).all(|value| value == first),
             "Ethereum providers disagree on {method}"
         );
+        tracing::debug!(
+            event = "ethereum_provider_consensus_reached",
+            rpc.method = method,
+            provider.count = values.len(),
+            "Ethereum providers returned an identical decoded value"
+        );
         Ok(values.remove(0))
     }
 
@@ -423,6 +519,12 @@ impl ChainjumpContract {
     /// Signed transaction bytes continue to be offered to every configured
     /// provider, including lagging providers outside the read cohort.
     pub(crate) async fn freshest_provider_view(&self) -> Result<Self> {
+        let started = Instant::now();
+        tracing::debug!(
+            event = "freshest_provider_selection_started",
+            provider.configured_count = self.broadcast_rpcs.len(),
+            "querying every configured Ethereum provider for its latest tip"
+        );
         let mut requests = tokio::task::JoinSet::new();
         for (index, rpc) in self.broadcast_rpcs.iter().cloned().enumerate() {
             let address = self.address;
@@ -443,11 +545,29 @@ impl ChainjumpContract {
         while let Some(result) = requests.join_next().await {
             let (index, result) = result.context("joining Ethereum provider tip request")?;
             match result {
-                Ok(block) => responsive.push((
-                    index,
-                    parse_clock(block, &format!("provider {index} latest"))?,
-                )),
-                Err(error) => failures.push(format!("provider {index}: {error:#}")),
+                Ok(block) => {
+                    let clock = parse_clock(block, &format!("provider {index} latest"))?;
+                    tracing::debug!(
+                        event = "ethereum_provider_tip_observed",
+                        provider.index = index,
+                        block.number = clock.number,
+                        block.hash = %clock.hash,
+                        block.timestamp = clock.timestamp,
+                        block.base_fee_wei_per_gas = %clock.base_fee_per_gas,
+                        "observed attested Ethereum provider tip"
+                    );
+                    responsive.push((index, clock));
+                }
+                Err(error) => {
+                    let error_chain = crate::logging::render_error(&error);
+                    tracing::debug!(
+                        event = "ethereum_provider_tip_failed",
+                        provider.index = index,
+                        error = error_chain,
+                        "configured Ethereum provider did not return a usable tip"
+                    );
+                    failures.push(format!("provider {index}: {error:#}"));
+                }
             }
         }
         responsive.sort_by_key(|(index, _)| *index);
@@ -495,10 +615,10 @@ impl ChainjumpContract {
             .collect::<Vec<_>>();
         lagging_heights.sort_unstable();
         lagging_heights.dedup();
-        for height in lagging_heights {
+        for height in &lagging_heights {
             let ancestor_rpcs = responsive
                 .iter()
-                .filter(|(_, clock)| clock.number >= height)
+                .filter(|(_, clock)| clock.number >= *height)
                 .map(|(index, _)| self.broadcast_rpcs[*index].clone())
                 .collect::<Vec<_>>();
             let blocks = request_all_from::<RpcBlock>(
@@ -518,12 +638,19 @@ impl ChainjumpContract {
                 })
                 .collect::<Result<Vec<_>>>()?;
             ensure!(
-                ancestors.iter().all(|clock| clock.number == height),
+                ancestors.iter().all(|clock| clock.number == *height),
                 "Ethereum provider returned the wrong lagging-tip block"
             );
             ensure!(
                 ancestors.iter().skip(1).all(|clock| clock == &ancestors[0]),
                 "responsive Ethereum providers do not share a lagging provider block"
+            );
+            tracing::debug!(
+                event = "ethereum_lagging_tip_anchor_validated",
+                block.number = height,
+                block.hash = %ancestors[0].hash,
+                provider.count = ancestors.len(),
+                "validated lagging provider tip as an ancestor of every fresher provider"
             );
         }
 
@@ -532,12 +659,32 @@ impl ChainjumpContract {
             .filter(|(_, clock)| clock.number == highest)
             .map(|(index, _)| self.broadcast_rpcs[*index].clone())
             .collect::<Vec<_>>();
+        let selected_indices = selected_rpcs
+            .iter()
+            .map(|rpc| rpc.index)
+            .collect::<Vec<_>>();
         if selected_rpcs.len() != self.broadcast_rpcs.len() || !failures.is_empty() {
-            eprintln!(
-                "warning: freshest Ethereum view is using {}/{} provider(s) at block {highest}; lowest responsive block {lowest}; unavailable or unattested providers: {}. Fresh intent admission remains on the strict all-provider view",
-                selected_rpcs.len(),
-                self.broadcast_rpcs.len(),
-                failures.len(),
+            tracing::warn!(
+                event = "freshest_provider_view_narrowed",
+                provider.selected_indices = ?selected_indices,
+                provider.selected_count = selected_rpcs.len(),
+                provider.configured_count = self.broadcast_rpcs.len(),
+                provider.failed_count = failures.len(),
+                block.highest = highest,
+                block.lowest_responsive = lowest,
+                lagging_anchor_count = lagging_heights.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "freshest in-progress view excluded unavailable or lagging providers; fresh intent admission remains strict"
+            );
+        } else {
+            tracing::debug!(
+                event = "freshest_provider_view_selected",
+                provider.selected_indices = ?selected_indices,
+                provider.selected_count = selected_rpcs.len(),
+                block.number = highest,
+                block.hash = %selected.hash,
+                elapsed_ms = started.elapsed().as_millis(),
+                "selected all configured providers at one freshest agreeing tip"
             );
         }
         let mut view = self.clone();
@@ -547,6 +694,12 @@ impl ChainjumpContract {
 
     pub async fn wait_until_block(&self, minimum: u64) -> Result<ChainClock> {
         let started = Instant::now();
+        tracing::debug!(
+            event = "ethereum_block_wait_started",
+            required_block = minimum,
+            timeout_seconds = self.receipt_timeout.as_secs(),
+            "waiting for Ethereum provider view to reach required block"
+        );
         loop {
             ensure!(
                 started.elapsed() < self.receipt_timeout,
@@ -554,8 +707,24 @@ impl ChainjumpContract {
             );
             let clock = self.latest_clock().await?;
             if clock.number >= minimum {
+                tracing::debug!(
+                    event = "ethereum_block_wait_completed",
+                    required_block = minimum,
+                    observed_block = clock.number,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Ethereum provider view reached required block"
+                );
                 return Ok(clock);
             }
+            tracing::debug!(
+                event = "ethereum_block_wait_pending",
+                required_block = minimum,
+                observed_block = clock.number,
+                remaining_blocks = minimum - clock.number,
+                elapsed_ms = started.elapsed().as_millis(),
+                retry_seconds = 3,
+                "Ethereum provider view has not reached required block"
+            );
             sleep(Duration::from_secs(3)).await;
         }
     }
@@ -571,11 +740,27 @@ impl ChainjumpContract {
         let required = block_number
             .checked_add(self.confirmations - 1)
             .context("EVM confirmation height overflow")?;
+        tracing::info!(
+            event = "canonical_anchor_confirmation_started",
+            anchor.block_number = block_number,
+            anchor.block_hash = %block_hash,
+            confirmations = self.confirmations,
+            required_tip_block = required,
+            "waiting for configured canonical depth on exact Ethereum anchor"
+        );
         self.wait_until_block(required).await?;
         let canonical = self.block_clock(block_number).await?;
         ensure!(
             canonical.hash == block_hash,
             "award anchor block is no longer canonical"
+        );
+        tracing::info!(
+            event = "canonical_anchor_confirmed",
+            anchor.block_number = block_number,
+            anchor.block_hash = %block_hash,
+            confirmations = self.confirmations,
+            confirmation_block = required,
+            "exact Ethereum anchor reached configured canonical depth"
         );
         Ok(required)
     }
@@ -641,6 +826,18 @@ impl ChainjumpContract {
             .map(|clock| clock.base_fee_per_gas)
             .max()
             .context("Ethereum provider set omitted base fee")?;
+        tracing::debug!(
+            event = "ethereum_chain_clock_selected",
+            provider.count = clocks.len(),
+            block.lowest = lowest,
+            block.highest = highest,
+            clock.number = conservative.number,
+            clock.hash = %conservative.hash,
+            clock.timestamp = conservative.timestamp,
+            clock.base_fee_wei_per_gas = %conservative.base_fee_per_gas,
+            strict_skew_limit = self.maximum_provider_block_skew,
+            "selected conservative Ethereum clock for current provider view"
+        );
         Ok(conservative)
     }
 
@@ -655,6 +852,15 @@ impl ChainjumpContract {
         ensure!(
             clock.number == number,
             "Ethereum RPC returned the wrong numbered block"
+        );
+        tracing::debug!(
+            event = "ethereum_numbered_block_validated",
+            block.number = clock.number,
+            block.hash = %clock.hash,
+            block.timestamp = clock.timestamp,
+            block.base_fee_wei_per_gas = %clock.base_fee_per_gas,
+            provider.count = self.rpcs.len(),
+            "validated exact numbered block across current provider view"
         );
         Ok(clock)
     }
@@ -673,6 +879,14 @@ impl ChainjumpContract {
         let successor = creation_block
             .checked_add(1)
             .context("intent creation successor height overflow")?;
+        tracing::debug!(
+            event = "intent_creation_anchor_validation_started",
+            swap_id = %B256::from(swap_id),
+            creation.block_number = creation_block,
+            creation.block_hash = %creation_block_hash,
+            required_successor_block = successor,
+            "validating intent creation anchor immediately before bid signing"
+        );
         let clock = self.latest_clock().await?;
         ensure!(
             clock.number >= successor,
@@ -688,6 +902,14 @@ impl ChainjumpContract {
             &current == expected_live,
             "live intent differs from the snapshot used for payment preparation"
         );
+        tracing::info!(
+            event = "intent_creation_anchor_validated",
+            swap_id = %B256::from(swap_id),
+            creation.block_number = creation_block,
+            creation.block_hash = %creation_block_hash,
+            observed_tip = clock.number,
+            "validated intent creation anchor and unchanged live terms"
+        );
         Ok(())
     }
 
@@ -698,6 +920,16 @@ impl ChainjumpContract {
             .base_fee_per_gas
             .checked_add(self.max_priority_fee_per_gas)
             .context("current EVM fee requirement overflows u128")?;
+        tracing::debug!(
+            event = "ethereum_fee_cap_checked",
+            block.number = clock.number,
+            base_fee_wei_per_gas = %clock.base_fee_per_gas,
+            priority_fee_wei_per_gas = %self.max_priority_fee_per_gas,
+            required_fee_wei_per_gas = %required,
+            configured_max_fee_wei_per_gas = %self.max_fee_per_gas,
+            sufficient = self.max_fee_per_gas >= required,
+            "checked configured EIP-1559 fee cap"
+        );
         ensure!(
             self.max_fee_per_gas >= required,
             "configured max fee per gas is below current base fee plus priority fee"
@@ -719,7 +951,7 @@ impl ChainjumpContract {
         let decoded = IEthXmrIntentSwap::getSwapCall::abi_decode_returns(&output)
             .context("decoding getSwap result")?;
         let swap = decoded;
-        Ok(LiveSwap {
+        let live = LiveSwap {
             user: swap.user,
             recipient_address: swap.recipientAddress.to_vec(),
             eth_principal: swap.ethPrincipal,
@@ -729,7 +961,22 @@ impl ChainjumpContract {
             randomx_difficulty: swap.randomxDifficulty,
             auction_end_timestamp: swap.auctionEndTimestamp,
             deadline_timestamp: swap.deadlineTimestamp,
-        })
+        };
+        tracing::debug!(
+            event = "ethereum_live_swap_observed",
+            swap_id = %B256::from(swap_id),
+            intent.user = %live.user,
+            intent.eth_principal_wei = %live.eth_principal,
+            intent.best_solver = %live.best_solver,
+            intent.best_xmr_atomic = live.best_xmr_amount,
+            intent.minimum_payment_height = live.min_payment_height,
+            intent.randomx_difficulty = %live.randomx_difficulty,
+            intent.auction_end_timestamp = %live.auction_end_timestamp,
+            intent.deadline_timestamp = %live.deadline_timestamp,
+            intent.recipient_bytes = live.recipient_address.len(),
+            "read and decoded live swap without logging its Monero recipient"
+        );
+        Ok(live)
     }
 
     /// Scan a bounded canonical block range for this deployment's intent
@@ -751,9 +998,18 @@ impl ChainjumpContract {
                 }]),
             )
             .await?;
-        logs.into_iter()
+        let events = logs
+            .into_iter()
             .map(|log| parse_intent_created(log, self.address, signature, from, to))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        tracing::debug!(
+            event = "ethereum_intent_events_observed",
+            scan.from_block = from,
+            scan.to_block = to,
+            event.count = events.len(),
+            "decoded provider-agreed IntentCreated events"
+        );
+        Ok(events)
     }
 
     /// Read the unique terminal event for one swap through every configured
@@ -786,7 +1042,8 @@ impl ChainjumpContract {
             logs.len() <= 1,
             "contract returned multiple terminal events for one swap"
         );
-        logs.into_iter()
+        let event = logs
+            .into_iter()
             .next()
             .map(|log| {
                 parse_terminal_event(
@@ -799,7 +1056,16 @@ impl ChainjumpContract {
                     to,
                 )
             })
-            .transpose()
+            .transpose()?;
+        tracing::debug!(
+            event = "ethereum_terminal_event_query_completed",
+            swap_id = %B256::from(swap_id),
+            scan.from_block = from,
+            scan.to_block = to,
+            event.found = event.is_some(),
+            "queried provider-agreed terminal event"
+        );
+        Ok(event)
     }
 
     /// Return the final accepted bid in a bounded history range. Exact log
@@ -844,7 +1110,21 @@ impl ChainjumpContract {
             }),
             "BestBidChanged logs are not in strict canonical order"
         );
-        Ok(bids.into_iter().last())
+        let bid_count = bids.len();
+        let last = bids.into_iter().last();
+        tracing::debug!(
+            event = "ethereum_last_bid_event_observed",
+            swap_id = %B256::from(swap_id),
+            scan.from_block = from,
+            scan.to_block = to,
+            event.count = bid_count,
+            final.solver = last
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |bid| format!("{:#x}", bid.solver)),
+            final.xmr_atomic = last.as_ref().map(|bid| bid.xmr_amount),
+            "decoded provider-agreed BestBidChanged history"
+        );
+        Ok(last)
     }
 
     pub async fn deployment(&self) -> Result<Deployment> {
@@ -922,14 +1202,29 @@ impl ChainjumpContract {
         let value: String = self
             .request_consensus("eth_getBalance", json!([format!("{address:#x}"), "latest"]))
             .await?;
-        parse_quantity_u256(&value)
+        let balance = parse_quantity_u256(&value)?;
+        tracing::debug!(
+            event = "ethereum_account_balance_observed",
+            account.address = %address,
+            account.balance_wei = %balance,
+            "read provider-agreed Ethereum account balance"
+        );
+        Ok(balance)
     }
 
     pub async fn account_code(&self, address: Address) -> Result<Vec<u8>> {
         let value: String = self
             .request_consensus("eth_getCode", json!([format!("{address:#x}"), "latest"]))
             .await?;
-        decode_data(&value)
+        let code = decode_data(&value)?;
+        tracing::debug!(
+            event = "ethereum_account_code_observed",
+            account.address = %address,
+            account.code_bytes = code.len(),
+            account.code_hash = %keccak256(&code),
+            "read provider-agreed Ethereum account code"
+        );
+        Ok(code)
     }
 
     pub async fn transaction_used(&self, txid: [u8; 32]) -> Result<bool> {
@@ -943,8 +1238,15 @@ impl ChainjumpContract {
                 None,
             )
             .await?;
-        IEthXmrIntentSwap::usedTxidCall::abi_decode_returns(&output)
-            .context("decoding usedTxid result")
+        let used = IEthXmrIntentSwap::usedTxidCall::abi_decode_returns(&output)
+            .context("decoding usedTxid result")?;
+        tracing::debug!(
+            event = "ethereum_payment_txid_usage_observed",
+            payment.txid = %B256::from(txid),
+            payment.txid_used = used,
+            "read provider-agreed settlement txid usage"
+        );
+        Ok(used)
     }
 
     pub fn solver_bond(principal: U256, bond_bps: u32) -> Result<U256> {
@@ -962,6 +1264,14 @@ impl ChainjumpContract {
         bond: U256,
         local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
+        tracing::info!(
+            event = "ethereum_bid_signing_requested",
+            swap_id = %B256::from(swap_id),
+            bid.xmr_atomic = bid_xmr_amount,
+            bid.bond_wei = %bond,
+            nonce.local_next = ?local_next_nonce,
+            "preparing to simulate and sign bid transaction"
+        );
         let calldata = IEthXmrIntentSwap::placeBidCall {
             swapId: B256::from(swap_id),
             bidXmrAmount: bid_xmr_amount,
@@ -983,6 +1293,14 @@ impl ChainjumpContract {
         ensure!(
             proof.starts_with(&SP1_GROTH16_SELECTOR),
             "settlement proof has the wrong SP1 route selector"
+        );
+        tracing::info!(
+            event = "ethereum_settlement_signing_requested",
+            swap_id = %B256::from(swap_id),
+            payment.txid = %B256::from(txid),
+            proof.bytes = proof.len(),
+            nonce.local_next = ?local_next_nonce,
+            "preparing to simulate and sign settlement transaction"
         );
         let calldata = IEthXmrIntentSwap::settleCall {
             swapId: B256::from(swap_id),
@@ -1006,12 +1324,23 @@ impl ChainjumpContract {
         gas_limit: u64,
         local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
+        let started = Instant::now();
         let signer = self
             .signer
             .as_ref()
             .context("this command requires the Ethereum signer")?;
         let clock = self.latest_clock().await?;
         self.ensure_fee_cap(&clock)?;
+        tracing::debug!(
+            event = "ethereum_transaction_simulation_started",
+            signer.address = %signer.address(),
+            contract.address = %self.address,
+            transaction.value_wei = %value,
+            transaction.gas_limit = gas_limit,
+            transaction.calldata_bytes = calldata.len(),
+            chain.block_number = clock.number,
+            "simulating exact contract call before local signing"
+        );
         self.call_with_gas(
             calldata.clone(),
             Some(signer.address()),
@@ -1020,6 +1349,13 @@ impl ChainjumpContract {
         )
         .await
         .context("pre-broadcast eth_call simulation failed")?;
+        tracing::debug!(
+            event = "ethereum_transaction_simulation_succeeded",
+            transaction.value_wei = %value,
+            transaction.gas_limit = gas_limit,
+            transaction.calldata_bytes = calldata.len(),
+            "exact contract call simulation succeeded"
+        );
         // The dedicated signer is never used outside this solver. Once the
         // first transaction has been persisted, the durable local sequence is
         // authoritative; provider mempools are allowed to differ. A new state
@@ -1039,6 +1375,17 @@ impl ChainjumpContract {
                 parse_quantity_u64(&nonce).context("parsing confirmed Ethereum signer nonce")?
             }
         };
+        tracing::debug!(
+            event = "ethereum_nonce_selected",
+            signer.address = %signer.address(),
+            transaction.nonce = nonce,
+            nonce.source = if local_next_nonce.is_some() {
+                "durable_state"
+            } else {
+                "provider_confirmed_state"
+            },
+            "selected dedicated signer nonce"
+        );
         let transaction = TxEip1559 {
             chain_id: self.chain_id,
             nonce,
@@ -1056,7 +1403,7 @@ impl ChainjumpContract {
         let signed = transaction.into_signed(signature);
         let mut raw = Vec::new();
         signed.encode_2718(&mut raw);
-        Ok(SignedTransaction {
+        let signed = SignedTransaction {
             hash: keccak256(&raw),
             nonce,
             chain_id: Some(self.chain_id),
@@ -1065,7 +1412,23 @@ impl ChainjumpContract {
             value,
             input: calldata,
             raw,
-        })
+        };
+        tracing::info!(
+            event = "ethereum_transaction_signed",
+            transaction.hash = %signed.hash,
+            transaction.nonce = signed.nonce,
+            transaction.signer = %signed.signer,
+            transaction.to = ?signed.to,
+            transaction.value_wei = %signed.value,
+            transaction.calldata_bytes = signed.input.len(),
+            transaction.raw_bytes = signed.raw.len(),
+            transaction.gas_limit = gas_limit,
+            fee.max_wei_per_gas = %self.max_fee_per_gas,
+            fee.priority_wei_per_gas = %self.max_priority_fee_per_gas,
+            elapsed_ms = started.elapsed().as_millis(),
+            "signed EIP-1559 transaction locally; raw bytes are intentionally omitted from logs"
+        );
+        Ok(signed)
     }
 
     /// Offer an already persisted raw transaction to every configured
@@ -1073,6 +1436,15 @@ impl ChainjumpContract {
     /// provider accepts or can retrieve the exact local hash. This is a
     /// liveness operation over immutable bytes, not an integrity vote.
     pub async fn broadcast(&self, transaction: &SignedTransaction) -> Result<B256> {
+        let started = Instant::now();
+        tracing::info!(
+            event = "ethereum_broadcast_started",
+            transaction.hash = %transaction.hash,
+            transaction.nonce = transaction.nonce,
+            transaction.raw_bytes = transaction.raw.len(),
+            provider.count = self.broadcast_rpcs.len(),
+            "offering exact persisted Ethereum transaction to every configured provider"
+        );
         let mut attempts = tokio::task::JoinSet::new();
         for (index, rpc) in self.broadcast_rpcs.iter().cloned().enumerate() {
             let raw = transaction.raw.clone();
@@ -1085,8 +1457,26 @@ impl ChainjumpContract {
         while let Some(attempt) = attempts.join_next().await {
             let (index, result) = attempt.context("joining Ethereum broadcast attempt")?;
             match result {
-                Ok(()) => accepted += 1,
-                Err(error) => failures.push(format!("provider {index}: {error:#}")),
+                Ok(()) => {
+                    accepted += 1;
+                    tracing::debug!(
+                        event = "ethereum_broadcast_provider_accepted",
+                        transaction.hash = %transaction.hash,
+                        provider.index = index,
+                        "provider accepted or already knew exact persisted transaction"
+                    );
+                }
+                Err(error) => {
+                    let error_chain = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_broadcast_provider_failed",
+                        transaction.hash = %transaction.hash,
+                        provider.index = index,
+                        error = error_chain,
+                        "provider neither accepted nor retrieved exact persisted transaction"
+                    );
+                    failures.push(format!("provider {index}: {error:#}"));
+                }
             }
         }
         ensure!(
@@ -1095,11 +1485,23 @@ impl ChainjumpContract {
             failures.join("; ")
         );
         if !failures.is_empty() {
-            eprintln!(
-                "warning: persisted Ethereum transaction {:#x} reached {accepted}/{} providers; {}",
-                transaction.hash,
-                self.broadcast_rpcs.len(),
-                failures.join("; ")
+            tracing::warn!(
+                event = "ethereum_broadcast_partially_completed",
+                transaction.hash = %transaction.hash,
+                provider.accepted_count = accepted,
+                provider.failed_count = failures.len(),
+                provider.configured_count = self.broadcast_rpcs.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "persisted Ethereum transaction reached at least one but not every provider"
+            );
+        } else {
+            tracing::info!(
+                event = "ethereum_broadcast_completed",
+                transaction.hash = %transaction.hash,
+                provider.accepted_count = accepted,
+                provider.configured_count = self.broadcast_rpcs.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "persisted Ethereum transaction reached every configured provider"
             );
         }
         Ok(transaction.hash)
@@ -1111,18 +1513,49 @@ impl ChainjumpContract {
 
     async fn wait_finalized_receipt(&self, transaction_hash: B256) -> Result<ConfirmedReceipt> {
         let started = Instant::now();
+        tracing::info!(
+            event = "ethereum_receipt_wait_started",
+            transaction.hash = %transaction_hash,
+            confirmations = self.confirmations,
+            timeout_seconds = self.receipt_timeout.as_secs(),
+            provider.count = self.rpcs.len(),
+            "waiting for canonical Ethereum transaction receipt"
+        );
         loop {
-            ensure!(
-                started.elapsed() < self.receipt_timeout,
-                "timed out waiting for EVM receipt"
-            );
+            if started.elapsed() >= self.receipt_timeout {
+                tracing::warn!(
+                    event = "ethereum_receipt_wait_timed_out",
+                    transaction.hash = %transaction_hash,
+                    confirmations = self.confirmations,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "timed out waiting for canonical EVM receipt; exact-transaction recovery remains required"
+                );
+                bail!("timed out waiting for EVM receipt");
+            }
             let receipts = self
                 .request_all::<Option<RpcReceipt>>(
                     "eth_getTransactionReceipt",
                     json!([format!("{transaction_hash:#x}")]),
                 )
                 .await?;
+            let observed_count = receipts.iter().filter(|receipt| receipt.is_some()).count();
+            tracing::debug!(
+                event = "ethereum_receipt_poll_completed",
+                transaction.hash = %transaction_hash,
+                provider.count = receipts.len(),
+                provider.receipt_count = observed_count,
+                elapsed_ms = started.elapsed().as_millis(),
+                "polled current provider view for transaction receipt"
+            );
             if receipts.iter().any(Option::is_some) && receipts.iter().any(Option::is_none) {
+                tracing::debug!(
+                    event = "ethereum_receipt_provider_visibility_mixed",
+                    transaction.hash = %transaction_hash,
+                    provider.receipt_count = observed_count,
+                    provider.count = receipts.len(),
+                    retry_seconds = 3,
+                    "receipt is not yet visible through every selected provider"
+                );
                 sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -1149,19 +1582,59 @@ impl ChainjumpContract {
                 let required = block_number
                     .checked_add(self.confirmations - 1)
                     .context("EVM confirmation height overflow")?;
+                tracing::debug!(
+                    event = "ethereum_receipt_observed",
+                    transaction.hash = %transaction_hash,
+                    receipt.block_number = block_number,
+                    receipt.block_hash = %block_hash,
+                    receipt.succeeded = status == 1,
+                    confirmations = self.confirmations,
+                    required_tip_block = required,
+                    observed_tip_block = clock.number,
+                    "observed matching Ethereum receipt"
+                );
                 if clock.number >= required {
                     let canonical = self.block_clock(block_number).await?;
                     ensure!(
                         canonical.hash == block_hash,
                         "receipt block is no longer canonical"
                     );
-                    return Ok(ConfirmedReceipt {
+                    let receipt = ConfirmedReceipt {
                         transaction_hash,
                         block_number,
                         block_hash,
                         succeeded: status == 1,
-                    });
+                    };
+                    tracing::info!(
+                        event = "ethereum_receipt_confirmed",
+                        transaction.hash = %receipt.transaction_hash,
+                        receipt.block_number = receipt.block_number,
+                        receipt.block_hash = %receipt.block_hash,
+                        receipt.succeeded = receipt.succeeded,
+                        confirmations = self.confirmations,
+                        confirmation_tip_block = clock.number,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "Ethereum receipt reached configured canonical depth"
+                    );
+                    return Ok(receipt);
                 }
+                tracing::debug!(
+                    event = "ethereum_receipt_confirmation_pending",
+                    transaction.hash = %transaction_hash,
+                    receipt.block_number = block_number,
+                    required_tip_block = required,
+                    observed_tip_block = clock.number,
+                    remaining_blocks = required - clock.number,
+                    retry_seconds = 3,
+                    "receipt exists but has not reached configured canonical depth"
+                );
+            } else {
+                tracing::debug!(
+                    event = "ethereum_receipt_not_found",
+                    transaction.hash = %transaction_hash,
+                    retry_seconds = 3,
+                    "transaction receipt is not yet visible"
+                );
             }
             sleep(Duration::from_secs(3)).await;
         }
@@ -1183,6 +1656,17 @@ impl ChainjumpContract {
         value: Option<U256>,
         gas_limit: Option<u64>,
     ) -> Result<Vec<u8>> {
+        let calldata_bytes = calldata.len();
+        tracing::debug!(
+            event = "ethereum_contract_call_started",
+            contract.address = %self.address,
+            call.calldata_bytes = calldata_bytes,
+            call.from = ?from,
+            call.value_wei = ?value,
+            call.gas_limit = ?gas_limit,
+            provider.count = self.rpcs.len(),
+            "executing provider-agreed eth_call without logging calldata"
+        );
         let mut transaction = serde_json::Map::new();
         transaction.insert("to".into(), json!(format!("{:#x}", self.address)));
         transaction.insert("data".into(), json!(format!("0x{}", hex::encode(calldata))));
@@ -1198,7 +1682,15 @@ impl ChainjumpContract {
         let output: String = self
             .request_consensus("eth_call", json!([Value::Object(transaction), "latest"]))
             .await?;
-        decode_data(&output)
+        let output = decode_data(&output)?;
+        tracing::debug!(
+            event = "ethereum_contract_call_completed",
+            contract.address = %self.address,
+            call.calldata_bytes = calldata_bytes,
+            call.output_bytes = output.len(),
+            "decoded provider-agreed eth_call result"
+        );
+        Ok(output)
     }
 
     async fn decode_call<C>(&self, call: C) -> Result<C::Return>
@@ -1215,6 +1707,13 @@ async fn attest_all(
     address: Address,
     expected_code_hash: B256,
 ) -> Result<()> {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "ethereum_attest_all_started",
+        provider.count = rpcs.len(),
+        contract.address = %address,
+        "attesting current Ethereum provider view"
+    );
     let mut attestations = tokio::task::JoinSet::new();
     for (index, rpc) in rpcs.iter().cloned().enumerate() {
         attestations.spawn(async move { (index, rpc.attest(address, expected_code_hash).await) });
@@ -1223,6 +1722,12 @@ async fn attest_all(
         let (index, result) = result.context("joining Ethereum provider attestation")?;
         result.with_context(|| format!("attesting Ethereum provider {index}"))?;
     }
+    tracing::debug!(
+        event = "ethereum_attest_all_completed",
+        provider.count = rpcs.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "attested current Ethereum provider view"
+    );
     Ok(())
 }
 
@@ -1230,6 +1735,13 @@ async fn request_all_from<T>(rpcs: &[EthereumRpc], method: &str, params: Value) 
 where
     T: DeserializeOwned + Send + 'static,
 {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "ethereum_parallel_request_started",
+        rpc.method = method,
+        provider.count = rpcs.len(),
+        "dispatching Ethereum request to provider view"
+    );
     let mut requests = tokio::task::JoinSet::new();
     for (index, rpc) in rpcs.iter().cloned().enumerate() {
         let method = method.to_owned();
@@ -1249,6 +1761,13 @@ where
         values.len() == rpcs.len(),
         "Ethereum provider response count mismatch"
     );
+    tracing::debug!(
+        event = "ethereum_parallel_request_completed",
+        rpc.method = method,
+        provider.count = values.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "received Ethereum response from every provider in view"
+    );
     Ok(values.into_iter().map(|(_, value)| value).collect())
 }
 
@@ -1266,9 +1785,24 @@ async fn broadcast_via_provider(rpc: &EthereumRpc, raw: &[u8], expected_hash: B2
                 hash == expected_hash,
                 "RPC returned a different transaction hash"
             );
+            tracing::debug!(
+                event = "ethereum_raw_transaction_submitted",
+                provider.index = rpc.index,
+                transaction.hash = %expected_hash,
+                transaction.raw_bytes = raw.len(),
+                acknowledgement = "send_raw_transaction",
+                "provider accepted exact raw Ethereum transaction"
+            );
             Ok(())
         }
         Err(send_error) => {
+            tracing::debug!(
+                event = "ethereum_raw_transaction_submission_ambiguous",
+                provider.index = rpc.index,
+                transaction.hash = %expected_hash,
+                error = %send_error,
+                "raw transaction submission failed; checking exact hash visibility"
+            );
             let known: Option<RpcKnownTransaction> = rpc
                 .request(
                     "eth_getTransactionByHash",
@@ -1285,6 +1819,13 @@ async fn broadcast_via_provider(rpc: &EthereumRpc, raw: &[u8], expected_hash: B2
                 B256::from_str(&known.hash).context("parsing retrieved transaction hash")?
                     == expected_hash,
                 "provider retrieved a transaction with the wrong hash"
+            );
+            tracing::debug!(
+                event = "ethereum_raw_transaction_recovered",
+                provider.index = rpc.index,
+                transaction.hash = %expected_hash,
+                acknowledgement = "exact_hash_lookup",
+                "provider already knew exact raw Ethereum transaction"
             );
             Ok(())
         }
@@ -1560,15 +2101,6 @@ fn decode_data(value: &str) -> Result<Vec<u8>> {
         "Ethereum data has odd hex length"
     );
     hex::decode(digits).context("Ethereum data is malformed hex")
-}
-
-fn bounded_body(body: &[u8]) -> String {
-    const LIMIT: usize = 512;
-    let mut rendered = String::from_utf8_lossy(&body[..body.len().min(LIMIT)]).into_owned();
-    if body.len() > LIMIT {
-        rendered.push('…');
-    }
-    rendered
 }
 
 #[cfg(test)]
@@ -2421,7 +2953,7 @@ mod tests {
         let rpcs = urls
             .into_iter()
             .map(|url| {
-                let mut rpc = EthereumRpc::new(url)?;
+                let mut rpc = EthereumRpc::new(url, 0)?;
                 rpc.attested = Arc::new(Mutex::new(true));
                 Ok(rpc)
             })

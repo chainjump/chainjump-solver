@@ -7,6 +7,39 @@
 # Base-unit integers and unquoted TOML numeric values are intentionally rejected.
 # ETH and PROVE support at most 18 fractional digits; XMR supports at most 12.
 
+[logging]
+# Most verbose solver-owned event level written by both executables. Supported
+# values are error, warn, info, debug, and trace. Debug is the deliberate early-
+# deployment default: it records funds-relevant decisions, durable phase and
+# recovery changes, provider selection, RPC method/result metadata, polling,
+# retries, amounts, block/transaction identifiers, and proof-request progress.
+# Trace is reserved for still noisier diagnostics added in the future. Neither
+# level logs private keys, passwords, authentication headers, signed/raw EVM or
+# Monero transactions, Monero key images or transaction secrets, witness/proof
+# contents, proof resource URLs, RPC request/response bodies, or full RPC URLs.
+level = "debug"
+
+# Event encoding. "json" emits one machine-readable object per event with UTC
+# timestamp, level, target, source file/line, thread identity, message, and
+# structured fields. "compact" emits single-line human-readable text with the
+# same event fields. JSON is recommended for ingestion and incident timelines.
+format = "json"
+
+# Also write every event synchronously to stderr, where a service manager can
+# capture it. File and stderr writes happen inline to minimize missing context
+# around a crash; sustained debug logging therefore has deliberate I/O cost.
+stderr = true
+
+# Optional append-mode log file shared by chainjump-solver and chainjump-prover.
+# Omit this key to disable direct file output. Its parent directory must already
+# exist and must not be a symlink. A new file is created owner-only (0600 on
+# Unix); an existing symlink, non-regular file, or group/world-accessible file
+# is rejected. The file must differ from the config, state, secret, and reviewed
+# guest ELF files, including aliases which resolve to the same path. The solver
+# does not rotate, truncate, compress, or delete logs: use external rotation
+# with a process restart so the append handle reopens, and monitor free space.
+file = "state/solver.log"
+
 [ethereum]
 # Primary Ethereum mainnet JSON-RPC endpoint. Before a bid is signed, it joins
 # every secondary in the strict integrity-critical read view. For a swap whose

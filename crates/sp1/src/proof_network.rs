@@ -4,7 +4,7 @@
 //! requester nonce inside every retry. The solver instead uploads stdin first,
 //! durably records one exact signed request, and invokes only those same bytes.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 use anyhow::{Context, Result, ensure};
@@ -217,6 +217,19 @@ pub(crate) struct OneShotProofClient {
 
 impl OneShotProofClient {
     pub(crate) fn new(signer: NetworkSigner, rpc_url: &str) -> Result<Self> {
+        let rpc_host = reqwest::Url::parse(rpc_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        tracing::info!(
+            event = "sp1_one_shot_client_initialized",
+            provider.host = rpc_host,
+            provider.tls = rpc_url.starts_with("https://"),
+            status_download_timeout_ms = PROOF_STATUS_DOWNLOAD_TIMEOUT.as_millis(),
+            deserialization_timeout_ms = PROOF_DESERIALIZATION_TIMEOUT.as_millis(),
+            maximum_artifact_bytes = MAX_PROOF_ARTIFACT_BYTES,
+            "initialized bounded one-shot SP1 network client"
+        );
         let mut endpoint = Endpoint::new(rpc_url.to_owned())?
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(15))
@@ -246,6 +259,11 @@ impl OneShotProofClient {
     /// Upload stdin before any paid attempt is recorded. Repeating this after
     /// a crash can create an unused artifact but cannot create a paid request.
     pub(crate) async fn upload_stdin(&mut self, stdin: &SP1Stdin) -> Result<String> {
+        let started = Instant::now();
+        tracing::debug!(
+            event = "sp1_stdin_upload_started",
+            "requesting an upload location for proof stdin"
+        );
         let signature = self.signer.sign_message(b"create_artifact").await?;
         let mut signature = signature.as_bytes().to_vec();
         let recovery_id = signature
@@ -273,6 +291,15 @@ impl OneShotProofClient {
         let serialized = bincode::serialize(stdin).context("serializing SP1 stdin")?;
         let compressed =
             zstd::encode_all(serialized.as_slice(), 3).context("compressing SP1 stdin")?;
+        tracing::debug!(
+            event = "sp1_stdin_serialized",
+            stdin.serialized_bytes = serialized.len(),
+            stdin.compressed_bytes = compressed.len(),
+            artifact.uri_bytes = response.artifact_uri.len(),
+            artifact.upload_url_bytes = response.artifact_presigned_url.len(),
+            "serialized proof stdin without logging its contents or artifact URLs"
+        );
+        let compressed_bytes = compressed.len();
         let upload = self
             .http
             .put(&response.artifact_presigned_url)
@@ -280,10 +307,25 @@ impl OneShotProofClient {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("SP1 stdin artifact upload transport failed"))?;
+        let status = upload.status();
+        tracing::debug!(
+            event = "sp1_stdin_upload_response",
+            http.status = %status,
+            elapsed_ms = started.elapsed().as_millis(),
+            "received SP1 stdin upload response"
+        );
         ensure!(
-            upload.status().is_success(),
+            status.is_success(),
             "SP1 stdin upload failed with HTTP {}",
-            upload.status()
+            status
+        );
+        tracing::info!(
+            event = "sp1_stdin_upload_completed",
+            stdin.serialized_bytes = serialized.len(),
+            stdin.compressed_bytes = compressed_bytes,
+            artifact.uri_bytes = response.artifact_uri.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "uploaded proof stdin; URI and witness contents are intentionally omitted"
         );
         Ok(response.artifact_uri)
     }
@@ -294,6 +336,21 @@ impl OneShotProofClient {
         &self,
         request: &OneShotProofRequest<'_>,
     ) -> Result<SignedProofRequest> {
+        let started = Instant::now();
+        tracing::debug!(
+            event = "sp1_proof_request_signing_started",
+            requester_nonce = request.nonce,
+            circuit.version = request.version,
+            circuit.vkey = %request.vk_hash,
+            request.deadline = request.deadline,
+            request.cycle_limit = request.cycle_limit,
+            request.gas_limit = request.gas_limit,
+            request.minimum_auction_period_seconds = request.minimum_auction_period,
+            request.base_fee_wei = request.base_fee,
+            request.maximum_price_per_pgu_wei = request.maximum_price_per_pgu,
+            stdin.uri_bytes = request.stdin_uri.len(),
+            "signing one nonce-bound SP1 request without logging stdin URI, stdin, or signature"
+        );
         ensure_bounded_ascii_uri(request.stdin_uri, "SP1 stdin artifact URI")?;
         ensure!(
             request.domain.len() == PROOF_REQUEST_DOMAIN_BYTES,
@@ -335,6 +392,14 @@ impl OneShotProofClient {
             body: Some(body),
         });
         signed_request.ensure_storage_shape(request.stdin_uri)?;
+        tracing::info!(
+            event = "sp1_proof_request_signed",
+            requester_nonce = request.nonce,
+            request.deadline = request.deadline,
+            request.encoded_bytes = signed_request.0.encoded_len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "signed exact SP1 request bytes for durable precommit"
+        );
         Ok(signed_request)
     }
 
@@ -345,6 +410,22 @@ impl OneShotProofClient {
         &mut self,
         request: SignedProofRequest,
     ) -> Result<B256> {
+        let started = Instant::now();
+        let body = request
+            .0
+            .body
+            .as_ref()
+            .context("signed SP1 proof request omitted its body")?;
+        let nonce = body.nonce;
+        let deadline = body.deadline;
+        let encoded_bytes = request.0.encoded_len();
+        tracing::warn!(
+            event = "sp1_proof_request_invocation_started",
+            requester_nonce = nonce,
+            request.deadline = deadline,
+            request.encoded_bytes = encoded_bytes,
+            "invoking exact durably precommitted paid SP1 request"
+        );
         let response = self
             .network
             .request_proof(request.0)
@@ -359,7 +440,16 @@ impl OneShotProofClient {
             request_id.len() == 32,
             "SP1 proof request ID is not 32 bytes"
         );
-        Ok(B256::from_slice(&request_id))
+        let request_id = B256::from_slice(&request_id);
+        tracing::info!(
+            event = "sp1_proof_request_invocation_completed",
+            requester_nonce = nonce,
+            request.id = %request_id,
+            request.deadline = deadline,
+            elapsed_ms = started.elapsed().as_millis(),
+            "SP1 accepted exact paid proof request"
+        );
+        Ok(request_id)
     }
 
     /// Read one request status and, when fulfilled, retrieve its untrusted
@@ -369,6 +459,12 @@ impl OneShotProofClient {
         &mut self,
         request_id: B256,
     ) -> Result<(GetProofRequestStatusResponse, Option<Vec<u8>>)> {
+        let started = Instant::now();
+        tracing::debug!(
+            event = "sp1_proof_status_poll_started",
+            request.id = %request_id,
+            "polling bounded SP1 request status"
+        );
         let (status, artifact) = timeout(PROOF_STATUS_DOWNLOAD_TIMEOUT, async {
             let status = self
                 .network
@@ -387,16 +483,46 @@ impl OneShotProofClient {
         .await
         .map_err(|_| RetryableArtifactError("status and download exceeded 10 seconds"))??;
 
+        tracing::debug!(
+            event = "sp1_proof_status_poll_completed",
+            request.id = %request_id,
+            fulfillment_status = status.fulfillment_status,
+            execution_status = status.execution_status,
+            request.deadline = status.deadline,
+            proof_uri_present = status.proof_uri.is_some(),
+            artifact.bytes = artifact.as_ref().map_or(0, Vec::len),
+            elapsed_ms = started.elapsed().as_millis(),
+            "received SP1 request status without logging proof artifact URI"
+        );
         Ok((status.into(), artifact))
     }
 
     async fn download_proof_artifact_bounded(&self, uri: &str) -> Result<Vec<u8>> {
+        let started = Instant::now();
+        let artifact_host = reqwest::Url::parse(uri)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        tracing::debug!(
+            event = "sp1_proof_artifact_download_started",
+            artifact.host = artifact_host,
+            artifact.uri_bytes = uri.len(),
+            maximum_bytes = MAX_PROOF_ARTIFACT_BYTES,
+            "downloading bounded proof artifact without logging its signed URI"
+        );
         let mut response = self
             .http
             .get(uri)
             .send()
             .await
             .map_err(|_| RetryableArtifactError("download transport failed"))?;
+        let status = response.status();
+        tracing::debug!(
+            event = "sp1_proof_artifact_download_response",
+            http.status = %status,
+            content_length = ?response.content_length(),
+            "received proof artifact response headers"
+        );
         if !response.status().is_success() {
             return Err(RetryableArtifactError("download returned a non-success status").into());
         }
@@ -409,6 +535,12 @@ impl OneShotProofClient {
         {
             append_artifact_chunk(&mut artifact, &chunk)?;
         }
+        tracing::info!(
+            event = "sp1_proof_artifact_download_completed",
+            artifact.bytes = artifact.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "downloaded bounded SP1 proof artifact"
+        );
         Ok(artifact)
     }
 
@@ -421,7 +553,15 @@ impl OneShotProofClient {
         request_id: B256,
         requester: Address,
     ) -> Result<u64> {
+        let started = Instant::now();
         ensure!(tx_hash.len() == 32, "SP1 transaction hash is not 32 bytes");
+        tracing::debug!(
+            event = "sp1_transaction_nonce_lookup_started",
+            request.id = %request_id,
+            transaction.hash = %B256::from_slice(tx_hash),
+            requester = %requester,
+            "binding recovered SP1 history to requester nonce"
+        );
         let transaction = self
             .network
             .get_transaction_details(GetTransactionDetailsRequest {
@@ -446,6 +586,13 @@ impl OneShotProofClient {
                 .as_deref()
                 .is_none_or(|candidate| candidate == request_id.as_slice()),
             "SP1 transaction details returned the wrong request ID"
+        );
+        tracing::debug!(
+            event = "sp1_transaction_nonce_lookup_completed",
+            request.id = %request_id,
+            requester_nonce = transaction.nonce,
+            elapsed_ms = started.elapsed().as_millis(),
+            "bound SP1 history result to requester nonce"
         );
         Ok(transaction.nonce)
     }
@@ -473,13 +620,23 @@ fn fulfilled_proof_uri(status: &AuctionProofRequestStatus) -> Result<Option<&str
 pub(crate) async fn decode_proof_artifact_bounded(
     artifact: Vec<u8>,
 ) -> Result<SP1ProofWithPublicValues> {
+    let started = Instant::now();
+    let artifact_bytes = artifact.len();
     let deserialization =
         tokio::task::spawn_blocking(move || deserialize_proof_artifact_bounded(&artifact));
-    match timeout(PROOF_DESERIALIZATION_TIMEOUT, deserialization).await {
+    let result = match timeout(PROOF_DESERIALIZATION_TIMEOUT, deserialization).await {
         Ok(Ok(result)) => Ok(result?),
         Ok(Err(_)) => Err(RetryableArtifactError("deserializer task failed").into()),
         Err(_) => Err(RetryableArtifactError("deserialization exceeded 10 seconds").into()),
-    }
+    };
+    tracing::debug!(
+        event = "sp1_proof_artifact_decoded",
+        artifact.bytes = artifact_bytes,
+        valid_shape = result.is_ok(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "completed bounded network-proof deserialization"
+    );
+    result
 }
 
 /// Decode a solver-written SDK proof without using the SDK's unbounded
@@ -488,15 +645,25 @@ pub(crate) async fn decode_proof_artifact_bounded(
 pub(crate) async fn decode_saved_sdk_proof_bounded(
     artifact: Vec<u8>,
 ) -> Result<SP1ProofWithPublicValues> {
+    let started = Instant::now();
+    let artifact_bytes = artifact.len();
     let deserialization =
         tokio::task::spawn_blocking(move || deserialize_saved_sdk_proof_bounded(&artifact));
-    match timeout(PROOF_DESERIALIZATION_TIMEOUT, deserialization).await {
+    let result = match timeout(PROOF_DESERIALIZATION_TIMEOUT, deserialization).await {
         Ok(Ok(result)) => Ok(result?),
         Ok(Err(_)) => Err(RetryableArtifactError("SDK proof deserializer task failed").into()),
         Err(_) => {
             Err(RetryableArtifactError("SDK proof deserialization exceeded 10 seconds").into())
         }
-    }
+    };
+    tracing::debug!(
+        event = "sp1_saved_proof_decoded",
+        artifact.bytes = artifact_bytes,
+        valid_shape = result.is_ok(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "completed bounded saved-proof deserialization"
+    );
+    result
 }
 
 fn deserialize_proof_artifact_bounded(artifact: &[u8]) -> Result<SP1ProofWithPublicValues> {

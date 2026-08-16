@@ -127,7 +127,17 @@ Weighting provider-local ratios avoids treating USDT as exactly equal to USD. Fo
 principal `P` ETH, multiplier `M`, and fixed subtraction `S` XMR, the bid is
 `floor_to_12_decimals(P × weighted_rate × M) - S`. The example config sets
 `pricing.bid_price_multiplier = "0.99"` and `pricing.bid_fixed_subtraction_xmr = "0.003"`.
-Both are strings so parsing remains exact and no floating-point value enters bid arithmetic.
+Both are strings so parsing remains exact and no floating-point value enters bid arithmetic. The
+positive fixed XMR subtraction is the primary, manually selected all-in allowance for transaction
+fees, proof requests, profit, and other per-swap costs or risks.
+
+`policy.enable_eth_profitability_check` optionally adds the separate ETH-denominated affordability
+model using `minimum_profit_eth`, `estimated_proof_cost_eth`, and `estimated_evm_cost_eth`. It
+defaults to `false`, including when omitted, because those costs are normally represented by the
+fixed XMR subtraction. When disabled, the three ETH values are still syntax-checked but do not
+limit a bid. Enabling the check applies it in addition to the fixed XMR subtraction; it does not
+replace that primary deduction. Independent wallet fee, EVM gas/bond, and PROVE balance and
+exposure reservations remain enforced in both modes.
 
 Every currency-valued configuration parameter is likewise a quoted canonical decimal in the unit
 named by its key, never a base-unit integer. Gas settings use gwei, so the example writes
@@ -145,8 +155,8 @@ within 10% of the ratio implied by those component TWAPs. KuCoin's and Kraken's 
 ratios must additionally be no more than 2% apart: the higher ratio may be at most 1.02 times the
 lower ratio. Exactly 2% is accepted. A provider error, stale ticker, missing/duplicate candle,
 malformed response, or greater deviation blocks new bids. It does not pause any durable phase from
-`bid_broadcast` onward. Floating point is not used, and the existing economic, balance, timing, and
-exposure limits remain independent rejection checks.
+`bid_broadcast` onward. Floating point is not used, and the configured bid formula, balance,
+timing, and exposure limits remain independent rejection checks.
 
 Repeated OHLC prices and zero-volume minutes are accepted; they are normal for a thin XMR market.
 "Duplicate candle" means two rows with the same minute timestamp, not two candles with the same
@@ -544,8 +554,8 @@ Before every bid, the implementation checks:
 - a settlement window at least the configured floor and derived settlement timing reserve, and
   intent difficulty no greater than the configured nonzero multiplier of trusted-daemon network
   difficulty;
-- unlocked wallet balance, XMR and bond exposure caps, fee reserve, a conservatively rounded current
-  fiat XMR cost, fixed costs, and minimum profit;
+- unlocked wallet balance, XMR and bond exposure caps, fee reserve, and the primary manually
+  configured fixed XMR deduction, plus the ETH cost/profit model only when explicitly enabled;
 - exact checked bond-floor arithmetic and bidder ETH balance;
 - an EOA bidder with no contract bytecode, plus fixed-gas refund compatibility;
 - usable settlement time for award finality, payment inclusion, proof latency, EVM inclusion, and

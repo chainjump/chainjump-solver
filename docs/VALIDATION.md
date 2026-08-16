@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-15 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-16 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
@@ -27,6 +27,14 @@ cache was preserved. The current results are:
 - `forge fmt --check`, `forge lint`, and `forge test --force` passed; all 7 solver-owned tests ran
   against the actual sibling production contract. Solc repeated the known warning in that assumed-
   correct sibling contract about an intentionally unchecked low-level refund call.
+
+On 2026-08-16, the ETH-denominated profitability model became an optional, default-off secondary
+check while the positive manual XMR subtraction remained the primary all-in bid adjustment. The
+configuration and preflight regressions cover omitted/default-false, explicit false, valid true,
+disabled cost-floor bypass, and enabled cost-floor/rejection behavior. The 155-test core package,
+the serial 184-test workspace matrix including the public-values integration test, workspace
+clippy with warnings denied, formatting, the checked example, and the real `check-config`
+executable all passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

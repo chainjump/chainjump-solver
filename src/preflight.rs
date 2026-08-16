@@ -24,7 +24,8 @@ pub struct PreflightReport {
     pub proposed_bid_xmr: String,
     pub current_best_xmr: String,
     pub maximum_fiat_bid_xmr: String,
-    pub maximum_economic_bid_xmr: String,
+    /// `None` when the optional ETH-denominated profitability check is disabled.
+    pub maximum_economic_bid_xmr: Option<String>,
     pub kucoin_eth_usdt_bid: String,
     pub kucoin_xmr_usdt_ask: String,
     pub kraken_eth_usd_bid: String,
@@ -168,7 +169,7 @@ pub(crate) async fn preflight_with_quote(
         proposed_bid_xmr: format_xmr(proposed_bid),
         current_best_xmr: format_xmr(swap.best_xmr_amount),
         maximum_fiat_bid_xmr: format_xmr(maximum_fiat_bid),
-        maximum_economic_bid_xmr: format_xmr(intent.maximum_economic_bid),
+        maximum_economic_bid_xmr: intent.maximum_economic_bid.map(format_xmr),
         kucoin_eth_usdt_bid: fiat_quote.kucoin_eth_usdt_bid.clone(),
         kucoin_xmr_usdt_ask: fiat_quote.kucoin_xmr_usdt_ask.clone(),
         kraken_eth_usd_bid: fiat_quote.kraken_eth_usd_bid.clone(),
@@ -208,7 +209,7 @@ struct ValidatedIntent {
     auction_end: u64,
     deadline: u64,
     settlement_window: u64,
-    maximum_economic_bid: u64,
+    maximum_economic_bid: Option<u64>,
 }
 
 /// Deterministic intent policy used by the live preflight before any
@@ -249,12 +250,16 @@ fn validate_intent_policy(
     let recipient_address = std::str::from_utf8(&swap.recipient_address)
         .context("recipient address is not ASCII/UTF-8")?;
     let local_address_kind = validate_mainnet_address(recipient_address)?;
-    let maximum_economic_bid =
-        maximum_economic_bid(config, swap.eth_principal, wei_per_atomic_xmr)?;
-    ensure!(
-        proposed_bid <= maximum_economic_bid,
-        "bid does not satisfy configured cost and minimum-profit policy"
-    );
+    let maximum_economic_bid = if config.policy.enable_eth_profitability_check {
+        let maximum = maximum_economic_bid(config, swap.eth_principal, wei_per_atomic_xmr)?;
+        ensure!(
+            proposed_bid <= maximum,
+            "bid does not satisfy configured ETH cost and minimum-profit policy"
+        );
+        Some(maximum)
+    } else {
+        None
+    };
 
     Ok(ValidatedIntent {
         recipient_address: recipient_address.to_owned(),
@@ -734,6 +739,11 @@ mod tests {
             + config.policy.estimated_evm_cost_wei().unwrap()
             + u128::from(config.monero.fee_reserve_atomic().unwrap()) * 50_000;
         uneconomic.eth_principal = U256::from(fixed_costs);
+        let without_eth_check =
+            validate_intent_policy(&config, &uneconomic, 999, 100, u64::MAX, 50_000).unwrap();
+        assert_eq!(without_eth_check.maximum_economic_bid, None);
+
+        config.policy.enable_eth_profitability_check = true;
         assert_error(
             validate_intent_policy(&config, &uneconomic, 999, 100, u64::MAX, 50_000),
             "principal does not cover configured fixed costs and profit",

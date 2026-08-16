@@ -158,12 +158,18 @@ pub struct PolicyConfig {
     pub maximum_xmr: String,
     /// Exact nominal ETH maximum bond exposure for one bid.
     pub maximum_bond_eth: String,
-    /// Exact nominal ETH which the admission model must leave from principal
-    /// after valuing the XMR payment/fee and estimated proof/EVM costs.
+    /// Whether to enforce the optional ETH-denominated profitability model in
+    /// addition to the primary fixed XMR bid subtraction.
+    #[serde(default)]
+    pub enable_eth_profitability_check: bool,
+    /// Exact nominal ETH which the optional admission model must leave from
+    /// principal after valuing the XMR payment/fee and estimated proof/EVM costs.
     pub minimum_profit_eth: String,
-    /// Exact nominal ETH valuation reserved for proof cost.
+    /// Exact nominal ETH valuation reserved by the optional profitability model
+    /// for proof cost.
     pub estimated_proof_cost_eth: String,
-    /// Exact nominal ETH valuation reserved for EVM transaction cost.
+    /// Exact nominal ETH valuation reserved by the optional profitability model
+    /// for EVM transaction cost.
     pub estimated_evm_cost_eth: String,
     pub maximum_min_height_lag_blocks: u64,
     /// Minimum user-selected interval from auction close to settlement deadline.
@@ -346,18 +352,20 @@ impl Config {
             max_fee_per_gas_wei >= max_priority_fee_per_gas_wei,
             "maximum fee per gas must cover the priority fee"
         );
-        let maximum_evm_cost = u128::from(
-            self.ethereum
-                .bid_gas_limit
-                .checked_add(self.ethereum.settle_gas_limit)
-                .context("configured EVM gas limit sum overflow")?,
-        )
-        .checked_mul(max_fee_per_gas_wei)
-        .context("maximum configured EVM transaction cost overflow")?;
-        ensure!(
-            self.policy.estimated_evm_cost_wei()? >= maximum_evm_cost,
-            "estimated EVM cost must cover both configured gas limits at the fee cap"
-        );
+        if self.policy.enable_eth_profitability_check {
+            let maximum_evm_cost = u128::from(
+                self.ethereum
+                    .bid_gas_limit
+                    .checked_add(self.ethereum.settle_gas_limit)
+                    .context("configured EVM gas limit sum overflow")?,
+            )
+            .checked_mul(max_fee_per_gas_wei)
+            .context("maximum configured EVM transaction cost overflow")?;
+            ensure!(
+                self.policy.estimated_evm_cost_wei()? >= maximum_evm_cost,
+                "estimated EVM cost must cover both configured gas limits at the fee cap when the ETH profitability check is enabled"
+            );
+        }
         ensure!(
             self.ethereum.receipt_timeout_seconds >= 30,
             "Ethereum receipt timeout is too short"
@@ -911,6 +919,7 @@ mod tests {
     fn checked_example_is_valid() {
         let config = valid_config();
         config.validate().unwrap();
+        assert!(!config.policy.enable_eth_profitability_check);
         assert_eq!(config.policy.maximum_concurrent_swaps, 4);
         assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);
         assert_eq!(config.policy.minimum_seconds_before_payment, 600);
@@ -919,6 +928,19 @@ mod tests {
             config.storage.maximum_artifact_storage_bytes().unwrap(),
             1024 * 1024 * 1024
         );
+
+        let without_optional_check = include_str!("../config/example.toml").replacen(
+            "enable_eth_profitability_check = false\n",
+            "",
+            1,
+        );
+        let config: Config = toml::from_str(&without_optional_check).unwrap();
+        assert!(!config.policy.enable_eth_profitability_check);
+        config.validate().unwrap();
+
+        let mut enabled = valid_config();
+        enabled.policy.enable_eth_profitability_check = true;
+        enabled.validate().unwrap();
     }
 
     #[test]
@@ -1120,9 +1142,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_evm_cost_estimate_below_transaction_caps() {
+    fn evm_cost_floor_applies_only_when_eth_profitability_is_enabled() {
         let mut config = valid_config();
         config.policy.estimated_evm_cost_eth = "0.000000000000000001".to_owned();
+        config.validate().unwrap();
+
+        config.policy.enable_eth_profitability_check = true;
         assert!(config.validate().is_err());
     }
 
@@ -1253,6 +1278,7 @@ mod tests {
             config.policy.maximum_bond_wei().unwrap(),
             100_000_000_000_000_000
         );
+        assert!(!config.policy.enable_eth_profitability_check);
         assert_eq!(config.policy.minimum_profit_wei().unwrap(), 0);
         assert_eq!(
             config.policy.estimated_proof_cost_wei().unwrap(),

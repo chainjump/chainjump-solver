@@ -178,9 +178,11 @@ request_timeout_seconds = 10
 # multiplier) minus bid_fixed_subtraction_xmr.
 bid_price_multiplier = "0.99"
 
-# Positive exact XMR amount subtracted after applying the price multiplier.
-# An opportunity is rejected if the discounted amount does not exceed this
-# subtraction.
+# Positive exact XMR amount manually subtracted from every bid after applying
+# the price multiplier. This is the primary, all-in per-swap allowance for the
+# Monero fee, EVM bid and settlement gas, possible proof requests, desired
+# profit, and any other operator-priced cost or risk. It must be nonzero. An
+# opportunity is rejected if the discounted amount does not exceed it.
 bid_fixed_subtraction_xmr = "0.003"
 
 [policy]
@@ -198,8 +200,15 @@ maximum_xmr = "5"
 # expressed in ETH. A swap is rejected if its computed bond exceeds this cap.
 maximum_bond_eth = "0.1"
 
-# Required modeled profit for one accepted swap, in ETH. Before bidding, the
-# solver calculates:
+# Enables a secondary ETH-denominated profitability check in addition to the
+# primary fixed XMR subtraction above. The default false bypasses that check:
+# minimum_profit_eth, estimated_proof_cost_eth, and estimated_evm_cost_eth are
+# then parsed but do not limit bids. XMR, ETH-gas, bond, and PROVE balance and
+# exposure reservations remain enforced independently in either mode.
+enable_eth_profitability_check = false
+
+# Required modeled profit for one accepted swap when
+# enable_eth_profitability_check is true. The solver then calculates:
 #
 # modeled profit = intent ETH principal
 #                - ETH value of (proposed XMR bid + fee_reserve_xmr)
@@ -207,21 +216,20 @@ maximum_bond_eth = "0.1"
 #                - estimated_evm_cost_eth
 #
 # The proposed bid is rejected unless modeled profit is at least this value.
-# XMR is valued at the current conservative XMR/ETH rate, and the resulting
-# maximum affordable bid is also capped by maximum_xmr. The default "0" adds
-# no profit margin beyond the configured cost estimates; set a positive value
-# to require one. This is only an admission-time model and does not guarantee
-# realized profit if actual costs or prices differ.
+# This optional model is separate from the primary fixed XMR subtraction, so
+# enabling it applies both policies. "0" adds no extra profit margin beyond
+# its configured cost estimates.
 minimum_profit_eth = "0"
 
-# Conservative ETH valuation of one proof, used in bid profitability policy.
-# This is an accounting estimate, not the SP1 payment cap; PROVE-denominated
-# request limits are configured in [proof].
+# Conservative ETH valuation of proof costs used only when the optional ETH
+# profitability check is enabled. This is a manual accounting estimate, not
+# the SP1 payment cap; PROVE-denominated request limits are configured below.
 estimated_proof_cost_eth = "0.01"
 
-# Conservative ETH valuation of bid plus settlement execution, used in bid
-# profitability policy. It must cover (bid_gas_limit + settle_gas_limit) times
-# max_fee_per_gas_gwei after converting the gas price to ETH.
+# Conservative ETH valuation of bid plus settlement execution used only when
+# the optional ETH profitability check is enabled. In that mode it must cover
+# (bid_gas_limit + settle_gas_limit) times max_fee_per_gas_gwei after converting
+# the gas price to ETH.
 estimated_evm_cost_eth = "0.008"
 
 # Maximum number of blocks by which an intent's minimum Monero payment height

@@ -395,10 +395,13 @@ requester_balance_cushion_prove = "10"
 # wallet-password, reviewed-ELF, and log paths must remain outside that managed
 # directory; an existing symlink at the directory path is rejected. The state
 # path must name a file on storage which supports file and directory fsync. The
-# solver opens the parent before rename and retries its post-rename sync three
-# times. An exhausted sync failure keeps the new snapshot in memory, poisons
-# all further state access, and stops the process so stale state cannot
-# overwrite the replaced file.
+# solver creates any missing parent components one at a time and fsyncs each
+# containing directory before descending, then fsyncs the final state directory
+# before opening state. It also opens that directory before every rename and
+# retries its post-rename sync three times. A startup sync failure prevents
+# state from being accepted. An exhausted post-rename sync failure keeps the
+# new snapshot in memory, poisons all further state access, and stops the
+# process so stale state cannot overwrite the replaced file.
 state_file = "state/solver-state.json"
 
 # Fresh-bid admission threshold for regular files in the managed artifact

@@ -95,6 +95,16 @@ conflicting and empty recovery subsets, and receipt recovery after one provider 
 213-test workspace matrix, locked workspace check, clippy with warnings denied, formatting,
 `git diff --check`, the example `check-config` execution, and both binary builds passed.
 
+On 2026-08-17, automatic state-directory creation became namespace-durable. Startup now opens the
+containing directory before each individual `mkdir`, synchronizes that containing directory with
+the existing three-attempt policy, and only then descends to create the next missing component. It
+still synchronizes the final state directory before loading or initializing state. Three regressions
+verify the exact containing-directory identities synchronized for a three-component path, refusal
+to create the next component after exhausted synchronization failures, and real state
+initialization/save through a missing nested path. The serial 216-test workspace matrix, locked
+workspace check, clippy with warnings denied, formatting, `git diff --check`, the example
+`check-config` execution, and both binary builds passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero

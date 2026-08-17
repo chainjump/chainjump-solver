@@ -213,7 +213,10 @@ Therefore the fresh-proof/measurement gate is open.
   snapshot remains usable. Rehearse exhausted post-rename directory-sync failures and confirm the
   replaced snapshot remains both in memory and at the state path, all further state access fails,
   and the runner stops without writing a stale snapshot. Confirm restart remains blocked while the
-  directory cannot be synced and loads the replaced snapshot after storage recovers.
+  directory cannot be synced and loads the replaced snapshot after storage recovers. Separately
+  start with multiple missing state-directory components and verify startup creates them one at a
+  time, synchronizes each containing directory before descending, and refuses to initialize state
+  if any containing-directory sync exhausts its retries.
 - Rehearse both bond-loss evidence paths: a confirmed live winning swap at its exact deadline and a
   confirmed `SwapExpired` event after terminal-state deletion. Verify `status` retains the exact
   evidence, every fresh bid is rejected after restart, no successful operation clears the latch,

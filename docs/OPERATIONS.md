@@ -240,9 +240,12 @@ from swap history. Saves and opens enforce a 16 MiB limit; a failed save leaves 
 file and shared in-memory snapshot unchanged only when failure occurs before atomic replacement.
 The parent directory is opened before rename and its post-rename sync is attempted three times. If
 all attempts fail, the state path and process snapshot both retain the new state, every subsequent
-state session is rejected, and the runner stops. Startup syncs the directory before loading state;
-a supervisor restart therefore proceeds only once that durability operation succeeds. Alert on
-`state_persist_durability_uncertain` and preserve both the log and state file for investigation.
+state session is rejected, and the runner stops. When the configured state directory is absent,
+startup creates one missing component at a time and synchronizes its containing directory before
+descending into it. Startup then syncs the final directory before loading state; a supervisor
+restart therefore proceeds only once every required namespace and directory durability operation
+succeeds. Alert on `state_persist_durability_uncertain` and preserve both the log and state file for
+investigation.
 
 The autonomous runner writes sensitive files below `<state-file>.artifacts/`. Before decoding a
 fulfilled response, it atomically saves the bounded bytes at a path containing both the swap ID and

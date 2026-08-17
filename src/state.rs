@@ -7,7 +7,9 @@
 //! the lost transaction. Persistence failures are classified around the atomic
 //! rename commit point: only pre-rename failures roll memory back, while an
 //! exhausted post-rename directory-sync failure retains the new snapshot and
-//! poisons all further access until process restart.
+//! poisons all further access until process restart. Missing state-directory
+//! components are created one at a time and each containing directory is
+//! synced before startup may descend into the new child.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -1516,7 +1518,7 @@ impl StateStore {
     pub fn open(path: &Path, domain: &StateDomain) -> Result<Self> {
         let started = Instant::now();
         let parent = parent_directory(path);
-        prepare_state_directory(parent)?;
+        prepare_state_directory_with(parent, &OperatingSystemStatePersistence)?;
         ensure_not_symlink(path)?;
         let directory = open_state_directory(parent)?;
         sync_state_directory_with_retry(&OperatingSystemStatePersistence, &directory, parent)
@@ -1924,9 +1926,78 @@ fn sync_state_directory_with_retry<P: StatePersistence>(
     Err(last_error.expect("at least one state-directory sync attempt is configured"))
 }
 
-fn prepare_state_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)
-        .with_context(|| format!("creating state directory {}", path.display()))?;
+fn prepare_state_directory_with<P: StatePersistence>(path: &Path, persistence: &P) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(_) => {
+                let metadata = fs::metadata(&current).with_context(|| {
+                    format!("reading state directory ancestor {}", current.display())
+                })?;
+                ensure!(
+                    metadata.is_dir(),
+                    "state directory ancestor is not a directory: {}",
+                    current.display()
+                );
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                let parent = parent_directory(&current);
+                ensure!(
+                    parent != current,
+                    "state directory has no existing filesystem ancestor: {}",
+                    path.display()
+                );
+                current = parent.to_path_buf();
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("inspecting state directory ancestor {}", current.display())
+                });
+            }
+        }
+    }
+
+    for directory_path in missing.into_iter().rev() {
+        let containing_path = parent_directory(&directory_path);
+        // Acquire the containing-directory handle before creating the child.
+        // Once mkdir succeeds, no path lookup is needed to make that new
+        // namespace entry durable.
+        let containing_directory = open_state_directory(containing_path)?;
+        match fs::create_dir(&directory_path) {
+            Ok(()) => {}
+            // The one-process deployment rule excludes an ordinary race, but
+            // a lexical path containing `..` can become reachable while its
+            // missing ancestor is created. Validate and sync it identically.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("creating state directory {}", directory_path.display())
+                });
+            }
+        }
+        validate_state_directory(&directory_path)?;
+        sync_state_directory_with_retry(persistence, &containing_directory, containing_path)
+            .with_context(|| {
+                format!(
+                    "making newly created state directory durable: {}",
+                    directory_path.display()
+                )
+            })?;
+        tracing::info!(
+            event = "state_directory_created",
+            state.directory = %directory_path.display(),
+            state.containing_directory = %containing_path.display(),
+            "created state directory and synchronized its containing directory"
+        );
+    }
+
+    validate_state_directory(path)
+}
+
+fn validate_state_directory(path: &Path) -> Result<()> {
     let link_metadata = fs::symlink_metadata(path)
         .with_context(|| format!("reading state directory link metadata {}", path.display()))?;
     ensure!(
@@ -2041,6 +2112,7 @@ mod tests {
         BondLoss, BondLossReason, MAX_STATE_FILE_BYTES, PaymentPhase, ProofRequestCandidate,
         ProofSubmissionAttempt, ProofSubmissionStatus, STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage,
         SharedStagePending, SolverState, StatePersistence, SwapRecord, parent_directory,
+        prepare_state_directory_with,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -2050,7 +2122,12 @@ mod tests {
         rpc::types::AccessList,
         signers::{SignerSync as _, local::PrivateKeySigner},
     };
-    use std::{cell::Cell, fs, os::unix::fs::PermissionsExt as _, path::Path};
+    use std::{
+        cell::{Cell, RefCell},
+        fs,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        path::Path,
+    };
 
     const CONTRACT: &str = "0x1111111111111111111111111111111111111111";
     const SWAP: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2140,6 +2217,21 @@ mod tests {
                     "injected post-replacement directory sync failure",
                 ));
             }
+            directory.sync_all()
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingStatePersistence {
+        synced_directories: RefCell<Vec<(u64, u64)>>,
+    }
+
+    impl StatePersistence for RecordingStatePersistence {
+        fn sync_directory(&self, directory: &fs::File) -> std::io::Result<()> {
+            let metadata = directory.metadata()?;
+            self.synced_directories
+                .borrow_mut()
+                .push((metadata.dev(), metadata.ino()));
             directory.sync_all()
         }
     }
@@ -2437,6 +2529,69 @@ mod tests {
         record.sdk_proof_path = Some("swap.proof".into());
         record.evm_proof_path = Some("swap.evm-proof.hex".into());
         record.validate().unwrap();
+    }
+
+    #[test]
+    fn missing_state_directory_components_sync_each_containing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = first.join("second");
+        let state_directory = second.join("state");
+        let persistence = RecordingStatePersistence::default();
+
+        prepare_state_directory_with(&state_directory, &persistence).unwrap();
+
+        let identity = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        assert_eq!(
+            *persistence.synced_directories.borrow(),
+            vec![identity(root.path()), identity(&first), identity(&second)]
+        );
+        assert!(state_directory.is_dir());
+
+        let existing = RecordingStatePersistence::default();
+        prepare_state_directory_with(&state_directory, &existing).unwrap();
+        assert!(existing.synced_directories.borrow().is_empty());
+    }
+
+    #[test]
+    fn state_directory_creation_stops_before_descending_when_parent_sync_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let state_directory = first.join("state");
+        let persistence =
+            FaultingStatePersistence::fail_directory_syncs(STATE_DIRECTORY_SYNC_ATTEMPTS);
+
+        let error = prepare_state_directory_with(&state_directory, &persistence).unwrap_err();
+
+        assert!(format!("{error:#}").contains("injected post-replacement directory sync failure"));
+        assert_eq!(
+            persistence.directory_sync_attempts.get(),
+            STATE_DIRECTORY_SYNC_ATTEMPTS
+        );
+        assert!(first.is_dir());
+        assert!(!state_directory.exists());
+    }
+
+    #[test]
+    fn state_store_open_creates_and_uses_a_missing_nested_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join("missing")
+            .join("nested")
+            .join("solver.json");
+
+        let repository = super::StateStore::open(&path, &domain()).unwrap();
+        let mut session = repository.session().unwrap();
+        session.save().unwrap();
+
+        assert!(path.is_file());
+        let saved = read_state(&path);
+        saved.validate(&domain()).unwrap();
+        assert!(saved.swaps.is_empty());
     }
 
     #[test]

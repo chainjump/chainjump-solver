@@ -426,8 +426,11 @@ renaming, syncs the temporary file, atomically replaces the state path, and retr
 directory sync up to three times. A failure before replacement restores the prior in-memory
 snapshot. If every post-replacement directory sync fails, the process retains the new snapshot,
 poisons the shared state store, and stops rather than allowing stale memory to overwrite the new
-path. Startup also syncs the parent directory before accepting a snapshot, so a persistent storage
-fault prevents automatic recovery from proceeding.
+path. If the state directory is absent, startup creates each missing component separately and syncs
+its containing directory before creating the next component. It then syncs the final state
+directory before accepting a snapshot. Thus both a newly created directory's namespace entry and
+later state-file replacements must be durable; a persistent storage fault prevents automatic
+recovery from proceeding.
 
 Witness and proof artifacts are first written and synced at exact `.partial` paths, then atomically
 replace the final path followed by a parent-directory sync. Each bounded SP1 response is likewise

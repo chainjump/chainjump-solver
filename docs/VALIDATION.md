@@ -141,14 +141,28 @@ On 2026-08-17, JSON-RPC `eth_call` errors were split from generic provider failu
 code/message/data payload now remains structured through the call boundary. Reviewed contract
 errors, standard Solidity reverts/panics, and provider-reported execution reverts are completed
 semantic observations and cannot fall back to an older provider head. Recognized rate/capacity,
-transport, HTTP, and malformed-response failures retain ordinary fresh-provider failover; any other
-ambiguous JSON-RPC call error may restart the whole operation only through another endpoint at the
-original EIP-1898 block hash. Regressions reproduce a fresher `SwapNotFound`, a rejected bid
+transport, HTTP, and malformed-response failures were initially left on ordinary provider failover;
+the subsequent change below pins that path as well. Any other ambiguous JSON-RPC call error may
+restart the whole operation only through another endpoint at the original EIP-1898 block hash.
+Regressions reproduce a fresher `SwapNotFound`, a rejected bid
 simulation, and same-block disambiguation through a provider whose earlier tip was lower. The locked
 core package passed 192 library plus two integration tests; the SP1 package passed 27 library and
 four binary/integration tests; the serial workspace matrix passed all 225 tests. Locked all-target
 workspace check and clippy with warnings denied, formatting, `git diff --check`, the example
 `check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
+
+Later on 2026-08-17, all read-operation failover—not only ambiguous `eth_call` failover—was pinned
+to the first/freshest provider's selected block. Before a fallback may restart an operation, an
+exact-height lookup must reproduce that block's number, hash, timestamp, and base fee; state reads
+then retain its EIP-1898 hash. A fallback which is still behind, has a different canonical block, or
+cannot answer fails closed instead of moving the read backward. Transport/capacity and ambiguous
+JSON-RPC errors now share this single retry path, while semantic reverts still stop immediately.
+Regressions cover successful whole-operation restart at the selected block and rejection of a stale
+provider after a fresher live-state read fails. The locked core package passed 193 library plus two
+integration tests; the SP1 package passed 27 library and four binary/integration tests; the serial
+workspace matrix passed all 226 tests. Locked all-target workspace check and clippy with warnings
+denied, formatting, `git diff --check`, the example `check-config`, `forge fmt --check`, `forge lint`,
+and all seven Foundry tests passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

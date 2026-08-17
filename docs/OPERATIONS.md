@@ -9,8 +9,9 @@
 3. Reproduce or checksum the reviewed guest artifact.
 4. Confirm the configured primary and secondary Ethereum providers are independently operated. The
    solver assumes they are honest but allows either to lag or fail. Each read operation selects one
-   fresh, time-valid, chain/runtime-attested EIP-1898 provider; endpoint failures restart on the next
-   provider, while EVM reverts stop and ambiguous `eth_call` errors retain the original block hash.
+   fresh, time-valid, chain/runtime-attested EIP-1898 provider. Any fallback must reproduce the
+   originally selected canonical block and restart at that exact hash; inability to serve it and EVM
+   reverts fail closed.
    Before new exposure, responsive endpoints also pass the configured skew and same-height-hash
    circuit breaker. That admission gate never strands an existing commitment.
    Provider hostnames must be distinct and every non-loopback RPC URL must use HTTPS. Separately
@@ -167,14 +168,17 @@ configured endpoints concurrently, rejects endpoints which fail, are on the wron
 lack EIP-1898, have a host-time-stale/future head, and orders the remainder by block freshness. It
 then runs the entire operation through one provider. Applicable state methods use the selected
 head's `{blockHash, requireCanonical: true}` selector. A transport, HTTP, malformed-response, or
-recognized endpoint-capacity failure discards partial results and restarts the complete operation on
-the next provider's freshly probed head. An `eth_call` execution revert is instead completed EVM
+recognized endpoint-capacity failure discards partial results. Before a fallback can restart the
+complete operation, it must return the originally selected block at its canonical height with the
+same number, hash, timestamp, and base fee. All applicable state calls then retain the original
+EIP-1898 hash; a lagging provider does not move the operation backward, and failure by every
+fallback to serve that block fails closed. An `eth_call` execution revert is instead completed EVM
 state. The solver decodes reviewed contract errors (including `SwapNotFound`), standard Solidity
 reverts/panics, and provider-reported execution reverts, preserves the full RPC payload, and returns
-the error without stale-head failover. If a structured `eth_call` error is ambiguous, the complete
-operation may restart through another endpoint only with the original exact block hash. A completed
-response which disproves a durable anchor or expected live state likewise fails closed. No workflow
-code holds a provider cohort and no successful responses are voted across endpoints.
+the error without failover. A structured but ambiguous `eth_call` error uses the same pinned retry
+path as other retryable provider failures. A completed response which disproves a durable anchor or
+expected live state likewise fails closed. No workflow code holds a provider cohort and no
+successful responses are voted across endpoints.
 
 Transient new exposure adds one admission circuit breaker: responsive providers may not exceed
 `ethereum.maximum_provider_block_skew` or report different hashes at the same height. An

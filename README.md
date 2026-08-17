@@ -21,8 +21,8 @@ The solver is fail-closed around money-moving actions:
 
 - a signed EVM transaction is stored before it is broadcast, so retries resend the same bytes;
 - every Ethereum read operation uses one freshly selected provider and pins applicable state reads
-  to one canonical block hash with EIP-1898; endpoint failures restart on another provider, while
-  EVM reverts never fall back to older state and ambiguous `eth_call` errors retain the same hash;
+  to one canonical block hash with EIP-1898; every failover retains that same hash, while EVM
+  reverts and providers unable to serve the selected block fail closed;
 - the complete unrelayed Monero payment and its exact input key images are durable before wallet
   freezes and before an EVM bid; interrupted pre-bid reservation is discarded safely, while every
   exact signed proof request is persisted before invocation and no swap may exceed three paid
@@ -285,13 +285,16 @@ rejects wrong-chain/runtime, EIP-1898-incompatible, stale, future-dated, and fai
 orders the rest by freshest block. The operation uses one provider only. `eth_call`, balance, code,
 and confirmed-nonce reads use `{blockHash, requireCanonical: true}` for that exact head. If a
 transport, HTTP, malformed-response, or recognized endpoint-capacity failure occurs midway, all
-partial results are discarded and the complete read-only operation restarts on the next provider's
-freshly probed head. An `eth_call` execution revert is a completed state observation: decoded
+partial results are discarded. A fallback must first return the originally selected block at its
+canonical height with the exact number, hash, timestamp, and base fee; the complete operation then
+restarts with the original clock and EIP-1898 block hash. It never moves to the fallback's older
+head, and fails closed if no endpoint can serve the selected block. An `eth_call` execution revert
+is a completed state observation: decoded
 contract errors (including `SwapNotFound`), standard Solidity reverts/panics, and provider-reported
 execution reverts stop immediately and are never retried against an older view. A structured but
-otherwise ambiguous `eth_call` error may restart through another endpoint only at the original exact
-block hash. Completed anchor/state invariant failures likewise stop immediately. No cross-provider
-response quorum or cohort is maintained.
+otherwise ambiguous `eth_call` error uses the same exact-block failover path. Completed anchor/state
+invariant failures likewise stop immediately. No cross-provider response quorum or cohort is
+maintained.
 
 Receipt and log methods are handled explicitly because they do not accept ordinary EIP-1898 state
 selectors. A null receipt is non-authoritative, so every healthy provider may be checked; the first

@@ -64,13 +64,15 @@ file = "state/solver.log"
 # operation are pinned to the selected provider's exact latest block hash with
 # EIP-1898 requireCanonical=true. A transport, HTTP, malformed-response, or
 # recognized endpoint-capacity failure discards every partial result and
-# restarts the operation on the next-freshest healthy provider. An eth_call EVM
-# revert (including SwapNotFound) is completed state, so it stops immediately
-# instead of falling back to an older head. An ambiguous eth_call JSON-RPC error
-# may be retried through another endpoint only with the original exact block
-# hash. Completed anchor/state mismatches also stop immediately. This URL also
-# receives every persisted signed raw transaction. A remote URL must use HTTPS,
-# and the operator must verify
+# may restart through another provider only after that provider returns the
+# originally selected block at its canonical height with identical hash,
+# timestamp, and base fee. Every retry retains that exact EIP-1898 block hash;
+# if no provider can serve it, the operation fails closed instead of moving to
+# an older head. An eth_call EVM revert (including SwapNotFound) is completed
+# state and stops immediately. Ambiguous eth_call errors use the same pinned
+# retry path. Completed anchor/state mismatches also stop immediately. This URL
+# also receives every persisted signed raw transaction. A remote URL must use
+# HTTPS, and the operator must verify
 # private, MEV-protected
 # eth_sendRawTransaction submission with no public-mempool fallback, including
 # exact-byte retries.

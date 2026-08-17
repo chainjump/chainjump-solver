@@ -2,6 +2,8 @@
 //! transaction broadcast.
 
 use std::{
+    collections::VecDeque,
+    fmt,
     future::Future,
     str::FromStr as _,
     sync::Arc,
@@ -18,7 +20,7 @@ use alloy::{
     rpc::types::AccessList,
     signers::{SignerSync as _, local::PrivateKeySigner},
     sol,
-    sol_types::SolCall as _,
+    sol_types::{SolCall as _, SolError as _, SolInterface as _},
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -63,6 +65,27 @@ sol! {
         function MAX_SETTLEMENT_WINDOW_SECONDS() external view returns (uint32 seconds_);
         function SP1_VERIFIER_SELECTOR() external view returns (bytes4 selector);
         function MIN_GAS_BEFORE_REFUND() external view returns (uint256 minimumGas);
+
+        error Reentrancy();
+        error InvalidVerifier();
+        error InvalidProgramVKey();
+        error InvalidDeploymentParameters();
+        error InvalidRecipientLength();
+        error ZeroPrincipal();
+        error ZeroIntentField();
+        error InvalidSettlementWindow();
+        error SwapNotFound();
+        error AuctionClosed();
+        error AuctionNotEnded();
+        error BidTooLow();
+        error IncorrectBond(uint256 expected, uint256 actual);
+        error InsufficientGasForRefund(uint256 available, uint256 required);
+        error NoWinningSolver();
+        error SettlementDeadlineReached();
+        error SettlementDeadlineNotReached();
+        error TransactionAlreadyUsed();
+        error ProofVerificationFailed();
+        error EthTransferFailed(address recipient, uint256 amount);
     }
 }
 
@@ -244,6 +267,17 @@ enum ReadOperationError {
     /// The provider completed the read and exposed a failed safety invariant.
     /// Retrying against an older provider could hide a real state change.
     Integrity(anyhow::Error),
+    /// `eth_call` completed with a recognized EVM execution revert. This is a
+    /// state observation, not endpoint failure, and must never be retried at
+    /// another provider's older head.
+    Semantic(anyhow::Error),
+    /// The endpoint returned an ambiguous JSON-RPC error for `eth_call`.
+    /// Another provider may retry the whole operation, but only with the same
+    /// exact block selector rather than that provider's own head.
+    SameBlock {
+        error: anyhow::Error,
+        block_hash: B256,
+    },
 }
 
 type ReadAttempt<T> = std::result::Result<T, ReadOperationError>;
@@ -261,6 +295,21 @@ impl<T> ProviderResult<T> for Result<T> {
 impl From<anyhow::Error> for ReadOperationError {
     fn from(error: anyhow::Error) -> Self {
         Self::Provider(error)
+    }
+}
+
+impl ReadOperationError {
+    fn context(self, message: impl Into<String>) -> Self {
+        let message = message.into();
+        match self {
+            Self::Provider(error) => Self::Provider(error.context(message)),
+            Self::Integrity(error) => Self::Integrity(error.context(message)),
+            Self::Semantic(error) => Self::Semantic(error.context(message)),
+            Self::SameBlock { error, block_hash } => Self::SameBlock {
+                error: error.context(message),
+                block_hash,
+            },
+        }
     }
 }
 
@@ -466,14 +515,13 @@ impl EthereumRpc {
                 rpc.error_data = diagnostic_data.as_deref().map(crate::logging::redact_text),
                 "Ethereum RPC returned a JSON-RPC error"
             );
-            if let Some(data) = diagnostic_data {
-                bail!(
-                    "Ethereum {method} error {}: {}; data: {data}",
-                    error.code,
-                    error.message
-                );
+            return Err(EthereumJsonRpcError {
+                method: method.to_owned(),
+                code: error.code,
+                message: error.message,
+                data: error.data,
             }
-            bail!("Ethereum {method} error {}: {}", error.code, error.message);
+            .into());
         }
         let result = envelope
             .result
@@ -580,8 +628,9 @@ impl ChainjumpContract {
 
     /// Probe every endpoint independently, require chain/runtime/EIP-1898
     /// attestation, and return candidates freshest first. A logical operation
-    /// uses one candidate only. If it fails, the operation discards partial
-    /// results and starts over on the next candidate.
+    /// uses one candidate only. Endpoint failure discards partial results and
+    /// starts over on the next candidate; semantic and same-block-only call
+    /// errors are classified separately by `execute_read`.
     async fn read_candidates(&self) -> Result<Vec<EthereumReadOperation>> {
         let started = Instant::now();
         let host_timestamp = SystemTime::now()
@@ -686,19 +735,28 @@ impl ChainjumpContract {
     {
         let candidates = self.read_candidates().await?;
         let mut failures = Vec::new();
-        for (attempt, candidate) in candidates.into_iter().enumerate() {
+        let mut attempts = candidates
+            .iter()
+            .cloned()
+            .map(|candidate| (candidate, false))
+            .collect::<VecDeque<_>>();
+        let mut attempt = 0_usize;
+        while let Some((candidate, pinned_retry)) = attempts.pop_front() {
+            attempt += 1;
             let index = candidate.rpc.index;
             let host = candidate.rpc.url.host_str().unwrap_or("unknown").to_owned();
             let block_number = candidate.clock.number;
             let block_hash = candidate.clock.hash;
+            let selected_clock = candidate.clock.clone();
             tracing::debug!(
                 event = "ethereum_read_operation_started",
                 operation = name,
-                attempt = attempt + 1,
+                attempt,
                 provider.index = index,
                 provider.host = host,
                 block.number = block_number,
                 block.hash = %block_hash,
+                retry.same_block = pinned_retry,
                 "starting coherent exact-block read operation on one provider"
             );
             match operation(candidate).await {
@@ -706,11 +764,12 @@ impl ChainjumpContract {
                     tracing::debug!(
                         event = "ethereum_read_operation_completed",
                         operation = name,
-                        attempt = attempt + 1,
+                        attempt,
                         provider.index = index,
                         provider.host = host,
                         block.number = block_number,
                         block.hash = %block_hash,
+                        retry.same_block = pinned_retry,
                         "completed coherent exact-block read operation"
                     );
                     return Ok(value);
@@ -720,11 +779,12 @@ impl ChainjumpContract {
                     tracing::warn!(
                         event = "ethereum_read_operation_failed_over",
                         operation = name,
-                        attempt = attempt + 1,
+                        attempt,
                         provider.index = index,
                         provider.host = host,
                         block.number = block_number,
                         block.hash = %block_hash,
+                        retry.same_block = pinned_retry,
                         error = rendered,
                         "discarding the failed operation and retrying it from the beginning on another provider"
                     );
@@ -735,15 +795,69 @@ impl ChainjumpContract {
                     tracing::warn!(
                         event = "ethereum_read_operation_integrity_failed",
                         operation = name,
-                        attempt = attempt + 1,
+                        attempt,
                         provider.index = index,
                         provider.host = host,
                         block.number = block_number,
                         block.hash = %block_hash,
+                        retry.same_block = pinned_retry,
                         error = rendered,
                         "freshest completed read exposed a safety invariant failure; refusing stale-provider failover"
                     );
                     return Err(error);
+                }
+                Err(ReadOperationError::Semantic(error)) => {
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_read_operation_semantic_revert",
+                        operation = name,
+                        attempt,
+                        provider.index = index,
+                        provider.host = host,
+                        block.number = block_number,
+                        block.hash = %block_hash,
+                        retry.same_block = pinned_retry,
+                        error = rendered,
+                        "eth_call completed with an EVM revert; refusing stale-provider failover"
+                    );
+                    return Err(error);
+                }
+                Err(ReadOperationError::SameBlock {
+                    error,
+                    block_hash: failed_block_hash,
+                }) => {
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_read_operation_same_block_failed_over",
+                        operation = name,
+                        attempt,
+                        provider.index = index,
+                        provider.host = host,
+                        block.number = block_number,
+                        block.hash = %block_hash,
+                        eth_call.block_hash = %failed_block_hash,
+                        retry.same_block = pinned_retry,
+                        error = rendered,
+                        "ambiguous eth_call failure permits only an exact-same-block retry"
+                    );
+                    failures.push(format!(
+                        "provider {index} at exact block {failed_block_hash}: {error:#}"
+                    ));
+                    if !pinned_retry {
+                        attempts = candidates
+                            .iter()
+                            .filter(|fallback| fallback.rpc.index != index)
+                            .map(|fallback| {
+                                (
+                                    EthereumReadOperation {
+                                        rpc: fallback.rpc.clone(),
+                                        clock: selected_clock.clone(),
+                                    },
+                                    true,
+                                )
+                            })
+                            .collect();
+                    }
                 }
             }
         }
@@ -1025,10 +1139,7 @@ impl ChainjumpContract {
         let address = self.address;
         let snapshot = self
             .execute_read("live swap snapshot", move |operation| async move {
-                let live = operation
-                    .live_swap(address, swap_id)
-                    .await
-                    .provider_failure()?;
+                let live = operation.live_swap(address, swap_id).await?;
                 Ok(LiveSwapSnapshot {
                     live,
                     clock: operation.clock,
@@ -1426,10 +1537,7 @@ impl ChainjumpContract {
         let address = self.address;
         let used = self
             .execute_read("settlement txid usage", move |operation| async move {
-                operation
-                    .transaction_used(address, txid, block_hash)
-                    .await
-                    .provider_failure()
+                operation.transaction_used(address, txid, block_hash).await
             })
             .await?;
         tracing::debug!(
@@ -1548,7 +1656,9 @@ impl ChainjumpContract {
                             None,
                         )
                         .await
-                        .context("pre-broadcast eth_call simulation failed")?;
+                        .map_err(|error| {
+                            error.context("pre-broadcast eth_call simulation failed")
+                        })?;
                     let provider_nonce = if local_next_nonce.is_none() {
                         let nonce: String = operation
                             .rpc
@@ -1943,7 +2053,7 @@ impl EthereumReadOperation {
         value: Option<U256>,
         gas_limit: Option<u64>,
         block_hash: Option<B256>,
-    ) -> Result<Vec<u8>> {
+    ) -> ReadAttempt<Vec<u8>> {
         let mut transaction = serde_json::Map::new();
         transaction.insert("to".into(), json!(format!("{contract:#x}")));
         transaction.insert("data".into(), json!(format!("0x{}", hex::encode(calldata))));
@@ -1956,15 +2066,17 @@ impl EthereumReadOperation {
         if let Some(gas_limit) = gas_limit {
             transaction.insert("gas".into(), json!(format!("0x{gas_limit:x}")));
         }
-        let block = canonical_block(block_hash.unwrap_or(self.clock.hash));
+        let block_hash = block_hash.unwrap_or(self.clock.hash);
+        let block = canonical_block(block_hash);
         let output: String = self
             .rpc
             .request("eth_call", json!([Value::Object(transaction), block]))
-            .await?;
-        decode_data(&output)
+            .await
+            .map_err(|error| classify_eth_call_error(error, block_hash))?;
+        decode_data(&output).provider_failure()
     }
 
-    async fn live_swap(&self, contract: Address, swap_id: [u8; 32]) -> Result<LiveSwap> {
+    async fn live_swap(&self, contract: Address, swap_id: [u8; 32]) -> ReadAttempt<LiveSwap> {
         let output = self
             .call_at(
                 contract,
@@ -1978,7 +2090,7 @@ impl EthereumReadOperation {
                 None,
             )
             .await?;
-        decode_live_swap(&output)
+        decode_live_swap(&output).provider_failure()
     }
 
     async fn transaction_used(
@@ -1986,7 +2098,7 @@ impl EthereumReadOperation {
         contract: Address,
         txid: [u8; 32],
         block_hash: Option<B256>,
-    ) -> Result<bool> {
+    ) -> ReadAttempt<bool> {
         let output = self
             .call_at(
                 contract,
@@ -2002,6 +2114,7 @@ impl EthereumReadOperation {
             .await?;
         IEthXmrIntentSwap::usedTxidCall::abi_decode_returns(&output)
             .context("decoding usedTxid result")
+            .provider_failure()
     }
 }
 
@@ -2012,18 +2125,103 @@ fn canonical_block(block_hash: B256) -> Value {
     })
 }
 
+fn classify_eth_call_error(error: anyhow::Error, block_hash: B256) -> ReadOperationError {
+    let Some(rpc_error) = error.downcast_ref::<EthereumJsonRpcError>() else {
+        // Transport, HTTP, timeout, malformed-envelope, and decoding failures
+        // are endpoint failures. A new operation may safely select a newly
+        // probed provider head because no EVM result was obtained.
+        return ReadOperationError::Provider(error);
+    };
+
+    let decoded_revert = rpc_error.data.as_ref().and_then(decode_evm_revert_data);
+    if let Some(reason) = decoded_revert.or_else(|| {
+        rpc_error
+            .message
+            .to_ascii_lowercase()
+            .contains("revert")
+            .then(|| format!("provider-reported execution revert: {}", rpc_error.message))
+    }) {
+        return ReadOperationError::Semantic(error.context(format!(
+            "eth_call reverted at canonical block {block_hash}: {reason}"
+        )));
+    }
+
+    if rpc_error.is_retryable_endpoint_failure() {
+        return ReadOperationError::Provider(error.context(
+            "Ethereum RPC reported an endpoint rate or capacity failure during eth_call",
+        ));
+    }
+
+    // A structured JSON-RPC error proves that the endpoint handled the
+    // request, but absent recognizable revert semantics it does not prove
+    // either endpoint failure or contract state. Keep the exact EIP-1898
+    // block fixed if another endpoint is asked to disambiguate it.
+    ReadOperationError::SameBlock {
+        error: error.context(format!(
+            "ambiguous eth_call JSON-RPC failure at canonical block {block_hash}"
+        )),
+        block_hash,
+    }
+}
+
+fn decode_evm_revert_data(data: &Value) -> Option<String> {
+    // Provider error-data shapes are not standardized. Traverse objects and
+    // arrays iteratively so nested `originalError.data` forms are supported
+    // without recursion proportional to a provider-controlled response.
+    let mut pending = vec![data];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(value) => {
+                let Some(encoded) = value.strip_prefix("0x") else {
+                    continue;
+                };
+                if encoded.len() < 8 || encoded.len() % 2 != 0 {
+                    continue;
+                }
+                let Ok(bytes) = hex::decode(encoded) else {
+                    continue;
+                };
+                if let Some(reason) = describe_evm_revert(&bytes) {
+                    return Some(reason);
+                }
+            }
+            Value::Array(values) => pending.extend(values),
+            Value::Object(values) => pending.extend(values.values()),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    None
+}
+
+fn describe_evm_revert(data: &[u8]) -> Option<String> {
+    if let Ok(error) = IEthXmrIntentSwap::IEthXmrIntentSwapErrors::abi_decode_validate(data) {
+        let signature =
+            IEthXmrIntentSwap::IEthXmrIntentSwapErrors::signature_by_selector(error.selector())?;
+        return Some(format!("contract error {signature}"));
+    }
+    if let Ok(error) = alloy::sol_types::Revert::abi_decode_validate(data) {
+        return Some(error.to_string());
+    }
+    if let Ok(error) = alloy::sol_types::Panic::abi_decode_validate(data) {
+        return Some(error.to_string());
+    }
+    None
+}
+
 async fn decode_call_at<C>(
     operation: &EthereumReadOperation,
     contract: Address,
     call: C,
-) -> Result<C::Return>
+) -> ReadAttempt<C::Return>
 where
     C: alloy::sol_types::SolCall,
 {
     let output = operation
         .call_at(contract, call.abi_encode(), None, None, None, None)
         .await?;
-    C::abi_decode_returns(&output).context("decoding immutable getter")
+    C::abi_decode_returns(&output)
+        .context("decoding immutable getter")
+        .provider_failure()
 }
 
 fn decode_live_swap(output: &[u8]) -> Result<LiveSwap> {
@@ -2140,12 +2338,57 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RpcError {
     code: i64,
     message: String,
     #[serde(default)]
     data: Option<Value>,
+}
+
+/// Owned JSON-RPC error payload retained through `anyhow` contexts so the
+/// `eth_call` boundary can distinguish EVM execution from endpoint failure.
+#[derive(Debug)]
+struct EthereumJsonRpcError {
+    method: String,
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl fmt::Display for EthereumJsonRpcError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Ethereum {} error {}: {}",
+            self.method, self.code, self.message
+        )?;
+        if let Some(data) = &self.data {
+            write!(formatter, "; data: {data}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for EthereumJsonRpcError {}
+
+impl EthereumJsonRpcError {
+    fn is_retryable_endpoint_failure(&self) -> bool {
+        let message = self.message.to_ascii_lowercase();
+        self.code == 429
+            || self.code == -32_005
+            || (self.code == -32_016 && message.contains("rate limit"))
+            || (self.code == -32_012 && message.contains("credits"))
+            || (self.code == -32_007 && message.contains("request limit reached"))
+            || self.code == 1008
+            || self.code == -32_055
+            || message.contains("rate limit")
+            || message.contains("rate exceeded")
+            || message.contains("too many requests")
+            || message.contains("credits limited")
+            || message.contains("request limit")
+            || message.contains("maximum number of concurrent requests")
+    }
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -3003,6 +3246,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn swap_not_found_revert_is_not_hidden_by_stale_provider_failover() {
+        let swap_id = [0x16; 32];
+        let fresh_hash = B256::repeat_byte(0xb3);
+        let stale_hash = B256::repeat_byte(0xb4);
+        let revert = IEthXmrIntentSwap::SwapNotFound {}.abi_encode();
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_call",
+                params: live_swap_expectation(swap_id, &sample_live_swap(), fresh_hash).params,
+                result: rpc_error_result(
+                    -32_000,
+                    "execution reverted",
+                    Some(json!({
+                        "originalError": {
+                            "data": format!("0x{}", hex::encode(revert))
+                        }
+                    })),
+                ),
+            },
+        ]);
+        // This provider is deliberately older. A semantic revert from the
+        // fresher state must not turn into an operation against this head.
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(100, stale_hash),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+
+        let error = contract.live_swap_snapshot(swap_id).await.unwrap_err();
+
+        assert!(error.to_string().contains("contract error SwapNotFound()"));
+        assert!(
+            !error
+                .to_string()
+                .contains("every eligible Ethereum provider")
+        );
+        assert!(error.downcast_ref::<EthereumJsonRpcError>().is_some());
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_eth_call_retries_only_at_the_same_block_hash() {
+        let swap_id = [0x17; 32];
+        let fresh_hash = B256::repeat_byte(0xb5);
+        let stale_hash = B256::repeat_byte(0xb6);
+        let expected = sample_live_swap();
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_call",
+                params: live_swap_expectation(swap_id, &expected, fresh_hash).params,
+                result: rpc_error_result(
+                    -32_603,
+                    "upstream temporarily unavailable",
+                    Some(json!({"detail": "request outcome is ambiguous"})),
+                ),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(100, stale_hash),
+            },
+            // The endpoint may advance after its probe, but the retry remains
+            // pinned to the first operation's block instead of using stale_hash.
+            live_swap_expectation(swap_id, &expected, fresh_hash),
+        ]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+
+        let snapshot = contract.live_swap_snapshot(swap_id).await.unwrap();
+
+        assert_eq!(snapshot.live, expected);
+        assert_eq!(snapshot.clock.number, 101);
+        assert_eq!(snapshot.clock.hash, fresh_hash);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn transaction_simulation_revert_is_not_retried_at_an_older_head() {
+        let fresh_hash = B256::repeat_byte(0xb7);
+        let stale_hash = B256::repeat_byte(0xb8);
+        let signer = Address::repeat_byte(0x77);
+        let contract_address = Address::repeat_byte(0x88);
+        let calldata = IEthXmrIntentSwap::placeBidCall {
+            swapId: B256::repeat_byte(0x18),
+            bidXmrAmount: 42,
+        }
+        .abi_encode();
+        let revert = IEthXmrIntentSwap::AuctionClosed {}.abi_encode();
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_call",
+                params: json!([{
+                    "to": format!("{contract_address:#x}"),
+                    "data": format!("0x{}", hex::encode(&calldata)),
+                    "from": format!("{signer:#x}"),
+                    "value": "0x1",
+                    "gas": "0x493e0"
+                }, canonical_block(fresh_hash)]),
+                result: rpc_error_result(
+                    -32_000,
+                    "execution reverted",
+                    Some(json!(format!("0x{}", hex::encode(revert)))),
+                ),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(100, stale_hash),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        let operation_calldata = calldata.clone();
+
+        let error = contract
+            .execute_read("test transaction simulation", move |operation| {
+                let calldata = operation_calldata.clone();
+                async move {
+                    operation
+                        .call_at(
+                            contract_address,
+                            calldata,
+                            Some(signer),
+                            Some(U256::from(1)),
+                            Some(300_000),
+                            None,
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("contract error AuctionClosed()"));
+        assert!(
+            !error
+                .to_string()
+                .contains("every eligible Ethereum provider")
+        );
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn new_exposure_rejects_same_height_hash_conflict() {
         let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
             method: "eth_getBlockByNumber",
@@ -3630,6 +4036,10 @@ mod tests {
             .await
             .unwrap_err();
         let diagnostic = format!("{error:#}");
+        let rpc_error = error.downcast_ref::<EthereumJsonRpcError>().unwrap();
+        assert_eq!(rpc_error.method, "eth_call");
+        assert_eq!(rpc_error.code, -32_000);
+        assert_eq!(rpc_error.data, Some(json!({"revert_data": "0xdeadbeef"})));
         assert!(diagnostic.contains("Ethereum eth_call error -32000"));
         assert!(diagnostic.contains("execution reverted: settlement deadline passed"));
         assert!(diagnostic.contains("\"revert_data\":\"0xdeadbeef\""));
@@ -3659,6 +4069,16 @@ mod tests {
         method: &'static str,
         params: Value,
         result: Value,
+    }
+
+    fn rpc_error_result(code: i64, message: &str, data: Option<Value>) -> Value {
+        json!({
+            "__chainjump_test_rpc_error": {
+                "code": code,
+                "message": message,
+                "data": data
+            }
+        })
     }
 
     fn rpc_block(number: u64, hash: B256) -> Value {
@@ -3788,11 +4208,19 @@ mod tests {
                     );
                     expectation.result
                 };
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": request["id"],
-                    "result": result
-                })
+                let response = if let Some(error) = result.get("__chainjump_test_rpc_error") {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": error
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": result
+                    })
+                }
                 .to_string();
                 write!(
                     stream,

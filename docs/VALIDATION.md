@@ -121,8 +121,8 @@ On 2026-08-17, the Ethereum provider quorum/cohort implementation was replaced b
 exact-block operations under the documented honest-but-lagging provider assumption. Every operation
 concurrently probes configured endpoints, enforces configurable request and host-time head bounds,
 attests chain/runtime plus EIP-1898 support, and orders eligible endpoints by freshness. Applicable
-state reads use `{blockHash, requireCanonical: true}`. A mid-operation failure discards partial
-results and restarts the complete read-only operation on the next endpoint. New exposure retains
+state reads use `{blockHash, requireCanonical: true}`. A transport or endpoint failure discards
+partial results and restarts the complete read-only operation on the next endpoint. New exposure retains
 only a responsive-provider skew/same-height-hash circuit breaker; durable recovery never waits for
 agreement. Polling reselects each iteration, null receipts are non-authoritative, positive receipts
 bind the exact transaction and canonical block at depth, log scans recheck their end anchor, and raw
@@ -136,6 +136,19 @@ passed 189 library plus two integration tests; the SP1 package passed 27 library
 binary/integration tests; the serial workspace matrix passed all 222 tests. Locked workspace check,
 clippy with warnings denied, formatting, `git diff --check`, `forge fmt --check`, `forge lint`, and
 all seven Foundry tests passed without an Ethereum/Monero write or SP1 request.
+
+On 2026-08-17, JSON-RPC `eth_call` errors were split from generic provider failures. The complete
+code/message/data payload now remains structured through the call boundary. Reviewed contract
+errors, standard Solidity reverts/panics, and provider-reported execution reverts are completed
+semantic observations and cannot fall back to an older provider head. Recognized rate/capacity,
+transport, HTTP, and malformed-response failures retain ordinary fresh-provider failover; any other
+ambiguous JSON-RPC call error may restart the whole operation only through another endpoint at the
+original EIP-1898 block hash. Regressions reproduce a fresher `SwapNotFound`, a rejected bid
+simulation, and same-block disambiguation through a provider whose earlier tip was lower. The locked
+core package passed 192 library plus two integration tests; the SP1 package passed 27 library and
+four binary/integration tests; the serial workspace matrix passed all 225 tests. Locked all-target
+workspace check and clippy with warnings denied, formatting, `git diff --check`, the example
+`check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

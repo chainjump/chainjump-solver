@@ -44,8 +44,9 @@ Therefore the fresh-proof/measurement gate is open.
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.
 - After deployment, record the transaction/block, address, every immutable getter, runtime bytes,
   and runtime Keccak-256 from at least two trusted Ethereum providers.
-- Configure a distinct primary Ethereum RPC and at least one independent secondary, then prove that
-  divergent contract results, block hashes, and receipts fail closed within the allowed tip skew.
+- Configure a distinct primary Ethereum RPC and at least one independent secondary. Verify each
+  supports EIP-1898 block-hash selectors with `requireCanonical`, and rehearse admission rejection
+  for excessive responsive-tip skew or different same-height hashes.
 - Obtain and record an operator-reviewed guarantee that every configured primary and secondary
   protects both initial and repeated `eth_sendRawTransaction` submissions from the public mempool
   and from pre-inclusion disclosure outside its protected builder/validator delivery path. Do not
@@ -78,13 +79,13 @@ Therefore the fresh-proof/measurement gate is open.
   an admission-time height sanity signal plus stalled-transaction propagation; review the privacy
   disclosure for sending a stalled raw transaction to every relay. Rehearse that relay skew
   halts only new bids while committed swaps continue.
-- Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
+- Use redundant honest Ethereum providers, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request. Rehearse one provider
   passing the freshness probe and then failing an `eth_call`, log, or receipt request: committed work
-  must continue through an agreeing healthy response, while the same failure before new exposure,
-  zero committed successes, or conflicting successful responses must stop. Also let the selected
-  provider remain responsive at a fixed tip while an excluded provider advances; every committed
-  block and receipt poll must reselect the advancing provider without waiting for the action timeout.
+  must discard the partial operation and restart through the next healthy provider. Verify an
+  unsupported EIP-1898 endpoint, host-time-stale/future head, and zero healthy providers stop reads.
+  Also let the selected provider remain responsive at a fixed tip while another advances; every
+  block and receipt poll must select the advancing provider without waiting for the action timeout.
 - Configure `[logging]` at `debug`/JSON for the preliminary deployment. Verify process start/failure,
   panic backtrace, provider-selection, durable-state, ambiguity-marker, transaction, payment,
   proof-attempt, deadline, and terminal events reach the monitored collector. Confirm the direct
@@ -99,13 +100,13 @@ Therefore the fresh-proof/measurement gate is open.
   both modes in failure fixtures. Separately confirm that JSON-RPC error messages/data and complete
   accepted HTTP/malformed-response bodies are present in failure fixtures, including content beyond
   16 KiB; treat those server-controlled fields as capable of echoing sensitive request material.
-- Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
+- Record the deployment block and rehearse autonomous stable-range intent discovery. Verify the
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
   strict 10% component-price and provider-ratio TWAP boundaries, the exact 2% cross-provider ratio
   boundary, and the configured exact bid-price multiplier and fixed XMR subtraction.
 - Rehearse an intent observed in the current tip block, replace that block with a different intent
   at the same contract counter, and verify the solver never signs against the replacement. Confirm
-  it waits for provider-agreed height `N + 1`, checks the original hash at `N` and the complete live
+  one exact-block operation waits for height `N + 1`, checks the original hash at `N` and the complete live
   preparation snapshot, and persistently releases the speculative Monero reservation on mismatch.
   Confirm the stopped-service `bid` command rejects a fresh swap without discovery metadata.
 - Select `maximum_concurrent_swaps` from 1 through 16; the example uses 4. Fund account zero with

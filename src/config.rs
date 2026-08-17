@@ -114,19 +114,18 @@ const fn default_stderr_logging() -> bool {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EthereumConfig {
-    /// Primary endpoint. Fresh bids use the strict full-provider view; durable
-    /// swaps may select this or a secondary as part of the freshest cohort.
-    /// Signed transactions are always offered to every endpoint. The operating
-    /// model requires every one to be a private, MEV-protected submission
-    /// service with no public fallback.
+    /// Primary endpoint. Each coherent read operation selects this or a
+    /// secondary independently; signed transactions are always offered to all.
     pub rpc_url: Url,
-    /// Independent read endpoints which must agree before new exposure. A
-    /// durable swap uses the freshest reachable agreeing cohort after checking
-    /// every responsive lagging tip against all fresher providers. Every
-    /// endpoint still receives every raw transaction and must preserve the
-    /// same private submission guarantee as the primary.
+    /// Independent failover/read and raw-transaction submission endpoints.
     pub secondary_rpc_urls: Vec<Url>,
-    /// New-exposure tip-skew limit. It does not gate post-bid recovery.
+    /// Per-request network deadline for an Ethereum provider.
+    pub rpc_timeout_seconds: u64,
+    /// Reject a provider whose latest block is older than this host-time bound.
+    pub maximum_block_age_seconds: u64,
+    /// Reject a provider whose latest timestamp is too far ahead of host time.
+    pub maximum_block_future_seconds: u64,
+    /// Admission-only responsive-provider tip-skew limit.
     pub maximum_provider_block_skew: u64,
     pub contract_address: String,
     pub contract_code_keccak: String,
@@ -417,6 +416,14 @@ impl Config {
             std::iter::once(&self.ethereum.rpc_url).chain(self.ethereum.secondary_rpc_urls.iter()),
             "Ethereum RPC providers",
         )?;
+        ensure!(
+            self.ethereum.rpc_timeout_seconds != 0,
+            "Ethereum RPC timeout must be positive"
+        );
+        ensure!(
+            self.ethereum.maximum_block_age_seconds != 0,
+            "maximum Ethereum block age must be positive"
+        );
         ensure!(
             (1..=4).contains(&self.ethereum.maximum_provider_block_skew),
             "maximum Ethereum provider block skew must be within 1..=4"
@@ -1250,6 +1257,18 @@ mod tests {
         let mut config = valid_config();
         config.ethereum.maximum_provider_block_skew = 0;
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.rpc_timeout_seconds = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.maximum_block_age_seconds = 0;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.maximum_block_future_seconds = 0;
+        config.validate().unwrap();
     }
 
     #[test]

@@ -8,10 +8,10 @@
 2. Verify the sibling protocol revision and clean worktree.
 3. Reproduce or checksum the reviewed guest artifact.
 4. Confirm the configured primary and secondary Ethereum providers are independently operated. The
-   solver requires strict full-provider agreement before accepting new exposure. Once a bid is
-   durable, it uses the freshest reachable agreeing cohort so a lagging or unavailable endpoint
-   cannot strand an existing commitment. A selected endpoint's later per-method failure is likewise
-   omitted when at least one attested response remains; conflicting successful responses still stop.
+   solver assumes they are honest but allows either to lag or fail. Each read operation selects one
+   fresh, time-valid, chain/runtime-attested EIP-1898 provider; a failed operation restarts on the
+   next provider. Before new exposure, responsive endpoints also pass the configured skew and
+   same-height-hash circuit breaker. That admission gate never strands an existing commitment.
    Provider hostnames must be distinct and every non-loopback RPC URL must use HTTPS. Separately
    confirm that every provider offers private, MEV-protected
    `eth_sendRawTransaction` submission, including exact-byte retries, with no public-mempool fallback
@@ -161,31 +161,30 @@ that client before sleeping, so a swap waiting for a later Ethereum or Monero bl
 or a proof result does not retain a client lock. Separate Ethereum providers and Monero relay
 endpoints have separate locks.
 
-Ethereum has two deliberate read modes. Transient intent discovery, preflight, payment preparation,
-and the last checks before signing a new bid use every configured provider and enforce
-`ethereum.maximum_provider_block_skew`. A provider error, excessive skew, or critical-read
-disagreement stops new exposure. Starting at `bid_broadcast`, every durable phase obtains all
-reachable tips and selects the providers at the highest height. Providers tied at that height must
-report the same complete block. For every distinct lagging tip height, at least one fresher provider
-must return the lagging provider's previously observed exact block, and every successful anchor
-response must match it; otherwise the solver retries without advancing. An unreachable provider is
-omitted from this in-progress read view. If a selected endpoint later fails a particular RPC,
-recovery retains the nonempty successful subset and applies the same method-specific agreement and
-canonical checks to every retained response. A conflicting successful response still fails closed.
-Block-height and transaction-receipt waits rerun the all-configured-provider tip and common-anchor
-selection before every recovery poll; the cohort is not pinned for the duration of a runner action.
-Thus bid confirmation, auction-close/award anchoring, the first XMR relay decision, deadline
-and terminal-event anchoring, proof-context checks, settlement, receipt confirmation, and terminal
-nonce cleanup follow the freshest validated view. This deliberately favors recovery liveness under
-the operating assumption that lag or outage is more likely than a malicious provider.
+Ethereum uses one read strategy for every phase. Before each logical operation it probes all
+configured endpoints concurrently, rejects endpoints which fail, are on the wrong chain/runtime,
+lack EIP-1898, have a host-time-stale/future head, and orders the remainder by block freshness. It
+then runs the entire operation through one provider. Applicable state methods use the selected
+head's `{blockHash, requireCanonical: true}` selector. If any request fails midway, the solver
+discards the partial results and restarts the complete read-only operation on the next provider.
+A completed response which disproves a durable anchor or expected live state fails closed without
+falling back to an older view. No workflow code holds a provider cohort and no successful responses
+are voted across endpoints.
 
-The read selection never changes transaction identity or propagation. Bid and settlement bytes are
+Transient new exposure adds one admission circuit breaker: responsive providers may not exceed
+`ethereum.maximum_provider_block_skew` or report different hashes at the same height. An
+unresponsive provider is unavailable, not a dissenting vote. Post-bid work does not use this gate.
+Block-height and receipt waits probe all endpoints on every iteration, so a previously selected
+provider which stalls is replaced as soon as another advances. Receipts are special because the RPC
+has no EIP-1898 selector: null is non-authoritative, other healthy endpoints are tried, and a positive
+receipt must match the exact transaction and a canonical block at configured depth. Log scans use
+one provider and require their fixed end-block hash to remain unchanged around the request. An anchor
+confirmation poll checks required depth and anchor identity in one provider operation; the final
+live-state recheck before irreversible work requires the same depth again.
+
+Read selection never changes transaction identity or propagation. Bid and settlement bytes are
 signed and persisted before their first send, and every initial or recovery broadcast offers those
-same bytes to every configured provider, including endpoints currently excluded from reads. A
-freshest cohort may contain only one provider. If the freshest providers disagree at equal height,
-successful providers do not share a lagging anchor or read result, or no provider succeeds,
-committed work waits and remains durable. New intent admission continues using the strict view
-throughout and fails if any configured provider errors even when another succeeds.
+same bytes to every configured provider. At least one acceptance or exact-hash retrieval is enough.
 
 Once a bid is signed, estimated processing/proof durations no longer gate progress. The dedicated
 `policy.minimum_seconds_before_payment` cutoff gates pre-bid payment reservation and the first relay
@@ -195,8 +194,8 @@ and refuses to risk XMR even though the bond may be lost. Before the first relay
 records that relay may have started. That ambiguous marker bypasses the cutoff after a crash because
 XMR may already have been broadcast; recovery resends/reconciles only the exact stored transaction
 until the actual deadline. Once XMR is durably relayed, payment confirmation, proof
-submission/recovery, and settlement signing likewise continue until the freshest in-progress EVM
-view reaches the immutable intent `deadlineTimestamp`. Dependency, identity, proof-validity, and
+submission/recovery, and settlement signing likewise continue until the freshest healthy exact-block
+snapshot reaches the immutable intent `deadlineTimestamp`. Dependency, identity, proof-validity, and
 canonical-chain checks still fail closed and retry.
 
 A pending bid retains its exact frozen Monero inputs and its aggregate ETH/PROVE admission
@@ -287,8 +286,8 @@ retrying; terminating at those phases can lose the bond, payment, or proving cre
 
 Fresh-bid discovery tolerates a reorganization of the currently observed tip only. The worker may
 price, preflight, and reserve an exact unrelayed Monero transaction from an intent in block `N`, but
-it does not sign the bid until all Ethereum providers agree that `N + 1` exists, block `N` still has
-the originally observed hash, and the complete live intent still equals the preparation snapshot.
+it does not sign the bid until a fresh exact-block operation shows that `N + 1` exists, block `N`
+still has the originally observed hash, and the complete live intent still equals the preparation snapshot.
 Failure releases the uncommitted Monero reservation. This relies on the explicit deployment
 assumption that a block is immutable after one canonical successor; reorganizations replacing two
 or more blocks are unsupported. The stopped-service `bid` command can only resume an already signed
@@ -300,9 +299,9 @@ checks the live winner and bid-time snapshot. Re-running it revalidates that anc
 does the same check immediately before sending the prepared Monero transaction.
 
 If the anchor hash is no longer canonical, stop. Do not edit the state file or relay wallet metadata.
-Reconcile the old and new chains operationally before changing providers; the automatic recovery
-view will not choose between equally fresh conflicting heads or providers which visibly disagree at
-a lagging anchor. Changing the configured confirmation count during an active swap is also
+Reconcile the old and new chains operationally before changing providers. Durable block-hash anchors
+still reject a provider whose view no longer contains the recorded canonical block. Changing the
+configured confirmation count during an active swap is also
 rejected because it would change the recorded finality policy.
 
 ## Fail-closed boundaries
@@ -374,7 +373,7 @@ recorded tip, the solver:
 
 1. checks the trusted daemon once more for inclusion;
 2. sends the stored `tx_blob` to every URL in `monero.rebroadcast_daemon_urls` using the official
-   `send_raw_transaction` endpoint, but only after checking the freshest in-progress EVM timestamp
+   `send_raw_transaction` endpoint, but only after checking the freshest healthy EVM timestamp
    immediately before each individual relay call; and
 3. requires at least one clear acceptance before recording the first accepting URL and trusted tip.
 
@@ -482,7 +481,8 @@ used as a reason to abandon settlement.
 
 The raw transaction and its Keccak hash are already in state. Every retry offers those identical
 bytes to every configured provider and requires at least one to accept or retrieve the exact hash;
-integrity reads and receipts still require provider agreement. The running solver retries
+integrity reads still use exact canonical block hashes and receipts validate their own canonical
+inclusion block. The running solver retries
 automatically, and restarting `run` does the same. Do not replace the nonce until the operator
 has accounted for the persisted transaction and its canonical receipt.
 
@@ -493,7 +493,7 @@ accepted only as proof that the nonce was consumed, after which the swap may bec
 
 The Ethereum signer is a dedicated nonce domain. State validates every raw envelope's recovered
 signer, chain, contract, calldata, hash, and contiguous nonce sequence. The first transaction in a
-new state domain uses the account nonce from provider-agreed confirmed state at the common block.
+new state domain uses the confirmed account nonce at the exact block used for call simulation.
 After that, the durable local high-water mark assigns each nonce; provider mempools may legitimately
 differ and are not polled for agreement. Never send from this EOA outside the solver. If that
 assumption is violated, stop the solver and investigate; it will not skip or repair the sequence
@@ -505,9 +505,9 @@ At `block.timestamp >= deadlineTimestamp`, settlement is invalid. Do not spend p
 a proof that cannot be included. The contract's permissionless `expire` path transfers the
 principal and bond to the user; the solver has no recovery claim.
 
-The runner treats the bond as lost as soon as an exact deadline block in the freshest in-progress
-view reaches the configured confirmation depth while the configured signer remains the live winner.
-It also reconstructs deleted swap state from that view's `SwapExpired` and `BestBidChanged` logs,
+The runner treats the bond as lost as soon as an exact deadline block from the freshest healthy
+provider reaches the configured confirmation depth while the configured signer remains the live
+winner. It also reconstructs deleted swap state from fresh `SwapExpired` and `BestBidChanged` logs,
 waits for the terminal block's confirmation depth, and compares the final bidder with the configured
 signer. Either form of evidence is written atomically with the swap's terminal state. The resulting
 bid halt is separate from `recoveryRequired`, is reported by `status`, survives restart, and cannot

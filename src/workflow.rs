@@ -19,7 +19,9 @@ use crate::{
     artifacts::{ArtifactPaths, ensure_artifact_capacity_for_new_bid},
     clients::ProcessClients,
     config::format_xmr,
-    ethereum::{ChainjumpContract, ConfirmedReceipt, LiveSwap, SignedTransaction},
+    ethereum::{
+        ChainjumpContract, ConfirmedReceipt, LiveSwap, LiveSwapSnapshot, SignedTransaction,
+    },
     monero::{
         WitnessBuilder, create_payment_out_proof, payment_proof_message, transaction_blob_fee,
         transaction_blob_id, transaction_blob_key_images,
@@ -45,7 +47,7 @@ use crate::preflight::preflight_with_quote;
 pub(crate) struct AuctionNotAwarded;
 
 #[derive(Debug, thiserror::Error)]
-#[error("auction has not ended at the common Ethereum provider height")]
+#[error("auction has not ended at the freshest healthy Ethereum provider height")]
 pub(crate) struct AuctionPending;
 
 /// Non-secret status suitable for terminal/monitoring output.
@@ -229,7 +231,8 @@ async fn place_bid_inner(
         };
         let report = preflight_with_quote(config, clients, swap_id, bid, &fiat_quote).await?;
         let deployment = &clients.deployment;
-        let live = contract.live_swap(swap_id).await?;
+        let snapshot = contract.live_swap_snapshot(swap_id).await?;
+        let live = snapshot.live;
         ensure!(
             report.recipient_address.as_bytes() == live.recipient_address
                 && report.eth_principal_wei == live.eth_principal.to_string()
@@ -433,6 +436,10 @@ async fn place_bid_inner(
                 requester_balance_wei: requester_balance,
             };
             ensure_non_monero_capacity(config, &state_snapshot, &key, bond_bps, capacity)?;
+            clients
+                .ensure_new_exposure_provider_health()
+                .await
+                .context("rechecking Ethereum provider health before bid signing")?;
             contract
                 .validate_intent_creation_anchor(
                     swap_id,
@@ -583,12 +590,13 @@ async fn prepare_bid_payment_reservation(
         creation.block_number = ?creation_block,
         "starting pre-bid Monero payment reservation"
     );
-    let current = contract.live_swap(swap_id).await?;
+    let snapshot = contract.live_swap_snapshot(swap_id).await?;
+    let current = snapshot.live;
     ensure!(
         &current == expected_live,
         "intent terms changed before payment reservation"
     );
-    let clock = contract.latest_clock().await?;
+    let clock = snapshot.clock;
     ensure_payment_deadline_reserve(
         current.deadline_timestamp,
         clock.timestamp,
@@ -643,12 +651,13 @@ async fn prepare_bid_payment_reservation(
     // unspent freezes left by an earlier crash.
     reconcile_wallet_payment_reservations_locked(wallet, state).await?;
 
-    let current = contract.live_swap(swap_id).await?;
+    let snapshot = contract.live_swap_snapshot(swap_id).await?;
+    let current = snapshot.live;
     ensure!(
         &current == expected_live,
         "intent terms changed at payment preparation"
     );
-    let clock = contract.latest_clock().await?;
+    let clock = snapshot.clock;
     ensure_payment_deadline_reserve(
         current.deadline_timestamp,
         clock.timestamp,
@@ -1168,8 +1177,9 @@ pub async fn confirm_award(
         .context("bid state omitted auction timestamp")?;
     let already_awarded = record.phase >= PaymentPhase::Awarded;
     if already_awarded {
-        let award = contract.live_swap(swap_id).await?;
-        let confirmation_block = revalidate_award_anchor(contract, &record).await?;
+        let (confirmation_block, snapshot) =
+            revalidate_award_anchor(contract, swap_id, &record).await?;
+        let award = snapshot.live;
         ensure_live_matches_snapshot(&award, &record)?;
         if award.best_solver != contract.signer_address()? {
             return Err(AuctionNotAwarded.into());
@@ -1189,8 +1199,10 @@ pub async fn confirm_award(
         );
         return Ok(confirmation_block);
     }
-    let first = contract.latest_clock().await?;
-    let anchor = contract.block_clock(first.number).await?;
+    // latest_clock is already the exact attested head selected for this
+    // operation; a second numbered-block read would add a reorg gap without
+    // changing the anchor identity.
+    let anchor = contract.latest_clock().await?;
     if anchor.timestamp < auction_end {
         tracing::debug!(
             event = "auction_close_pending",
@@ -1218,12 +1230,10 @@ pub async fn confirm_award(
     let confirmation_block = contract
         .wait_canonical_confirmations(anchor_number, anchor_hash)
         .await?;
-    let award = contract.live_swap(swap_id).await?;
-    let canonical_anchor = contract.block_clock(anchor_number).await?;
-    ensure!(
-        canonical_anchor.hash == anchor_hash && canonical_anchor.timestamp >= auction_end,
-        "award anchor is no longer the canonical auction-closed block"
-    );
+    let snapshot = contract
+        .live_swap_at_canonical_anchor(swap_id, anchor_number, anchor_hash, confirmation_block)
+        .await?;
+    let award = snapshot.live;
     ensure_live_matches_snapshot(&award, &record)?;
     if award.best_solver != contract.signer_address()? {
         return Err(AuctionNotAwarded.into());
@@ -1363,7 +1373,11 @@ pub async fn relay_payment(
         "payment relay is not allowed from phase {:?}",
         record.phase
     );
-    let live = contract.live_swap(swap_id).await?;
+    // Revalidate the durable auction anchor and read all award/deadline state
+    // at one exact provider tip before waiting for the wallet turn.
+    let (_, snapshot) = revalidate_award_anchor(contract, swap_id, &record).await?;
+    let live = snapshot.live;
+    let clock = snapshot.clock;
     ensure_live_matches_snapshot(&live, &record)?;
     ensure!(
         live.best_solver == contract.signer_address()?,
@@ -1373,20 +1387,6 @@ pub async fn relay_payment(
         live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
         "live award amount differs from the prepared payment"
     );
-    // Refresh the EVM binding state before waiting for the serialized wallet
-    // turn; it is checked once more at the actual relay boundary below.
-    let live = contract.live_swap(swap_id).await?;
-    ensure_live_matches_snapshot(&live, &record)?;
-    ensure!(
-        live.best_solver == contract.signer_address()?,
-        "solver is no longer the awarded winner"
-    );
-    ensure!(
-        live.best_xmr_amount == record.bid_xmr_amount.context("bid state omitted amount")?,
-        "live award amount differs from the prepared payment"
-    );
-    revalidate_award_anchor(contract, &record).await?;
-    let clock = contract.latest_clock().await?;
     ensure_payment_relay_deadline(
         live.deadline_timestamp,
         clock.timestamp,
@@ -1411,14 +1411,14 @@ pub async fn relay_payment(
     ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
     // Re-read the EVM binding state after the trusted Monero daemon and wallet
     // calls, immediately before relaying the durable transaction.
-    let live = contract.live_swap(swap_id).await?;
+    let (_, snapshot) = revalidate_award_anchor(contract, swap_id, &record).await?;
+    let live = snapshot.live;
+    let clock = snapshot.clock;
     ensure_live_matches_snapshot(&live, &record)?;
     ensure!(
         live.best_solver == contract.signer_address()?,
         "solver is no longer the awarded winner"
     );
-    revalidate_award_anchor(contract, &record).await?;
-    let clock = contract.latest_clock().await?;
     ensure_payment_relay_deadline(
         live.deadline_timestamp,
         clock.timestamp,
@@ -1807,21 +1807,21 @@ pub async fn build_witness(
         );
         return Ok(digest);
     }
-    let live = contract.live_swap(swap_id).await?;
-    ensure_live_matches_snapshot(&live, &record)?;
-    ensure!(
-        live.best_solver == contract.signer_address()?,
-        "solver is no longer the winner"
-    );
     let txid_text = record
         .payment_txid
         .as_deref()
         .context("payment state omitted txid")?;
     let txid = parse_bytes32(txid_text, "payment txid")?;
+    let (snapshot, txid_used) = contract
+        .live_swap_and_transaction_usage(swap_id, txid)
+        .await?;
+    let live = snapshot.live;
+    ensure_live_matches_snapshot(&live, &record)?;
     ensure!(
-        !contract.transaction_used(txid).await?,
-        "payment txid was consumed before settlement"
+        live.best_solver == contract.signer_address()?,
+        "solver is no longer the winner"
     );
+    ensure!(!txid_used, "payment txid was consumed before settlement");
     let recipient_address: [u8; 95] = live
         .recipient_address
         .as_slice()
@@ -1948,13 +1948,14 @@ pub async fn settle(
             "new settlement signing is not allowed from phase {:?}",
             record.phase
         );
-        let live = contract.live_swap(swap_id).await?;
+        let snapshot = contract.live_swap_snapshot(swap_id).await?;
+        let live = snapshot.live;
         ensure_live_matches_snapshot(&live, &record)?;
         ensure!(
             live.best_solver == contract.signer_address()?,
             "solver is no longer the awarded winner"
         );
-        let clock = contract.latest_clock().await?;
+        let clock = snapshot.clock;
         ensure_before_settlement_deadline(
             live.deadline_timestamp,
             clock.timestamp,
@@ -1975,13 +1976,14 @@ pub async fn settle(
         let transaction = contract
             .sign_settlement(swap_id, txid, proof, local_next_nonce)
             .await?;
-        let live = contract.live_swap(swap_id).await?;
+        let snapshot = contract.live_swap_snapshot(swap_id).await?;
+        let live = snapshot.live;
         ensure_live_matches_snapshot(&live, &record)?;
         ensure!(
             live.best_solver == contract.signer_address()?,
             "solver is no longer the awarded winner"
         );
-        let clock = contract.latest_clock().await?;
+        let clock = snapshot.clock;
         ensure_before_settlement_deadline(
             live.deadline_timestamp,
             clock.timestamp,
@@ -2024,7 +2026,10 @@ pub async fn settle(
     contract.broadcast(&transaction).await?;
     drop(irreversible);
     let receipt = contract.wait_confirmed(transaction.hash).await?;
-    let txid_used = receipt.succeeded && contract.transaction_used(txid).await?;
+    let txid_used = receipt.succeeded
+        && contract
+            .transaction_used_at(txid, receipt.block_hash)
+            .await?;
     let mut store = open_state(state)?;
     let record = store.state.record_mut(&key)?;
     let transaction_hash = format!("{:#x}", transaction.hash);
@@ -2485,8 +2490,9 @@ pub(crate) fn ensure_live_matches_snapshot(
 
 async fn revalidate_award_anchor(
     contract: &ChainjumpContract,
+    swap_id: [u8; 32],
     record: &crate::state::SwapRecord,
-) -> Result<u64> {
+) -> Result<(u64, LiveSwapSnapshot)> {
     let anchor_number = record
         .award_anchor_block_number
         .context("award state omitted anchor block number")?;
@@ -2523,6 +2529,9 @@ async fn revalidate_award_anchor(
         canonical_anchor.hash == anchor_hash && canonical_anchor.timestamp >= auction_end,
         "award anchor is no longer the canonical auction-closed block"
     );
+    let snapshot = contract
+        .live_swap_at_canonical_anchor(swap_id, anchor_number, anchor_hash, confirmation)
+        .await?;
     tracing::debug!(
         event = "award_anchor_revalidated",
         anchor.block_number = anchor_number,
@@ -2532,7 +2541,7 @@ async fn revalidate_award_anchor(
         confirmation_block = confirmation,
         "durable award anchor remains canonical at configured depth"
     );
-    Ok(confirmation)
+    Ok((confirmation, snapshot))
 }
 
 #[doc(hidden)]

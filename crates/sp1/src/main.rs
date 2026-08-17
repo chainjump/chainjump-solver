@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
             Command::Bid { swap_id, bid_xmr } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
                 println!("confirmed in block: {}", receipt.block_number);
             }
             Command::ConfirmAward { swap_id } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
                 );
             }
             Command::PreparePayment { swap_id } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
@@ -153,7 +153,7 @@ async fn main() -> Result<()> {
                 println!("payment broadcast by this command: no");
             }
             Command::RelayPayment { swap_id } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
                 );
             }
             Command::ConfirmPayment { swap_id } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
                 );
             }
             Command::BuildWitness { swap_id } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let output = ArtifactPaths::new(&config, swap_id).witness;
@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
                 println!("proof request submitted: no");
             }
             Command::Settle { swap_id } => {
-                let clients = connect_in_progress_clients(&config).await?;
+                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let receipt = settle(&clients, &state, swap_id).await?;
@@ -244,8 +244,8 @@ async fn connect_clients(config: &Config) -> Result<ProcessClients> {
     ProcessClients::new(config).await
 }
 
-async fn connect_in_progress_clients(config: &Config) -> Result<ProcessClients> {
-    connect_clients(config).await?.for_in_progress_swap().await
+async fn connect_swap_clients(config: &Config) -> Result<ProcessClients> {
+    connect_clients(config).await
 }
 
 #[cfg(test)]

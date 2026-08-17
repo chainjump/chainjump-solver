@@ -2,10 +2,10 @@
 //! transaction broadcast.
 
 use std::{
-    fmt::Debug,
+    future::Future,
     str::FromStr as _,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::{
@@ -22,9 +22,12 @@ use alloy::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::{sync::Mutex, time::sleep};
+use tokio::{
+    sync::Mutex,
+    time::{sleep, timeout},
+};
 use url::Url;
 
 use crate::{
@@ -90,16 +93,20 @@ pub struct Deployment {
     pub minimum_gas_before_refund: U256,
 }
 
-/// EVM clock for the current provider view. In the strict new-exposure view,
-/// `number` and `hash` identify the lowest common tip while timestamp and base
-/// fee use the greatest safe value within the configured skew bound. A durable
-/// swap's narrowed view instead returns its freshest selected cohort tip.
+/// EVM clock for the exact block selected for one coherent read operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainClock {
     pub number: u64,
     pub timestamp: u64,
     pub hash: B256,
     pub base_fee_per_gas: u128,
+}
+
+/// Live contract state and the exact canonical block used to read it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveSwapSnapshot {
+    pub live: LiveSwap,
+    pub clock: ChainClock,
 }
 
 /// Locally signed raw transaction. Persist this value before broadcasting it.
@@ -219,44 +226,70 @@ struct EthereumRpc {
     client: Client,
     url: Url,
     index: usize,
+    timeout: Duration,
     request_lock: Arc<Mutex<()>>,
     attested: Arc<Mutex<bool>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProviderReadPolicy {
-    /// New exposure requires every configured provider to attest and answer.
-    StrictAll,
-    /// A durable swap may continue through any nonempty agreeing subset of the
-    /// freshly selected, attested provider cohort.
-    AvailableAgreement,
+#[derive(Clone)]
+struct EthereumReadOperation {
+    rpc: EthereumRpc,
+    clock: ChainClock,
 }
 
-impl ProviderReadPolicy {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::StrictAll => "strict_all",
-            Self::AvailableAgreement => "available_agreement",
-        }
+enum ReadOperationError {
+    /// The endpoint failed to complete the requested read. The complete
+    /// operation may restart on another freshly probed provider.
+    Provider(anyhow::Error),
+    /// The provider completed the read and exposed a failed safety invariant.
+    /// Retrying against an older provider could hide a real state change.
+    Integrity(anyhow::Error),
+}
+
+type ReadAttempt<T> = std::result::Result<T, ReadOperationError>;
+
+trait ProviderResult<T> {
+    fn provider_failure(self) -> ReadAttempt<T>;
+}
+
+impl<T> ProviderResult<T> for Result<T> {
+    fn provider_failure(self) -> ReadAttempt<T> {
+        self.map_err(ReadOperationError::Provider)
     }
 }
 
+impl From<anyhow::Error> for ReadOperationError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Provider(error)
+    }
+}
+
+fn integrity_failure(message: impl Into<String>) -> ReadOperationError {
+    ReadOperationError::Integrity(anyhow::anyhow!(message.into()))
+}
+
 impl EthereumRpc {
-    fn new(url: Url, index: usize) -> Result<Self> {
+    fn new(url: Url, index: usize, timeout: Duration) -> Result<Self> {
         Ok(Self {
             client: Client::builder()
-                .timeout(Duration::from_secs(30))
+                .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .context("building Ethereum RPC client")?,
             url,
             index,
+            timeout,
             request_lock: Arc::new(Mutex::new(())),
             attested: Arc::new(Mutex::new(false)),
         })
     }
 
-    async fn attest(&self, address: Address, expected_code_hash: B256) -> Result<()> {
+    async fn attest(
+        &self,
+        address: Address,
+        expected_code_hash: B256,
+        block_hash: B256,
+    ) -> Result<()> {
         let mut attested = self.attested.lock().await;
         if *attested {
             tracing::debug!(
@@ -286,10 +319,18 @@ impl EthereumRpc {
             chain_id == ETHEREUM_CHAIN_ID,
             "Ethereum provider is on chain {chain_id}, expected {ETHEREUM_CHAIN_ID}"
         );
+        // This exact-hash request is both the runtime attestation and the
+        // provider's mandatory EIP-1898 capability test. A provider which
+        // cannot honor requireCanonical is never selected for reads.
         let code: String = self
-            .request("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+            .request(
+                "eth_getCode",
+                json!([format!("{address:#x}"), canonical_block(block_hash)]),
+            )
             .await
-            .context("checking settlement contract code through Ethereum provider")?;
+            .context(
+                "checking settlement contract code and EIP-1898 support through Ethereum provider",
+            )?;
         let code = decode_data(&code)?;
         ensure!(
             !code.is_empty(),
@@ -305,6 +346,7 @@ impl EthereumRpc {
             provider.index = self.index,
             provider.host = self.url.host_str().unwrap_or("unknown"),
             ethereum.chain_id = chain_id,
+            eip1898.block_hash = %block_hash,
             contract.code_bytes = code.len(),
             contract.code_hash = %expected_code_hash,
             elapsed_ms = started.elapsed().as_millis(),
@@ -313,11 +355,18 @@ impl EthereumRpc {
         Ok(())
     }
 
-    async fn request<T: for<'de> Deserialize<'de>>(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<T> {
+    async fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
+        timeout(self.timeout, self.request_inner(method, params))
+            .await
+            .with_context(|| {
+                format!(
+                    "Ethereum {method} exceeded the configured {} second RPC deadline",
+                    self.timeout.as_secs()
+                )
+            })?
+    }
+
+    async fn request_inner<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
         let queued_at = Instant::now();
         tracing::debug!(
             event = "ethereum_rpc_queued",
@@ -383,7 +432,7 @@ impl EthereumRpc {
             );
             bail!("Ethereum {method} HTTP failure {status}: {response_body}");
         }
-        let envelope: RpcEnvelope<T> = match serde_json::from_slice(&bytes) {
+        let envelope: RpcEnvelope = match serde_json::from_slice(&bytes) {
             Ok(envelope) => envelope,
             Err(error) => {
                 let response_body = crate::logging::render_rpc_response_body(&bytes);
@@ -426,9 +475,10 @@ impl EthereumRpc {
             }
             bail!("Ethereum {method} error {}: {}", error.code, error.message);
         }
-        envelope
+        let result = envelope
             .result
-            .with_context(|| format!("Ethereum {method} omitted result"))
+            .with_context(|| format!("Ethereum {method} omitted result"))?;
+        serde_json::from_value(result).with_context(|| format!("decoding Ethereum {method} result"))
     }
 }
 
@@ -436,17 +486,12 @@ impl EthereumRpc {
 /// an owner-only file and never sent to an RPC endpoint.
 #[derive(Clone)]
 pub struct ChainjumpContract {
-    /// RPCs used for reads in this view. The ordinary view contains every
-    /// configured provider; an in-progress view contains only the agreeing
-    /// providers at the freshest reachable tip.
+    /// Every configured endpoint is independently eligible for exact-block
+    /// reads and receives every persisted raw transaction broadcast.
     rpcs: Vec<EthereumRpc>,
-    /// Every configured RPC remains a broadcast target even when reads have
-    /// been narrowed to the freshest provider cohort.
-    broadcast_rpcs: Vec<EthereumRpc>,
-    /// Strict for new exposure; failure-tolerant with the existing agreement
-    /// and canonical checks applied to every successful durable-swap response.
-    read_policy: ProviderReadPolicy,
     expected_code_hash: B256,
+    maximum_block_age: Duration,
+    maximum_block_future: Duration,
     maximum_provider_block_skew: u64,
     chain_id: u64,
     address: Address,
@@ -461,18 +506,20 @@ pub struct ChainjumpContract {
 
 impl ChainjumpContract {
     /// Construct the provider set and optionally load the local signer.
-    /// Providers are network-attested lazily before their first read so a
-    /// durable swap can start while another configured endpoint is offline.
+    /// Providers are network-attested lazily before their first read so one
+    /// unavailable endpoint cannot strand a durable swap.
     pub async fn connect(config: &EthereumConfig, load_signer: bool) -> Result<Self> {
         let rpcs = std::iter::once(&config.rpc_url)
             .chain(config.secondary_rpc_urls.iter())
             .cloned()
             .enumerate()
-            .map(|(index, url)| EthereumRpc::new(url, index))
+            .map(|(index, url)| {
+                EthereumRpc::new(url, index, Duration::from_secs(config.rpc_timeout_seconds))
+            })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
             rpcs.len() >= 2,
-            "Ethereum provider agreement requires a primary and a secondary RPC"
+            "Ethereum failover requires a primary and a secondary RPC"
         );
         let address = Address::from_str(&config.contract_address)
             .context("parsing settlement contract address")?;
@@ -484,10 +531,10 @@ impl ChainjumpContract {
             None
         };
         let contract = Self {
-            rpcs: rpcs.clone(),
-            broadcast_rpcs: rpcs,
-            read_policy: ProviderReadPolicy::StrictAll,
+            rpcs,
             expected_code_hash,
+            maximum_block_age: Duration::from_secs(config.maximum_block_age_seconds),
+            maximum_block_future: Duration::from_secs(config.maximum_block_future_seconds),
             maximum_provider_block_skew: config.maximum_provider_block_skew,
             chain_id: ETHEREUM_CHAIN_ID,
             address,
@@ -504,6 +551,9 @@ impl ChainjumpContract {
             ethereum.chain_id = contract.chain_id,
             contract.address = %contract.address,
             provider.count = contract.rpcs.len(),
+            provider.rpc_timeout_seconds = config.rpc_timeout_seconds,
+            provider.maximum_block_age_seconds = contract.maximum_block_age.as_secs(),
+            provider.maximum_block_future_seconds = contract.maximum_block_future.as_secs(),
             signer.loaded = contract.signer.is_some(),
             signer.address = contract
                 .signer
@@ -528,282 +578,215 @@ impl ChainjumpContract {
         self.confirmations
     }
 
-    pub(crate) fn has_full_provider_view(&self) -> bool {
-        self.read_policy == ProviderReadPolicy::StrictAll
-            && self.rpcs.len() == self.broadcast_rpcs.len()
-    }
-
-    async fn request_all<T>(&self, method: &str, params: Value) -> Result<Vec<(usize, T)>>
-    where
-        T: DeserializeOwned + Send + 'static,
-    {
-        tracing::debug!(
-            event = "ethereum_provider_request_all_started",
-            rpc.method = method,
-            provider.count = self.rpcs.len(),
-            provider.read_policy = self.read_policy.name(),
-            "starting attested Ethereum provider-view request"
-        );
-        request_from(
-            &self.rpcs,
-            method,
-            params,
-            self.address,
-            self.expected_code_hash,
-            self.read_policy,
-        )
-        .await
-    }
-
-    async fn request_consensus<T>(&self, method: &str, params: Value) -> Result<T>
-    where
-        T: DeserializeOwned + Debug + PartialEq + Send + 'static,
-    {
-        let mut values = self.request_all::<T>(method, params).await?;
-        let first = &values
-            .first()
-            .context("Ethereum provider set returned no response")?
-            .1;
-        ensure!(
-            values.iter().skip(1).all(|(_, value)| value == first),
-            "Ethereum providers disagree on {method}"
-        );
-        let successful_indices = values.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-        tracing::debug!(
-            event = "ethereum_provider_consensus_reached",
-            rpc.method = method,
-            provider.successful_indices = ?successful_indices,
-            provider.successful_count = values.len(),
-            provider.selected_count = self.rpcs.len(),
-            provider.read_policy = self.read_policy.name(),
-            "successful Ethereum providers returned an identical decoded value"
-        );
-        Ok(values.remove(0).1)
-    }
-
-    /// Build the Ethereum view used after a bid has become durable.
-    ///
-    /// Provider skew and an unavailable endpoint must stop new exposure, but
-    /// must not strand a committed swap. This view therefore selects the
-    /// highest reachable provider cohort, while still rejecting an ambiguous
-    /// highest block or a fork visible at any responsive lagging tip.
-    /// Subsequent reads continue through any nonempty subset which still
-    /// answers successfully, with every successful result retained for the
-    /// existing method-specific agreement and canonical checks.
-    /// Long block-height and receipt waits rebuild this view from every
-    /// configured provider before each committed-recovery polling iteration.
-    /// Signed transaction bytes continue to be offered to every configured
-    /// provider, including lagging providers outside the read cohort.
-    pub(crate) async fn freshest_provider_view(&self) -> Result<Self> {
+    /// Probe every endpoint independently, require chain/runtime/EIP-1898
+    /// attestation, and return candidates freshest first. A logical operation
+    /// uses one candidate only. If it fails, the operation discards partial
+    /// results and starts over on the next candidate.
+    async fn read_candidates(&self) -> Result<Vec<EthereumReadOperation>> {
         let started = Instant::now();
-        tracing::debug!(
-            event = "freshest_provider_selection_started",
-            provider.configured_count = self.broadcast_rpcs.len(),
-            "querying every configured Ethereum provider for its latest tip"
-        );
+        let host_timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("host clock is before Unix epoch")?
+            .as_secs();
+        let oldest_accepted = host_timestamp.saturating_sub(self.maximum_block_age.as_secs());
+        let newest_accepted = host_timestamp.saturating_add(self.maximum_block_future.as_secs());
         let mut requests = tokio::task::JoinSet::new();
-        for (index, rpc) in self.broadcast_rpcs.iter().cloned().enumerate() {
+        for rpc in self.rpcs.iter().cloned() {
             let address = self.address;
             let expected_code_hash = self.expected_code_hash;
             requests.spawn(async move {
                 let result = async {
-                    rpc.attest(address, expected_code_hash).await?;
-                    rpc.request::<RpcBlock>("eth_getBlockByNumber", json!(["latest", false]))
-                        .await
+                    let block: RpcBlock = rpc
+                        .request("eth_getBlockByNumber", json!(["latest", false]))
+                        .await?;
+                    let clock = parse_clock(block, &format!("provider {} latest", rpc.index))?;
+                    ensure!(
+                        clock.timestamp >= oldest_accepted,
+                        "Ethereum provider latest block is older than the configured host-time bound"
+                    );
+                    ensure!(
+                        clock.timestamp <= newest_accepted,
+                        "Ethereum provider latest block is implausibly ahead of host time"
+                    );
+                    rpc.attest(address, expected_code_hash, clock.hash).await?;
+                    Ok(EthereumReadOperation {
+                        rpc: rpc.clone(),
+                        clock,
+                    })
                 }
                 .await;
-                (index, result)
+                (rpc.index, rpc.url.host_str().unwrap_or("unknown").to_owned(), result)
             });
         }
 
-        let mut responsive = Vec::with_capacity(self.broadcast_rpcs.len());
+        let mut candidates = Vec::with_capacity(self.rpcs.len());
         let mut failures = Vec::new();
-        while let Some(result) = requests.join_next().await {
-            let (index, result) = result.context("joining Ethereum provider tip request")?;
+        while let Some(joined) = requests.join_next().await {
+            let (index, host, result) = joined.context("joining Ethereum provider probe")?;
             match result {
-                Ok(block) => {
-                    let clock = parse_clock(block, &format!("provider {index} latest"))?;
+                Ok(candidate) => {
                     tracing::debug!(
-                        event = "ethereum_provider_tip_observed",
+                        event = "ethereum_provider_probe_succeeded",
                         provider.index = index,
-                        block.number = clock.number,
-                        block.hash = %clock.hash,
-                        block.timestamp = clock.timestamp,
-                        block.base_fee_wei_per_gas = %clock.base_fee_per_gas,
-                        "observed attested Ethereum provider tip"
+                        provider.host = host,
+                        block.number = candidate.clock.number,
+                        block.hash = %candidate.clock.hash,
+                        block.timestamp = candidate.clock.timestamp,
+                        block.base_fee_wei_per_gas = %candidate.clock.base_fee_per_gas,
+                        "provider is eligible for an exact-block read operation"
                     );
-                    responsive.push((index, clock));
+                    candidates.push(candidate);
                 }
                 Err(error) => {
-                    let error_chain = crate::logging::render_error(&error);
-                    tracing::debug!(
-                        event = "ethereum_provider_tip_failed",
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_provider_probe_failed",
                         provider.index = index,
-                        error = error_chain,
-                        "configured Ethereum provider did not return a usable tip"
+                        provider.host = host,
+                        error = rendered,
+                        "provider is unavailable for this read operation"
                     );
                     failures.push(format!("provider {index}: {error:#}"));
                 }
             }
         }
-        responsive.sort_by_key(|(index, _)| *index);
+        candidates.sort_by(|left, right| {
+            right
+                .clock
+                .number
+                .cmp(&left.clock.number)
+                .then_with(|| right.clock.timestamp.cmp(&left.clock.timestamp))
+                .then_with(|| left.rpc.index.cmp(&right.rpc.index))
+        });
         ensure!(
-            !responsive.is_empty(),
-            "no configured Ethereum provider returned a usable latest block: {}",
+            !candidates.is_empty(),
+            "no configured Ethereum provider is responsive, attested, and EIP-1898 capable: {}",
             failures.join("; ")
         );
-
-        let lowest = responsive
-            .iter()
-            .map(|(_, clock)| clock.number)
-            .min()
-            .context("responsive Ethereum provider set returned no clock")?;
-        let highest = responsive
-            .iter()
-            .map(|(_, clock)| clock.number)
-            .max()
-            .context("responsive Ethereum provider set returned no clock")?;
-        let mut highest_clocks = responsive
-            .iter()
-            .filter(|(_, clock)| clock.number == highest);
-        let (_, selected) = highest_clocks
-            .next()
-            .context("responsive Ethereum provider set omitted its highest clock")?;
-        ensure!(
-            highest_clocks.all(|(_, clock)| clock == selected),
-            "freshest Ethereum providers disagree on the highest observed block"
+        tracing::debug!(
+            event = "ethereum_read_candidates_selected",
+            provider.eligible_indices = ?candidates.iter().map(|candidate| candidate.rpc.index).collect::<Vec<_>>(),
+            provider.eligible_count = candidates.len(),
+            provider.failed_count = failures.len(),
+            provider.configured_count = self.rpcs.len(),
+            block.freshest = candidates[0].clock.number,
+            host.timestamp = host_timestamp,
+            block.oldest_accepted_timestamp = oldest_accepted,
+            block.newest_accepted_timestamp = newest_accepted,
+            elapsed_ms = started.elapsed().as_millis(),
+            "ordered independently attested read providers by freshness"
         );
-        ensure!(
-            responsive.iter().all(|(_, clock)| {
-                clock.number == highest || clock.timestamp <= selected.timestamp
-            }),
-            "Ethereum provider timestamps are not monotonic across the observed tip range"
-        );
-
-        // A provider which is merely behind must expose the same canonical
-        // block through at least one fresher provider. Every successful
-        // response must match the lagging provider's already observed exact
-        // tip. Checking each distinct lagging height catches a visible
-        // intermediate fork without letting a failed endpoint strand an
-        // already committed swap.
-        let mut lagging_heights = responsive
-            .iter()
-            .filter_map(|(_, clock)| (clock.number < highest).then_some(clock.number))
-            .collect::<Vec<_>>();
-        lagging_heights.sort_unstable();
-        lagging_heights.dedup();
-        for height in &lagging_heights {
-            let ancestor_rpcs = responsive
-                .iter()
-                .filter(|(_, clock)| clock.number >= *height)
-                .map(|(index, _)| self.broadcast_rpcs[*index].clone())
-                .collect::<Vec<_>>();
-            let lagging_anchor = responsive
-                .iter()
-                .find_map(|(_, clock)| (clock.number == *height).then_some(clock))
-                .context("responsive provider set omitted its lagging-tip anchor")?;
-            ensure!(
-                responsive
-                    .iter()
-                    .filter(|(_, clock)| clock.number == *height)
-                    .all(|(_, clock)| clock == lagging_anchor),
-                "responsive Ethereum providers disagree on a lagging provider block"
-            );
-            let blocks = request_from::<RpcBlock>(
-                &ancestor_rpcs,
-                "eth_getBlockByNumber",
-                json!([format!("0x{height:x}"), false]),
-                self.address,
-                self.expected_code_hash,
-                ProviderReadPolicy::AvailableAgreement,
-            )
-            .await?;
-            let ancestors = blocks
-                .into_iter()
-                .map(|(provider_index, block)| {
-                    parse_clock(
-                        block,
-                        &format!("responsive provider {provider_index} lagging-tip ancestor"),
-                    )
-                    .map(|clock| (provider_index, clock))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(
-                ancestors.iter().all(|(_, clock)| clock.number == *height),
-                "Ethereum provider returned the wrong lagging-tip block"
-            );
-            ensure!(
-                ancestors.iter().all(|(_, clock)| clock == lagging_anchor),
-                "responsive Ethereum providers do not share a lagging provider block"
-            );
-            ensure!(
-                ancestors.iter().any(|(provider_index, _)| {
-                    responsive
-                        .iter()
-                        .any(|(index, clock)| index == provider_index && clock.number > *height)
-                }),
-                "no fresher Ethereum provider returned the lagging-tip ancestor"
-            );
-            tracing::debug!(
-                event = "ethereum_lagging_tip_anchor_validated",
-                block.number = height,
-                block.hash = %lagging_anchor.hash,
-                provider.count = ancestors.len(),
-                "validated lagging provider tip through the responding fresher provider subset"
-            );
-        }
-
-        let selected_rpcs = responsive
-            .iter()
-            .filter(|(_, clock)| clock.number == highest)
-            .map(|(index, _)| self.broadcast_rpcs[*index].clone())
-            .collect::<Vec<_>>();
-        let selected_indices = selected_rpcs
-            .iter()
-            .map(|rpc| rpc.index)
-            .collect::<Vec<_>>();
-        if selected_rpcs.len() != self.broadcast_rpcs.len() || !failures.is_empty() {
-            tracing::warn!(
-                event = "freshest_provider_view_narrowed",
-                provider.selected_indices = ?selected_indices,
-                provider.selected_count = selected_rpcs.len(),
-                provider.configured_count = self.broadcast_rpcs.len(),
-                provider.failed_count = failures.len(),
-                block.highest = highest,
-                block.lowest_responsive = lowest,
-                lagging_anchor_count = lagging_heights.len(),
-                elapsed_ms = started.elapsed().as_millis(),
-                "freshest in-progress view excluded unavailable or lagging providers; fresh intent admission remains strict"
-            );
-        } else {
-            tracing::debug!(
-                event = "freshest_provider_view_selected",
-                provider.selected_indices = ?selected_indices,
-                provider.selected_count = selected_rpcs.len(),
-                block.number = highest,
-                block.hash = %selected.hash,
-                elapsed_ms = started.elapsed().as_millis(),
-                "selected all configured providers at one freshest agreeing tip"
-            );
-        }
-        let mut view = self.clone();
-        view.rpcs = selected_rpcs;
-        view.read_policy = ProviderReadPolicy::AvailableAgreement;
-        Ok(view)
+        Ok(candidates)
     }
 
-    /// Refresh a committed recovery view at the boundary of one polling
-    /// iteration. Strict pre-exposure callers retain their original complete
-    /// provider set; recovery callers reconsider every configured provider so
-    /// a responsive endpoint whose tip has stalled cannot pin a long wait.
-    async fn polling_read_view(&self) -> Result<Self> {
-        match self.read_policy {
-            ProviderReadPolicy::StrictAll => Ok(self.clone()),
-            ProviderReadPolicy::AvailableAgreement => self
-                .freshest_provider_view()
-                .await
-                .context("refreshing freshest Ethereum provider view for recovery polling"),
+    async fn execute_read<T, F, Fut>(&self, name: &'static str, operation: F) -> Result<T>
+    where
+        F: Fn(EthereumReadOperation) -> Fut,
+        Fut: Future<Output = ReadAttempt<T>>,
+    {
+        let candidates = self.read_candidates().await?;
+        let mut failures = Vec::new();
+        for (attempt, candidate) in candidates.into_iter().enumerate() {
+            let index = candidate.rpc.index;
+            let host = candidate.rpc.url.host_str().unwrap_or("unknown").to_owned();
+            let block_number = candidate.clock.number;
+            let block_hash = candidate.clock.hash;
+            tracing::debug!(
+                event = "ethereum_read_operation_started",
+                operation = name,
+                attempt = attempt + 1,
+                provider.index = index,
+                provider.host = host,
+                block.number = block_number,
+                block.hash = %block_hash,
+                "starting coherent exact-block read operation on one provider"
+            );
+            match operation(candidate).await {
+                Ok(value) => {
+                    tracing::debug!(
+                        event = "ethereum_read_operation_completed",
+                        operation = name,
+                        attempt = attempt + 1,
+                        provider.index = index,
+                        provider.host = host,
+                        block.number = block_number,
+                        block.hash = %block_hash,
+                        "completed coherent exact-block read operation"
+                    );
+                    return Ok(value);
+                }
+                Err(ReadOperationError::Provider(error)) => {
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_read_operation_failed_over",
+                        operation = name,
+                        attempt = attempt + 1,
+                        provider.index = index,
+                        provider.host = host,
+                        block.number = block_number,
+                        block.hash = %block_hash,
+                        error = rendered,
+                        "discarding the failed operation and retrying it from the beginning on another provider"
+                    );
+                    failures.push(format!("provider {index}: {error:#}"));
+                }
+                Err(ReadOperationError::Integrity(error)) => {
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_read_operation_integrity_failed",
+                        operation = name,
+                        attempt = attempt + 1,
+                        provider.index = index,
+                        provider.host = host,
+                        block.number = block_number,
+                        block.hash = %block_hash,
+                        error = rendered,
+                        "freshest completed read exposed a safety invariant failure; refusing stale-provider failover"
+                    );
+                    return Err(error);
+                }
+            }
         }
+        bail!(
+            "every eligible Ethereum provider failed {name}: {}",
+            failures.join("; ")
+        )
+    }
+
+    /// Admission circuit breaker for new financial exposure. Unresponsive
+    /// endpoints are simply unavailable fallbacks; responsive honest endpoints
+    /// must remain within the configured lag bound and cannot report different
+    /// hashes for the same height. Committed swaps do not use this gate.
+    pub async fn ensure_new_exposure_provider_health(&self) -> Result<()> {
+        let candidates = self.read_candidates().await?;
+        let lowest = candidates
+            .iter()
+            .map(|candidate| candidate.clock.number)
+            .min()
+            .context("eligible provider set returned no block")?;
+        let highest = candidates[0].clock.number;
+        ensure!(
+            highest - lowest <= self.maximum_provider_block_skew,
+            "responsive Ethereum provider tips differ by more than the configured new-exposure bound"
+        );
+        for (position, left) in candidates.iter().enumerate() {
+            ensure!(
+                candidates.iter().skip(position + 1).all(|right| {
+                    left.clock.number != right.clock.number || left.clock.hash == right.clock.hash
+                }),
+                "responsive Ethereum providers report different hashes at the same height"
+            );
+        }
+        tracing::info!(
+            event = "ethereum_new_exposure_provider_health_confirmed",
+            provider.responsive_count = candidates.len(),
+            provider.configured_count = self.rpcs.len(),
+            block.lowest = lowest,
+            block.highest = highest,
+            maximum_provider_block_skew = self.maximum_provider_block_skew,
+            "new-exposure provider circuit breaker passed"
+        );
+        Ok(())
     }
 
     pub async fn wait_until_block(&self, minimum: u64) -> Result<ChainClock> {
@@ -812,24 +795,23 @@ impl ChainjumpContract {
             event = "ethereum_block_wait_started",
             required_block = minimum,
             timeout_seconds = self.receipt_timeout.as_secs(),
-            "waiting for Ethereum provider view to reach required block"
+            "waiting for the freshest healthy Ethereum provider to reach required block"
         );
         loop {
             ensure!(
                 started.elapsed() < self.receipt_timeout,
                 "timed out waiting for EVM confirmation block"
             );
-            let view = self.polling_read_view().await?;
-            let clock = view.latest_clock().await?;
+            // Every polling iteration probes all configured endpoints again,
+            // so a formerly fresh provider which stalls cannot pin this wait.
+            let clock = self.latest_clock().await?;
             if clock.number >= minimum {
                 tracing::debug!(
                     event = "ethereum_block_wait_completed",
                     required_block = minimum,
                     observed_block = clock.number,
-                    provider.selected_count = view.rpcs.len(),
-                    provider.read_policy = view.read_policy.name(),
                     elapsed_ms = started.elapsed().as_millis(),
-                    "Ethereum provider view reached required block"
+                    "freshest healthy Ethereum provider reached required block"
                 );
                 return Ok(clock);
             }
@@ -838,11 +820,9 @@ impl ChainjumpContract {
                 required_block = minimum,
                 observed_block = clock.number,
                 remaining_blocks = minimum - clock.number,
-                provider.selected_count = view.rpcs.len(),
-                provider.read_policy = view.read_policy.name(),
                 elapsed_ms = started.elapsed().as_millis(),
                 retry_seconds = 3,
-                "Ethereum provider view has not reached required block"
+                "freshest healthy Ethereum provider has not reached required block"
             );
             sleep(Duration::from_secs(3)).await;
         }
@@ -856,6 +836,7 @@ impl ChainjumpContract {
         block_number: u64,
         block_hash: B256,
     ) -> Result<u64> {
+        let started = Instant::now();
         let required = block_number
             .checked_add(self.confirmations - 1)
             .context("EVM confirmation height overflow")?;
@@ -867,25 +848,55 @@ impl ChainjumpContract {
             required_tip_block = required,
             "waiting for configured canonical depth on exact Ethereum anchor"
         );
-        self.wait_until_block(required).await?;
-        // The wait may have outlived its initial recovery cohort. Reselect once
-        // more for the exact canonical-anchor check instead of returning to
-        // the action's older fixed view.
-        let view = self.polling_read_view().await?;
-        let canonical = view.block_clock(block_number).await?;
-        ensure!(
-            canonical.hash == block_hash,
-            "award anchor block is no longer canonical"
-        );
-        tracing::info!(
-            event = "canonical_anchor_confirmed",
-            anchor.block_number = block_number,
-            anchor.block_hash = %block_hash,
-            confirmations = self.confirmations,
-            confirmation_block = required,
-            "exact Ethereum anchor reached configured canonical depth"
-        );
-        Ok(required)
+        loop {
+            ensure!(
+                started.elapsed() < self.receipt_timeout,
+                "timed out waiting for canonical EVM anchor confirmation"
+            );
+            let observed_tip = self
+                .execute_read(
+                    "canonical anchor confirmation poll",
+                    move |operation| async move {
+                        if operation.clock.number < required {
+                            // Candidates are ordered by height, so no later
+                            // endpoint can make this polling iteration ready.
+                            return Ok(None);
+                        }
+                        let canonical = operation.block_clock(block_number).await?;
+                        if canonical.hash != block_hash {
+                            return Err(integrity_failure(
+                                "Ethereum anchor block is no longer canonical",
+                            ));
+                        }
+                        Ok(Some(operation.clock.number))
+                    },
+                )
+                .await?;
+            if let Some(observed_tip) = observed_tip {
+                tracing::info!(
+                    event = "canonical_anchor_confirmed",
+                    anchor.block_number = block_number,
+                    anchor.block_hash = %block_hash,
+                    confirmations = self.confirmations,
+                    confirmation_block = required,
+                    observed_tip_block = observed_tip,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "exact Ethereum anchor reached configured canonical depth in one provider operation"
+                );
+                return Ok(required);
+            }
+            tracing::debug!(
+                event = "canonical_anchor_confirmation_pending",
+                anchor.block_number = block_number,
+                anchor.block_hash = %block_hash,
+                confirmations = self.confirmations,
+                required_tip_block = required,
+                elapsed_ms = started.elapsed().as_millis(),
+                retry_seconds = 3,
+                "freshest healthy Ethereum provider has not reached the required anchor depth"
+            );
+            sleep(Duration::from_secs(3)).await;
+        }
     }
 
     pub fn signer_address(&self) -> Result<Address> {
@@ -896,98 +907,30 @@ impl ChainjumpContract {
     }
 
     pub async fn latest_clock(&self) -> Result<ChainClock> {
-        let blocks = self
-            .request_all::<RpcBlock>("eth_getBlockByNumber", json!(["latest", false]))
-            .await?;
-        let clocks = blocks
+        let selected = self
+            .read_candidates()
+            .await?
             .into_iter()
-            .map(|(provider_index, block)| {
-                parse_clock(block, &format!("provider {provider_index} latest"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let lowest = clocks
-            .iter()
-            .map(|clock| clock.number)
-            .min()
-            .context("Ethereum provider set returned no clock")?;
-        let highest = clocks
-            .iter()
-            .map(|clock| clock.number)
-            .max()
-            .context("Ethereum provider set returned no clock")?;
-        ensure!(
-            highest - lowest <= self.maximum_provider_block_skew,
-            "Ethereum provider tips disagree by more than the configured bound"
-        );
-        // Agreement on the lowest shared height prevents slightly skewed
-        // provider views from silently following different forks. Equal latest
-        // clocks already carry the same block identity and need no extra call.
-        let common = if clocks.len() > 1
-            && !(lowest == highest && clocks.iter().skip(1).all(|clock| clock == &clocks[0]))
-        {
-            self.block_clock(lowest).await?
-        } else {
-            clocks[0].clone()
-        };
-        let mut highest_clocks = clocks.iter().filter(|clock| clock.number == highest);
-        let selected = highest_clocks
             .next()
-            .context("Ethereum provider set omitted its highest clock")?;
-        ensure!(
-            highest_clocks.all(|clock| clock == selected),
-            "Ethereum providers disagree on the highest observed block"
-        );
-        ensure!(
-            clocks
-                .iter()
-                .all(|clock| clock.number == highest || clock.timestamp <= selected.timestamp),
-            "Ethereum provider timestamps are not monotonic across the observed tip range"
-        );
-        let mut conservative = common;
-        conservative.timestamp = selected.timestamp;
-        conservative.base_fee_per_gas = clocks
-            .iter()
-            .map(|clock| clock.base_fee_per_gas)
-            .max()
-            .context("Ethereum provider set omitted base fee")?;
+            .context("eligible Ethereum provider set returned no clock")?;
         tracing::debug!(
             event = "ethereum_chain_clock_selected",
-            provider.count = clocks.len(),
-            block.lowest = lowest,
-            block.highest = highest,
-            clock.number = conservative.number,
-            clock.hash = %conservative.hash,
-            clock.timestamp = conservative.timestamp,
-            clock.base_fee_wei_per_gas = %conservative.base_fee_per_gas,
-            strict_skew_limit = self.maximum_provider_block_skew,
-            "selected conservative Ethereum clock for current provider view"
+            provider.index = selected.rpc.index,
+            provider.host = selected.rpc.url.host_str().unwrap_or("unknown"),
+            clock.number = selected.clock.number,
+            clock.hash = %selected.clock.hash,
+            clock.timestamp = selected.clock.timestamp,
+            clock.base_fee_wei_per_gas = %selected.clock.base_fee_per_gas,
+            "selected the freshest healthy provider clock"
         );
-        Ok(conservative)
+        Ok(selected.clock)
     }
 
     pub async fn block_clock(&self, number: u64) -> Result<ChainClock> {
-        let block: RpcBlock = self
-            .request_consensus(
-                "eth_getBlockByNumber",
-                json!([format!("0x{number:x}"), false]),
-            )
-            .await?;
-        let clock = parse_clock(block, "numbered")?;
-        ensure!(
-            clock.number == number,
-            "Ethereum RPC returned the wrong numbered block"
-        );
-        tracing::debug!(
-            event = "ethereum_numbered_block_validated",
-            block.number = clock.number,
-            block.hash = %clock.hash,
-            block.timestamp = clock.timestamp,
-            block.base_fee_wei_per_gas = %clock.base_fee_per_gas,
-            provider.selected_count = self.rpcs.len(),
-            provider.read_policy = self.read_policy.name(),
-            "validated exact numbered block under the current provider read policy"
-        );
-        Ok(clock)
+        self.execute_read("numbered block read", move |operation| async move {
+            operation.block_clock(number).await.provider_failure()
+        })
+        .await
     }
 
     /// Require a freshly discovered intent to have one canonical successor
@@ -1012,21 +955,32 @@ impl ChainjumpContract {
             required_successor_block = successor,
             "validating intent creation anchor immediately before bid signing"
         );
-        let clock = self.latest_clock().await?;
-        ensure!(
-            clock.number >= successor,
-            "Ethereum providers have not reached the canonical successor of the intent creation block"
-        );
-        let canonical_creation = self.block_clock(creation_block).await?;
-        ensure!(
-            canonical_creation.hash == creation_block_hash,
-            "intent creation block was replaced before bid signing"
-        );
-        let current = self.live_swap(swap_id).await?;
-        ensure!(
-            &current == expected_live,
-            "live intent differs from the snapshot used for payment preparation"
-        );
+        let expected_live = expected_live.clone();
+        let clock = self
+            .execute_read("intent creation anchor validation", move |operation| {
+                let expected_live = expected_live.clone();
+                async move {
+                    if operation.clock.number < successor {
+                        return Err(integrity_failure(
+                            "freshest Ethereum provider has not reached the canonical successor of the intent creation block",
+                        ));
+                    }
+                    let canonical_creation = operation.block_clock(creation_block).await?;
+                    if canonical_creation.hash != creation_block_hash {
+                        return Err(integrity_failure(
+                            "intent creation block was replaced before bid signing",
+                        ));
+                    }
+                    let current = operation.live_swap(self.address, swap_id).await?;
+                    if current != expected_live {
+                        return Err(integrity_failure(
+                            "live intent differs from the snapshot used for payment preparation",
+                        ));
+                    }
+                    Ok(operation.clock)
+                }
+            })
+            .await?;
         tracing::info!(
             event = "intent_creation_anchor_validated",
             swap_id = %B256::from(swap_id),
@@ -1063,64 +1017,88 @@ impl ChainjumpContract {
     }
 
     pub async fn live_swap(&self, swap_id: [u8; 32]) -> Result<LiveSwap> {
-        let output = self
-            .call(
-                IEthXmrIntentSwap::getSwapCall {
-                    swapId: B256::from(swap_id),
-                }
-                .abi_encode(),
-                None,
-                None,
-            )
-            .await?;
-        let decoded = IEthXmrIntentSwap::getSwapCall::abi_decode_returns(&output)
-            .context("decoding getSwap result")?;
-        let swap = decoded;
-        let live = LiveSwap {
-            user: swap.user,
-            recipient_address: swap.recipientAddress.to_vec(),
-            eth_principal: swap.ethPrincipal,
-            best_solver: swap.bestSolver,
-            best_xmr_amount: swap.bestXmrAmount,
-            min_payment_height: swap.minPaymentHeight,
-            randomx_difficulty: swap.randomxDifficulty,
-            auction_end_timestamp: swap.auctionEndTimestamp,
-            deadline_timestamp: swap.deadlineTimestamp,
-        };
-        tracing::debug!(
-            event = "ethereum_live_swap_observed",
-            swap_id = %B256::from(swap_id),
-            intent.user = %live.user,
-            intent.eth_principal_wei = %live.eth_principal,
-            intent.best_solver = %live.best_solver,
-            intent.best_xmr_atomic = live.best_xmr_amount,
-            intent.minimum_payment_height = live.min_payment_height,
-            intent.randomx_difficulty = %live.randomx_difficulty,
-            intent.auction_end_timestamp = %live.auction_end_timestamp,
-            intent.deadline_timestamp = %live.deadline_timestamp,
-            intent.recipient_bytes = live.recipient_address.len(),
-            "read and decoded live swap without logging its Monero recipient"
-        );
-        Ok(live)
+        Ok(self.live_swap_snapshot(swap_id).await?.live)
     }
 
-    /// Scan a bounded canonical block range for this deployment's intent
-    /// creation events, requiring every Ethereum provider to return the exact
-    /// same ordered log set.
+    /// Read a swap and its chain clock from one provider at one exact block.
+    pub async fn live_swap_snapshot(&self, swap_id: [u8; 32]) -> Result<LiveSwapSnapshot> {
+        let address = self.address;
+        let snapshot = self
+            .execute_read("live swap snapshot", move |operation| async move {
+                let live = operation
+                    .live_swap(address, swap_id)
+                    .await
+                    .provider_failure()?;
+                Ok(LiveSwapSnapshot {
+                    live,
+                    clock: operation.clock,
+                })
+            })
+            .await?;
+        log_live_swap(swap_id, &snapshot.live, &snapshot.clock);
+        Ok(snapshot)
+    }
+
+    /// Recheck a durable canonical anchor at its already-established depth and
+    /// read the live swap at the same selected exact tip. This is the final
+    /// coherent read boundary before an irreversible payment relay or durable
+    /// loss decision.
+    pub async fn live_swap_at_canonical_anchor(
+        &self,
+        swap_id: [u8; 32],
+        anchor_number: u64,
+        anchor_hash: B256,
+        minimum_tip_number: u64,
+    ) -> Result<LiveSwapSnapshot> {
+        ensure!(
+            minimum_tip_number >= anchor_number,
+            "required confirmation tip precedes the swap anchor"
+        );
+        let address = self.address;
+        let snapshot = self
+            .execute_read("anchored live swap snapshot", move |operation| async move {
+                if operation.clock.number < minimum_tip_number {
+                    return Err(integrity_failure(
+                        "freshest Ethereum provider is behind the required confirmed swap anchor depth",
+                    ));
+                }
+                let anchor = operation.block_clock(anchor_number).await?;
+                if anchor.hash != anchor_hash {
+                    return Err(integrity_failure(
+                        "durable Ethereum swap anchor is no longer canonical",
+                    ));
+                }
+                let live = operation.live_swap(address, swap_id).await?;
+                Ok(LiveSwapSnapshot {
+                    live,
+                    clock: operation.clock,
+                })
+            })
+            .await?;
+        log_live_swap(swap_id, &snapshot.live, &snapshot.clock);
+        Ok(snapshot)
+    }
+
+    /// Scan a bounded canonical block range through one freshly selected
+    /// provider. The range end is read before and after the log query so a
+    /// mid-operation reorganization discards the entire result and fails over.
     pub async fn intent_events(&self, from: u64, to: u64) -> Result<Vec<IntentCreated>> {
         ensure!(from <= to, "intent log range is reversed");
         let signature = keccak256(
             b"IntentCreated(bytes32,address,bytes,uint256,uint64,uint64,uint128,uint256,uint256)",
         );
-        let logs: Vec<RpcLog> = self
-            .request_consensus(
-                "eth_getLogs",
-                json!([{
-                    "address": format!("{:#x}", self.address),
+        let address = self.address;
+        let logs = self
+            .logs(
+                "intent event scan",
+                from,
+                to,
+                json!({
+                    "address": format!("{address:#x}"),
                     "fromBlock": format!("0x{from:x}"),
                     "toBlock": format!("0x{to:x}"),
                     "topics": [format!("{signature:#x}")]
-                }]),
+                }),
             )
             .await?;
         let events = logs
@@ -1132,13 +1110,13 @@ impl ChainjumpContract {
             scan.from_block = from,
             scan.to_block = to,
             event.count = events.len(),
-            "decoded provider-agreed IntentCreated events"
+            "decoded IntentCreated events from one stable provider range"
         );
         Ok(events)
     }
 
-    /// Read the unique terminal event for one swap under the current provider
-    /// policy. The caller separately waits for canonical confirmation of the
+    /// Read the unique terminal event for one swap from one stable provider
+    /// range. The caller separately waits for canonical confirmation of the
     /// returned block before treating it as loss evidence.
     pub async fn terminal_event(
         &self,
@@ -1149,10 +1127,12 @@ impl ChainjumpContract {
         ensure!(from <= to, "terminal event log range is reversed");
         let settled_signature = keccak256(b"SwapSettled(bytes32,bytes32)");
         let expired_signature = keccak256(b"SwapExpired(bytes32)");
-        let logs: Vec<RpcLog> = self
-            .request_consensus(
-                "eth_getLogs",
-                json!([{
+        let logs = self
+            .logs(
+                "terminal event scan",
+                from,
+                to,
+                json!({
                     "address": format!("{:#x}", self.address),
                     "fromBlock": format!("0x{from:x}"),
                     "toBlock": format!("0x{to:x}"),
@@ -1160,7 +1140,7 @@ impl ChainjumpContract {
                         format!("{settled_signature:#x}"),
                         format!("{expired_signature:#x}")
                     ], format!("{:#x}", B256::from(swap_id))]
-                }]),
+                }),
             )
             .await?;
         ensure!(
@@ -1188,13 +1168,12 @@ impl ChainjumpContract {
             scan.from_block = from,
             scan.to_block = to,
             event.found = event.is_some(),
-            "queried provider-agreed terminal event"
+            "queried terminal event through one stable provider range"
         );
         Ok(event)
     }
 
-    /// Return the final accepted bid in a bounded history range. Exact log
-    /// ordering and contents must agree across providers.
+    /// Return the final accepted bid in a bounded stable history range.
     pub async fn last_bid_event(
         &self,
         swap_id: [u8; 32],
@@ -1203,10 +1182,12 @@ impl ChainjumpContract {
     ) -> Result<Option<BestBidChanged>> {
         ensure!(from <= to, "bid event log range is reversed");
         let signature = keccak256(b"BestBidChanged(bytes32,address,uint64)");
-        let logs: Vec<RpcLog> = self
-            .request_consensus(
-                "eth_getLogs",
-                json!([{
+        let logs = self
+            .logs(
+                "bid event scan",
+                from,
+                to,
+                json!({
                     "address": format!("{:#x}", self.address),
                     "fromBlock": format!("0x{from:x}"),
                     "toBlock": format!("0x{to:x}"),
@@ -1214,7 +1195,7 @@ impl ChainjumpContract {
                         format!("{signature:#x}"),
                         format!("{:#x}", B256::from(swap_id))
                     ]
-                }]),
+                }),
             )
             .await?;
         let bids = logs
@@ -1247,45 +1228,68 @@ impl ChainjumpContract {
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |bid| format!("{:#x}", bid.solver)),
             final.xmr_atomic = last.as_ref().map(|bid| bid.xmr_amount),
-            "decoded provider-agreed BestBidChanged history"
+            "decoded BestBidChanged history from one stable provider range"
         );
         Ok(last)
     }
 
     pub async fn deployment(&self) -> Result<Deployment> {
-        let verifier = self
-            .decode_call(IEthXmrIntentSwap::SP1_VERIFIERCall {})
-            .await?;
-        let program_vkey = self
-            .decode_call(IEthXmrIntentSwap::PROGRAM_VKEYCall {})
-            .await?;
-        let bond_bps = self.decode_call(IEthXmrIntentSwap::BOND_BPSCall {}).await?;
-        let auction_seconds = self
-            .decode_call(IEthXmrIntentSwap::AUCTION_SECONDSCall {})
-            .await?;
-        let minimum_settlement_window_seconds = self
-            .decode_call(IEthXmrIntentSwap::MIN_SETTLEMENT_WINDOW_SECONDSCall {})
-            .await?;
-        let maximum_settlement_window_seconds = self
-            .decode_call(IEthXmrIntentSwap::MAX_SETTLEMENT_WINDOW_SECONDSCall {})
-            .await?;
-        let verifier_selector = self
-            .decode_call(IEthXmrIntentSwap::SP1_VERIFIER_SELECTORCall {})
-            .await?
-            .0;
-        let minimum_gas_before_refund = self
-            .decode_call(IEthXmrIntentSwap::MIN_GAS_BEFORE_REFUNDCall {})
-            .await?;
-        Ok(Deployment {
-            verifier,
-            program_vkey,
-            bond_bps,
-            auction_seconds,
-            minimum_settlement_window_seconds,
-            maximum_settlement_window_seconds,
-            verifier_selector,
-            minimum_gas_before_refund,
-        })
+        let address = self.address;
+        self.execute_read(
+            "deployment immutable snapshot",
+            move |operation| async move {
+                let verifier =
+                    decode_call_at(&operation, address, IEthXmrIntentSwap::SP1_VERIFIERCall {})
+                        .await?;
+                let program_vkey =
+                    decode_call_at(&operation, address, IEthXmrIntentSwap::PROGRAM_VKEYCall {})
+                        .await?;
+                let bond_bps =
+                    decode_call_at(&operation, address, IEthXmrIntentSwap::BOND_BPSCall {}).await?;
+                let auction_seconds = decode_call_at(
+                    &operation,
+                    address,
+                    IEthXmrIntentSwap::AUCTION_SECONDSCall {},
+                )
+                .await?;
+                let minimum_settlement_window_seconds = decode_call_at(
+                    &operation,
+                    address,
+                    IEthXmrIntentSwap::MIN_SETTLEMENT_WINDOW_SECONDSCall {},
+                )
+                .await?;
+                let maximum_settlement_window_seconds = decode_call_at(
+                    &operation,
+                    address,
+                    IEthXmrIntentSwap::MAX_SETTLEMENT_WINDOW_SECONDSCall {},
+                )
+                .await?;
+                let verifier_selector = decode_call_at(
+                    &operation,
+                    address,
+                    IEthXmrIntentSwap::SP1_VERIFIER_SELECTORCall {},
+                )
+                .await?
+                .0;
+                let minimum_gas_before_refund = decode_call_at(
+                    &operation,
+                    address,
+                    IEthXmrIntentSwap::MIN_GAS_BEFORE_REFUNDCall {},
+                )
+                .await?;
+                Ok(Deployment {
+                    verifier,
+                    program_vkey,
+                    bond_bps,
+                    auction_seconds,
+                    minimum_settlement_window_seconds,
+                    maximum_settlement_window_seconds,
+                    verifier_selector,
+                    minimum_gas_before_refund,
+                })
+            },
+        )
+        .await
     }
 
     /// Require the live deployment to use the reviewed guest/gateway route.
@@ -1325,21 +1329,39 @@ impl ChainjumpContract {
 
     pub async fn account_balance(&self, address: Address) -> Result<U256> {
         let value: String = self
-            .request_consensus("eth_getBalance", json!([format!("{address:#x}"), "latest"]))
+            .execute_read("account balance", move |operation| async move {
+                operation
+                    .rpc
+                    .request(
+                        "eth_getBalance",
+                        json!([format!("{address:#x}"), operation.block_parameter()]),
+                    )
+                    .await
+                    .provider_failure()
+            })
             .await?;
         let balance = parse_quantity_u256(&value)?;
         tracing::debug!(
             event = "ethereum_account_balance_observed",
             account.address = %address,
             account.balance_wei = %balance,
-            "read provider-agreed Ethereum account balance"
+            "read Ethereum account balance at an exact canonical block"
         );
         Ok(balance)
     }
 
     pub async fn account_code(&self, address: Address) -> Result<Vec<u8>> {
         let value: String = self
-            .request_consensus("eth_getCode", json!([format!("{address:#x}"), "latest"]))
+            .execute_read("account code", move |operation| async move {
+                operation
+                    .rpc
+                    .request(
+                        "eth_getCode",
+                        json!([format!("{address:#x}"), operation.block_parameter()]),
+                    )
+                    .await
+                    .provider_failure()
+            })
             .await?;
         let code = decode_data(&value)?;
         tracing::debug!(
@@ -1347,29 +1369,75 @@ impl ChainjumpContract {
             account.address = %address,
             account.code_bytes = code.len(),
             account.code_hash = %keccak256(&code),
-            "read provider-agreed Ethereum account code"
+            "read Ethereum account code at an exact canonical block"
         );
         Ok(code)
     }
 
     pub async fn transaction_used(&self, txid: [u8; 32]) -> Result<bool> {
-        let output = self
-            .call(
-                IEthXmrIntentSwap::usedTxidCall {
-                    txid: B256::from(txid),
-                }
-                .abi_encode(),
-                None,
-                None,
-            )
+        self.transaction_used_inner(txid, None).await
+    }
+
+    /// Read all live proof/settlement context from one exact canonical block.
+    /// This avoids combining an award from one head, txid usage from another,
+    /// and a deadline timestamp from a third.
+    pub async fn live_swap_and_transaction_usage(
+        &self,
+        swap_id: [u8; 32],
+        txid: [u8; 32],
+    ) -> Result<(LiveSwapSnapshot, bool)> {
+        let address = self.address;
+        let (snapshot, used) = self
+            .execute_read("live proof context", move |operation| async move {
+                let live = operation.live_swap(address, swap_id).await?;
+                let used = operation.transaction_used(address, txid, None).await?;
+                Ok((
+                    LiveSwapSnapshot {
+                        live,
+                        clock: operation.clock,
+                    },
+                    used,
+                ))
+            })
             .await?;
-        let used = IEthXmrIntentSwap::usedTxidCall::abi_decode_returns(&output)
-            .context("decoding usedTxid result")?;
+        log_live_swap(swap_id, &snapshot.live, &snapshot.clock);
         tracing::debug!(
             event = "ethereum_payment_txid_usage_observed",
             payment.txid = %B256::from(txid),
             payment.txid_used = used,
-            "read provider-agreed settlement txid usage"
+            block.hash = %snapshot.clock.hash,
+            "read settlement txid usage with live swap context at one exact canonical block"
+        );
+        Ok((snapshot, used))
+    }
+
+    /// Read `usedTxid` at the exact canonical receipt block. This couples the
+    /// post-settlement state assertion to the receipt already accepted by the
+    /// caller instead of silently moving it to a newer `latest` state.
+    pub async fn transaction_used_at(&self, txid: [u8; 32], block_hash: B256) -> Result<bool> {
+        self.transaction_used_inner(txid, Some(block_hash)).await
+    }
+
+    async fn transaction_used_inner(
+        &self,
+        txid: [u8; 32],
+        block_hash: Option<B256>,
+    ) -> Result<bool> {
+        let address = self.address;
+        let used = self
+            .execute_read("settlement txid usage", move |operation| async move {
+                operation
+                    .transaction_used(address, txid, block_hash)
+                    .await
+                    .provider_failure()
+            })
+            .await?;
+        tracing::debug!(
+            event = "ethereum_payment_txid_usage_observed",
+            payment.txid = %B256::from(txid),
+            payment.txid_used = used,
+            block.hash = ?block_hash,
+            "read settlement txid usage at an exact canonical block"
         );
         Ok(used)
     }
@@ -1454,26 +1522,56 @@ impl ChainjumpContract {
             .signer
             .as_ref()
             .context("this command requires the Ethereum signer")?;
-        let clock = self.latest_clock().await?;
-        self.ensure_fee_cap(&clock)?;
+        let signer_address = signer.address();
+        let address = self.address;
         tracing::debug!(
             event = "ethereum_transaction_simulation_started",
-            signer.address = %signer.address(),
+            signer.address = %signer_address,
             contract.address = %self.address,
             transaction.value_wei = %value,
             transaction.gas_limit = gas_limit,
             transaction.calldata_bytes = calldata.len(),
-            chain.block_number = clock.number,
-            "simulating exact contract call before local signing"
+            "simulating exact contract call and reading confirmed nonce in one exact-block operation"
         );
-        self.call_with_gas(
-            calldata.clone(),
-            Some(signer.address()),
-            Some(value),
-            Some(gas_limit),
-        )
-        .await
-        .context("pre-broadcast eth_call simulation failed")?;
+        let operation_calldata = calldata.clone();
+        let (clock, provider_nonce) = self
+            .execute_read("transaction signing preflight", move |operation| {
+                let calldata = operation_calldata.clone();
+                async move {
+                    operation
+                        .call_at(
+                            address,
+                            calldata,
+                            Some(signer_address),
+                            Some(value),
+                            Some(gas_limit),
+                            None,
+                        )
+                        .await
+                        .context("pre-broadcast eth_call simulation failed")?;
+                    let provider_nonce = if local_next_nonce.is_none() {
+                        let nonce: String = operation
+                            .rpc
+                            .request(
+                                "eth_getTransactionCount",
+                                json!([
+                                    format!("{signer_address:#x}"),
+                                    operation.block_parameter()
+                                ]),
+                            )
+                            .await?;
+                        Some(
+                            parse_quantity_u64(&nonce)
+                                .context("parsing confirmed Ethereum signer nonce")?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok((operation.clock, provider_nonce))
+                }
+            })
+            .await?;
+        self.ensure_fee_cap(&clock)?;
         tracing::debug!(
             event = "ethereum_transaction_simulation_succeeded",
             transaction.value_wei = %value,
@@ -1484,25 +1582,15 @@ impl ChainjumpContract {
         // The dedicated signer is never used outside this solver. Once the
         // first transaction has been persisted, the durable local sequence is
         // authoritative; provider mempools are allowed to differ. A new state
-        // domain initializes once from confirmed state at the common block.
+        // domain initializes once from confirmed state at the selected exact
+        // canonical block.
         let nonce = match local_next_nonce {
             Some(nonce) => nonce,
-            None => {
-                let nonce: String = self
-                    .request_consensus(
-                        "eth_getTransactionCount",
-                        json!([
-                            format!("{:#x}", signer.address()),
-                            format!("0x{:x}", clock.number)
-                        ]),
-                    )
-                    .await?;
-                parse_quantity_u64(&nonce).context("parsing confirmed Ethereum signer nonce")?
-            }
+            None => provider_nonce.context("transaction preflight omitted provider nonce")?,
         };
         tracing::debug!(
             event = "ethereum_nonce_selected",
-            signer.address = %signer.address(),
+            signer.address = %signer_address,
             transaction.nonce = nonce,
             nonce.source = if local_next_nonce.is_some() {
                 "durable_state"
@@ -1567,11 +1655,11 @@ impl ChainjumpContract {
             transaction.hash = %transaction.hash,
             transaction.nonce = transaction.nonce,
             transaction.raw_bytes = transaction.raw.len(),
-            provider.count = self.broadcast_rpcs.len(),
+            provider.count = self.rpcs.len(),
             "offering exact persisted Ethereum transaction to every configured provider"
         );
         let mut attempts = tokio::task::JoinSet::new();
-        for (index, rpc) in self.broadcast_rpcs.iter().cloned().enumerate() {
+        for (index, rpc) in self.rpcs.iter().cloned().enumerate() {
             let raw = transaction.raw.clone();
             let expected = transaction.hash;
             attempts
@@ -1615,7 +1703,7 @@ impl ChainjumpContract {
                 transaction.hash = %transaction.hash,
                 provider.accepted_count = accepted,
                 provider.failed_count = failures.len(),
-                provider.configured_count = self.broadcast_rpcs.len(),
+                provider.configured_count = self.rpcs.len(),
                 elapsed_ms = started.elapsed().as_millis(),
                 "persisted Ethereum transaction reached at least one but not every provider"
             );
@@ -1624,7 +1712,7 @@ impl ChainjumpContract {
                 event = "ethereum_broadcast_completed",
                 transaction.hash = %transaction.hash,
                 provider.accepted_count = accepted,
-                provider.configured_count = self.broadcast_rpcs.len(),
+                provider.configured_count = self.rpcs.len(),
                 elapsed_ms = started.elapsed().as_millis(),
                 "persisted Ethereum transaction reached every configured provider"
             );
@@ -1643,8 +1731,7 @@ impl ChainjumpContract {
             transaction.hash = %transaction_hash,
             confirmations = self.confirmations,
             timeout_seconds = self.receipt_timeout.as_secs(),
-            provider.selected_count = self.rpcs.len(),
-            provider.read_policy = self.read_policy.name(),
+            provider.configured_count = self.rpcs.len(),
             "waiting for canonical Ethereum transaction receipt"
         );
         loop {
@@ -1658,153 +1745,207 @@ impl ChainjumpContract {
                 );
                 bail!("timed out waiting for EVM receipt");
             }
-            let view = self.polling_read_view().await?;
-            let receipts = view
-                .request_all::<Option<RpcReceipt>>(
-                    "eth_getTransactionReceipt",
-                    json!([format!("{transaction_hash:#x}")]),
-                )
-                .await?;
-            let observed_count = receipts
-                .iter()
-                .filter(|(_, receipt)| receipt.is_some())
-                .count();
-            tracing::debug!(
-                event = "ethereum_receipt_poll_completed",
-                transaction.hash = %transaction_hash,
-                provider.successful_count = receipts.len(),
-                provider.selected_count = view.rpcs.len(),
-                provider.read_policy = view.read_policy.name(),
-                provider.receipt_count = observed_count,
-                elapsed_ms = started.elapsed().as_millis(),
-                "polled current provider view for transaction receipt"
-            );
-            if receipts.iter().any(|(_, receipt)| receipt.is_some())
-                && receipts.iter().any(|(_, receipt)| receipt.is_none())
-            {
-                tracing::debug!(
-                    event = "ethereum_receipt_provider_visibility_mixed",
-                    transaction.hash = %transaction_hash,
-                    provider.receipt_count = observed_count,
-                    provider.successful_count = receipts.len(),
-                    provider.selected_count = view.rpcs.len(),
-                    retry_seconds = 3,
-                    "successful providers returned mixed receipt visibility"
-                );
-                sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-            if let Some(receipt) = receipts.first().and_then(|(_, receipt)| receipt.as_ref()) {
-                ensure!(
-                    receipts
-                        .iter()
-                        .skip(1)
-                        .all(|(_, candidate)| candidate.as_ref() == Some(receipt)),
-                    "Ethereum providers disagree on the transaction receipt"
-                );
-                let status = parse_quantity_u64(&receipt.status)?;
-                ensure!(status <= 1, "EVM receipt has an invalid status");
-                let block_number = parse_quantity_u64(&receipt.block_number)?;
-                let block_hash =
-                    B256::from_str(&receipt.block_hash).context("parsing receipt block hash")?;
-                let returned_hash =
-                    B256::from_str(&receipt.transaction_hash).context("parsing receipt tx hash")?;
-                ensure!(
-                    returned_hash == transaction_hash,
-                    "receipt has the wrong transaction hash"
-                );
-                let clock = view.latest_clock().await?;
-                let required = block_number
-                    .checked_add(self.confirmations - 1)
-                    .context("EVM confirmation height overflow")?;
-                tracing::debug!(
-                    event = "ethereum_receipt_observed",
-                    transaction.hash = %transaction_hash,
-                    receipt.block_number = block_number,
-                    receipt.block_hash = %block_hash,
-                    receipt.succeeded = status == 1,
-                    confirmations = self.confirmations,
-                    required_tip_block = required,
-                    observed_tip_block = clock.number,
-                    "observed matching Ethereum receipt"
-                );
-                if clock.number >= required {
-                    let canonical = view.block_clock(block_number).await?;
+            // Receipts do not accept an EIP-1898 block selector. Probe and
+            // order endpoints first, then independently validate the first
+            // positive receipt whose exact block is canonical at depth. A
+            // null receipt is never authoritative and cannot suppress a
+            // positive result from another healthy endpoint.
+            let candidates = self.read_candidates().await?;
+            let mut null_count = 0_usize;
+            let mut failure_count = 0_usize;
+            let mut positive_count = 0_usize;
+            for operation in candidates {
+                let index = operation.rpc.index;
+                let receipt = match operation
+                    .rpc
+                    .request::<Option<RpcReceipt>>(
+                        "eth_getTransactionReceipt",
+                        json!([format!("{transaction_hash:#x}")]),
+                    )
+                    .await
+                {
+                    Ok(Some(receipt)) => {
+                        positive_count += 1;
+                        receipt
+                    }
+                    Ok(None) => {
+                        null_count += 1;
+                        tracing::debug!(
+                            event = "ethereum_receipt_provider_pending",
+                            transaction.hash = %transaction_hash,
+                            provider.index = index,
+                            provider.head = operation.clock.number,
+                            "provider returned a non-authoritative null receipt"
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        failure_count += 1;
+                        let rendered = crate::logging::render_error(&error);
+                        tracing::warn!(
+                            event = "ethereum_receipt_provider_failed",
+                            transaction.hash = %transaction_hash,
+                            provider.index = index,
+                            error = rendered,
+                            "receipt provider failed; checking the next healthy endpoint"
+                        );
+                        continue;
+                    }
+                };
+                let validated = async {
+                    let status = parse_quantity_u64(&receipt.status)?;
+                    ensure!(status <= 1, "EVM receipt has an invalid status");
+                    let block_number = parse_quantity_u64(&receipt.block_number)?;
+                    let block_hash = B256::from_str(&receipt.block_hash)
+                        .context("parsing receipt block hash")?;
+                    let returned_hash = B256::from_str(&receipt.transaction_hash)
+                        .context("parsing receipt tx hash")?;
+                    ensure!(
+                        returned_hash == transaction_hash,
+                        "receipt has the wrong transaction hash"
+                    );
+                    let required = block_number
+                        .checked_add(self.confirmations - 1)
+                        .context("EVM confirmation height overflow")?;
+                    ensure!(
+                        operation.clock.number >= required,
+                        "receipt has not reached configured confirmation depth"
+                    );
+                    let canonical = operation.block_clock(block_number).await?;
                     ensure!(
                         canonical.hash == block_hash,
                         "receipt block is no longer canonical"
                     );
-                    let receipt = ConfirmedReceipt {
+                    Ok::<_, anyhow::Error>(ConfirmedReceipt {
                         transaction_hash,
                         block_number,
                         block_hash,
                         succeeded: status == 1,
-                    };
-                    tracing::info!(
-                        event = "ethereum_receipt_confirmed",
-                        transaction.hash = %receipt.transaction_hash,
-                        receipt.block_number = receipt.block_number,
-                        receipt.block_hash = %receipt.block_hash,
-                        receipt.succeeded = receipt.succeeded,
-                        confirmations = self.confirmations,
-                        confirmation_tip_block = clock.number,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "Ethereum receipt reached configured canonical depth"
-                    );
-                    return Ok(receipt);
+                    })
                 }
-                tracing::debug!(
-                    event = "ethereum_receipt_confirmation_pending",
-                    transaction.hash = %transaction_hash,
-                    receipt.block_number = block_number,
-                    required_tip_block = required,
-                    observed_tip_block = clock.number,
-                    remaining_blocks = required - clock.number,
-                    retry_seconds = 3,
-                    "receipt exists but has not reached configured canonical depth"
-                );
-            } else {
-                tracing::debug!(
-                    event = "ethereum_receipt_not_found",
-                    transaction.hash = %transaction_hash,
-                    retry_seconds = 3,
-                    "transaction receipt is not yet visible"
-                );
+                .await;
+                match validated {
+                    Ok(receipt) => {
+                        tracing::info!(
+                            event = "ethereum_receipt_confirmed",
+                            transaction.hash = %receipt.transaction_hash,
+                            receipt.block_number = receipt.block_number,
+                            receipt.block_hash = %receipt.block_hash,
+                            receipt.succeeded = receipt.succeeded,
+                            provider.index = index,
+                            confirmations = self.confirmations,
+                            confirmation_tip_block = operation.clock.number,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "one healthy provider returned a matching canonical receipt at configured depth"
+                        );
+                        return Ok(receipt);
+                    }
+                    Err(error) => {
+                        let rendered = crate::logging::render_error(&error);
+                        tracing::debug!(
+                            event = "ethereum_receipt_positive_not_ready",
+                            transaction.hash = %transaction_hash,
+                            provider.index = index,
+                            provider.head = operation.clock.number,
+                            error = rendered,
+                            "freshest positive receipt was not yet acceptable; refusing to validate it through an older provider"
+                        );
+                        // A successful positive response is state evidence, not
+                        // an endpoint failure. An older provider could still
+                        // consider an orphaned receipt canonical, so do not let
+                        // failover hide a failed receipt invariant.
+                        break;
+                    }
+                }
             }
+            tracing::debug!(
+                event = "ethereum_receipt_poll_pending",
+                transaction.hash = %transaction_hash,
+                provider.positive_count = positive_count,
+                provider.null_count = null_count,
+                provider.failure_count = failure_count,
+                elapsed_ms = started.elapsed().as_millis(),
+                retry_seconds = 3,
+                "no provider supplied a canonical receipt at configured depth"
+            );
             sleep(Duration::from_secs(3)).await;
         }
     }
 
-    async fn call(
+    async fn logs(
         &self,
-        calldata: Vec<u8>,
-        from: Option<Address>,
-        value: Option<U256>,
-    ) -> Result<Vec<u8>> {
-        self.call_with_gas(calldata, from, value, None).await
+        name: &'static str,
+        _from: u64,
+        to: u64,
+        filter: Value,
+    ) -> Result<Vec<RpcLog>> {
+        self.execute_read(name, move |operation| {
+            let filter = filter.clone();
+            async move {
+                if operation.clock.number < to {
+                    return Err(integrity_failure(
+                        "freshest Ethereum provider is behind the requested log range",
+                    ));
+                }
+                let before = operation.block_clock(to).await?;
+                let logs: Vec<RpcLog> = operation
+                    .rpc
+                    .request("eth_getLogs", json!([filter]))
+                    .await?;
+                let after = operation.block_clock(to).await?;
+                if before.hash != after.hash {
+                    return Err(ReadOperationError::Provider(anyhow::anyhow!(
+                        "Ethereum log-range anchor changed during the operation"
+                    )));
+                }
+                Ok(logs)
+            }
+        })
+        .await
+    }
+}
+
+impl EthereumReadOperation {
+    fn block_parameter(&self) -> Value {
+        canonical_block(self.clock.hash)
     }
 
-    async fn call_with_gas(
+    async fn block_clock(&self, number: u64) -> Result<ChainClock> {
+        let block: RpcBlock = self
+            .rpc
+            .request(
+                "eth_getBlockByNumber",
+                json!([format!("0x{number:x}"), false]),
+            )
+            .await?;
+        let clock = parse_clock(block, "numbered")?;
+        ensure!(
+            clock.number == number,
+            "Ethereum RPC returned the wrong numbered block"
+        );
+        tracing::debug!(
+            event = "ethereum_numbered_block_validated",
+            provider.index = self.rpc.index,
+            block.number = clock.number,
+            block.hash = %clock.hash,
+            block.timestamp = clock.timestamp,
+            block.base_fee_wei_per_gas = %clock.base_fee_per_gas,
+            "validated numbered block through the operation's pinned provider"
+        );
+        Ok(clock)
+    }
+
+    async fn call_at(
         &self,
+        contract: Address,
         calldata: Vec<u8>,
         from: Option<Address>,
         value: Option<U256>,
         gas_limit: Option<u64>,
+        block_hash: Option<B256>,
     ) -> Result<Vec<u8>> {
-        let calldata_bytes = calldata.len();
-        tracing::debug!(
-            event = "ethereum_contract_call_started",
-            contract.address = %self.address,
-            call.calldata_bytes = calldata_bytes,
-            call.from = ?from,
-            call.value_wei = ?value,
-            call.gas_limit = ?gas_limit,
-            provider.selected_count = self.rpcs.len(),
-            provider.read_policy = self.read_policy.name(),
-            "executing provider-agreed eth_call without logging calldata"
-        );
         let mut transaction = serde_json::Map::new();
-        transaction.insert("to".into(), json!(format!("{:#x}", self.address)));
+        transaction.insert("to".into(), json!(format!("{contract:#x}")));
         transaction.insert("data".into(), json!(format!("0x{}", hex::encode(calldata))));
         if let Some(from) = from {
             transaction.insert("from".into(), json!(format!("{from:#x}")));
@@ -1815,137 +1956,109 @@ impl ChainjumpContract {
         if let Some(gas_limit) = gas_limit {
             transaction.insert("gas".into(), json!(format!("0x{gas_limit:x}")));
         }
+        let block = canonical_block(block_hash.unwrap_or(self.clock.hash));
         let output: String = self
-            .request_consensus("eth_call", json!([Value::Object(transaction), "latest"]))
+            .rpc
+            .request("eth_call", json!([Value::Object(transaction), block]))
             .await?;
-        let output = decode_data(&output)?;
-        tracing::debug!(
-            event = "ethereum_contract_call_completed",
-            contract.address = %self.address,
-            call.calldata_bytes = calldata_bytes,
-            call.output_bytes = output.len(),
-            "decoded provider-agreed eth_call result"
-        );
-        Ok(output)
+        decode_data(&output)
     }
 
-    async fn decode_call<C>(&self, call: C) -> Result<C::Return>
-    where
-        C: alloy::sol_types::SolCall,
-    {
-        let output = self.call(call.abi_encode(), None, None).await?;
-        C::abi_decode_returns(&output).context("decoding immutable getter")
+    async fn live_swap(&self, contract: Address, swap_id: [u8; 32]) -> Result<LiveSwap> {
+        let output = self
+            .call_at(
+                contract,
+                IEthXmrIntentSwap::getSwapCall {
+                    swapId: B256::from(swap_id),
+                }
+                .abi_encode(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+        decode_live_swap(&output)
+    }
+
+    async fn transaction_used(
+        &self,
+        contract: Address,
+        txid: [u8; 32],
+        block_hash: Option<B256>,
+    ) -> Result<bool> {
+        let output = self
+            .call_at(
+                contract,
+                IEthXmrIntentSwap::usedTxidCall {
+                    txid: B256::from(txid),
+                }
+                .abi_encode(),
+                None,
+                None,
+                None,
+                block_hash,
+            )
+            .await?;
+        IEthXmrIntentSwap::usedTxidCall::abi_decode_returns(&output)
+            .context("decoding usedTxid result")
     }
 }
 
-async fn request_from<T>(
-    rpcs: &[EthereumRpc],
-    method: &str,
-    params: Value,
-    address: Address,
-    expected_code_hash: B256,
-    policy: ProviderReadPolicy,
-) -> Result<Vec<(usize, T)>>
+fn canonical_block(block_hash: B256) -> Value {
+    json!({
+        "blockHash": format!("{block_hash:#x}"),
+        "requireCanonical": true
+    })
+}
+
+async fn decode_call_at<C>(
+    operation: &EthereumReadOperation,
+    contract: Address,
+    call: C,
+) -> Result<C::Return>
 where
-    T: DeserializeOwned + Send + 'static,
+    C: alloy::sol_types::SolCall,
 {
-    let started = Instant::now();
+    let output = operation
+        .call_at(contract, call.abi_encode(), None, None, None, None)
+        .await?;
+    C::abi_decode_returns(&output).context("decoding immutable getter")
+}
+
+fn decode_live_swap(output: &[u8]) -> Result<LiveSwap> {
+    let swap = IEthXmrIntentSwap::getSwapCall::abi_decode_returns(output)
+        .context("decoding getSwap result")?;
+    Ok(LiveSwap {
+        user: swap.user,
+        recipient_address: swap.recipientAddress.to_vec(),
+        eth_principal: swap.ethPrincipal,
+        best_solver: swap.bestSolver,
+        best_xmr_amount: swap.bestXmrAmount,
+        min_payment_height: swap.minPaymentHeight,
+        randomx_difficulty: swap.randomxDifficulty,
+        auction_end_timestamp: swap.auctionEndTimestamp,
+        deadline_timestamp: swap.deadlineTimestamp,
+    })
+}
+
+fn log_live_swap(swap_id: [u8; 32], live: &LiveSwap, clock: &ChainClock) {
     tracing::debug!(
-        event = "ethereum_parallel_request_started",
-        rpc.method = method,
-        provider.count = rpcs.len(),
-        provider.read_policy = policy.name(),
-        "dispatching Ethereum request to provider view"
+        event = "ethereum_live_swap_observed",
+        swap_id = %B256::from(swap_id),
+        block.number = clock.number,
+        block.hash = %clock.hash,
+        intent.user = %live.user,
+        intent.eth_principal_wei = %live.eth_principal,
+        intent.best_solver = %live.best_solver,
+        intent.best_xmr_atomic = live.best_xmr_amount,
+        intent.minimum_payment_height = live.min_payment_height,
+        intent.randomx_difficulty = %live.randomx_difficulty,
+        intent.auction_end_timestamp = %live.auction_end_timestamp,
+        intent.deadline_timestamp = %live.deadline_timestamp,
+        intent.recipient_bytes = live.recipient_address.len(),
+        "read and decoded live swap at one exact block without logging its Monero recipient"
     );
-    let mut requests = tokio::task::JoinSet::new();
-    for rpc in rpcs.iter().cloned() {
-        let index = rpc.index;
-        let host = rpc.url.host_str().unwrap_or("unknown").to_owned();
-        let method = method.to_owned();
-        let params = params.clone();
-        requests.spawn(async move {
-            let result = async {
-                rpc.attest(address, expected_code_hash).await?;
-                rpc.request::<T>(&method, params).await
-            }
-            .await;
-            (index, host, result)
-        });
-    }
-    let mut values = Vec::with_capacity(rpcs.len());
-    let mut failures = Vec::new();
-    while let Some(result) = requests.join_next().await {
-        let (index, host, result) = result.context("joining Ethereum provider request")?;
-        match result {
-            Ok(value) => values.push((index, value)),
-            Err(error) => {
-                let error_chain = crate::logging::render_error(&error);
-                tracing::debug!(
-                    event = "ethereum_provider_read_failed",
-                    provider.index = index,
-                    provider.host = host,
-                    provider.read_policy = policy.name(),
-                    rpc.method = method,
-                    error = error_chain,
-                    "Ethereum provider did not return a usable read response"
-                );
-                failures.push((index, error));
-            }
-        }
-    }
-    values.sort_by_key(|(index, _)| *index);
-    failures.sort_by_key(|(index, _)| *index);
-    ensure!(
-        values.len() + failures.len() == rpcs.len(),
-        "Ethereum provider response count mismatch"
-    );
-    let successful_indices = values.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-    let failed_indices = failures.iter().map(|(index, _)| *index).collect::<Vec<_>>();
-    if policy == ProviderReadPolicy::StrictAll && !failures.is_empty() {
-        let (index, error) = failures.remove(0);
-        return Err(error).with_context(|| {
-            format!(
-                "Ethereum provider {index} failed {method}; failed provider indices: {failed_indices:?}"
-            )
-        });
-    }
-    if values.is_empty() {
-        let (index, error) = failures
-            .into_iter()
-            .next()
-            .context("Ethereum provider view contained no endpoint")?;
-        return Err(error).with_context(|| {
-            format!(
-                "no attested Ethereum provider successfully completed {method}; first failed provider {index}; failed provider indices: {failed_indices:?}"
-            )
-        });
-    }
-    if !failures.is_empty() {
-        tracing::warn!(
-            event = "ethereum_provider_read_partially_completed",
-            rpc.method = method,
-            provider.successful_indices = ?successful_indices,
-            provider.failed_indices = ?failed_indices,
-            provider.successful_count = values.len(),
-            provider.failed_count = failures.len(),
-            provider.selected_count = rpcs.len(),
-            provider.read_policy = policy.name(),
-            elapsed_ms = started.elapsed().as_millis(),
-            "retained the successful committed-read subset for agreement validation"
-        );
-    }
-    tracing::debug!(
-        event = "ethereum_parallel_request_completed",
-        rpc.method = method,
-        provider.successful_indices = ?successful_indices,
-        provider.successful_count = values.len(),
-        provider.failed_count = failed_indices.len(),
-        provider.selected_count = rpcs.len(),
-        provider.read_policy = policy.name(),
-        elapsed_ms = started.elapsed().as_millis(),
-        "received usable Ethereum responses under the current read policy"
-    );
-    Ok(values)
 }
 
 async fn broadcast_via_provider(rpc: &EthereumRpc, raw: &[u8], expected_hash: B256) -> Result<()> {
@@ -2010,11 +2123,21 @@ async fn broadcast_via_provider(rpc: &EthereumRpc, raw: &[u8], expected_hash: B2
 }
 
 #[derive(Deserialize)]
-struct RpcEnvelope<T> {
+struct RpcEnvelope {
     jsonrpc: Option<String>,
     id: Option<Value>,
-    result: Option<T>,
+    #[serde(default, deserialize_with = "deserialize_present_rpc_result")]
+    result: Option<Value>,
     error: Option<RpcError>,
+}
+
+fn deserialize_present_rpc_result<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -2505,11 +2628,6 @@ mod tests {
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(11, B256::repeat_byte(0x33)),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
                 params: json!(["0xa", false]),
                 result: rpc_block(10, receipt_block_hash),
             },
@@ -2539,11 +2657,6 @@ mod tests {
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(11, B256::repeat_byte(0x34)),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
                 params: json!(["0xa", false]),
                 result: rpc_block(10, receipt_block_hash),
             },
@@ -2570,11 +2683,6 @@ mod tests {
                     "blockHash": format!("{receipt_block_hash:#x}"),
                     "status": "0x1"
                 }),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(33, B256::repeat_byte(0x66)),
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
@@ -2639,6 +2747,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anchor_mismatch_is_not_hidden_by_confirmation_failover() {
+        let anchor_hash = B256::repeat_byte(0xa4);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(11, B256::repeat_byte(0xa5)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, B256::repeat_byte(0xa6)),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(11, B256::repeat_byte(0xa7)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+
+        let error = contract
+            .wait_canonical_confirmations(10, anchor_hash)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("anchor block is no longer canonical")
+        );
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn fresh_intent_anchor_requires_a_canonical_successor_before_live_read() {
         let creation_hash = B256::repeat_byte(0xa4);
         let (url, server) = serve_rpc(vec![RpcExpectation {
@@ -2698,7 +2842,7 @@ mod tests {
                 params: json!(["0x64", false]),
                 result: rpc_block(100, creation_hash),
             },
-            live_swap_expectation(swap_id, &changed),
+            live_swap_expectation(swap_id, &changed, B256::repeat_byte(0xa9)),
         ]);
         let contract = test_contract(url, 2);
         let error = contract
@@ -2725,7 +2869,7 @@ mod tests {
                 params: json!(["0x64", false]),
                 result: rpc_block(100, creation_hash),
             },
-            live_swap_expectation(swap_id, &expected),
+            live_swap_expectation(swap_id, &expected, B256::repeat_byte(0xab)),
         ]);
         let contract = test_contract(url, 2);
         contract
@@ -2736,80 +2880,234 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secondary_provider_disagreement_fails_closed() {
-        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
-            method: "eth_getBlockByNumber",
-            params: json!(["0xa", false]),
-            result: rpc_block(10, B256::repeat_byte(0xb1)),
-        }]);
-        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
-            method: "eth_getBlockByNumber",
-            params: json!(["0xa", false]),
-            result: rpc_block(10, B256::repeat_byte(0xb2)),
-        }]);
-        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        assert!(contract.block_clock(10).await.is_err());
-        primary.join().unwrap();
-        secondary.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn strict_view_rejects_a_failed_provider_despite_a_healthy_response() {
-        let block_hash = B256::repeat_byte(0xb3);
-        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
-            method: "eth_getBlockByNumber",
-            params: json!(["0xa", false]),
-            result: rpc_block(10, block_hash),
-        }]);
-        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
-            method: "eth_getBlockByNumber",
-            params: json!(["0xa", false]),
-            result: Value::Null,
-        }]);
-        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let error = contract.block_clock(10).await.unwrap_err();
-        assert!(error.to_string().contains("provider 1 failed"));
-        primary.join().unwrap();
-        secondary.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn latest_clock_uses_lowest_agreed_provider_height() {
-        let common_hash = B256::repeat_byte(0xb3);
+    async fn multi_read_operation_discards_partial_results_before_failover() {
+        let swap_id = [0x12; 32];
+        let creation_hash = B256::repeat_byte(0xac);
+        let head_hash = B256::repeat_byte(0xad);
+        let expected = sample_live_swap();
         let (primary_url, primary) = serve_rpc(vec![
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
-                result: rpc_block(12, B256::repeat_byte(0xb4)),
+                result: rpc_block(101, head_hash),
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
+                params: json!(["0x64", false]),
+                result: rpc_block(100, creation_hash),
+            },
+            RpcExpectation {
+                method: "eth_call",
+                params: live_swap_expectation(swap_id, &expected, head_hash).params,
+                result: Value::Null,
             },
         ]);
         let (secondary_url, secondary) = serve_rpc(vec![
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
-                result: rpc_block(10, common_hash),
+                result: rpc_block(101, head_hash),
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
+                params: json!(["0x64", false]),
+                result: rpc_block(100, creation_hash),
             },
+            live_swap_expectation(swap_id, &expected, head_hash),
         ]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let clock = contract.latest_clock().await.unwrap();
-        assert_eq!(clock.number, 10);
-        assert_eq!(clock.hash, common_hash);
+        contract
+            .validate_intent_creation_anchor(swap_id, 100, creation_hash, &expected)
+            .await
+            .unwrap();
         primary.join().unwrap();
         secondary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn latest_clock_accepts_two_block_skew_but_rejects_three() {
+    async fn proof_context_reads_live_state_and_txid_usage_at_one_block_hash() {
+        let swap_id = [0x14; 32];
+        let txid = [0x15; 32];
+        let head_hash = B256::repeat_byte(0xb2);
+        let expected = sample_live_swap();
+        let used_calldata = IEthXmrIntentSwap::usedTxidCall {
+            txid: B256::from(txid),
+        }
+        .abi_encode();
+        let used_output = IEthXmrIntentSwap::usedTxidCall::abi_encode_returns(&false);
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, head_hash),
+            },
+            live_swap_expectation(swap_id, &expected, head_hash),
+            RpcExpectation {
+                method: "eth_call",
+                params: json!([{
+                    "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                    "data": format!("0x{}", hex::encode(used_calldata)),
+                }, canonical_block(head_hash)]),
+                result: json!(format!("0x{}", hex::encode(used_output))),
+            },
+        ]);
+        let contract = test_contract(url, 2);
+
+        let (snapshot, used) = contract
+            .live_swap_and_transaction_usage(swap_id, txid)
+            .await
+            .unwrap();
+
+        assert_eq!(snapshot.live, expected);
+        assert_eq!(snapshot.clock.hash, head_hash);
+        assert!(!used);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn integrity_failure_is_not_hidden_by_stale_provider_failover() {
+        let swap_id = [0x13; 32];
+        let creation_hash = B256::repeat_byte(0xae);
+        let replacement_hash = B256::repeat_byte(0xaf);
+        let expected = sample_live_swap();
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, B256::repeat_byte(0xb0)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, replacement_hash),
+            },
+        ]);
+        // This endpoint participates in freshness discovery but has no
+        // operation expectations. An incorrect failover would therefore
+        // replace the semantic error below with an all-providers-failed error.
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(101, B256::repeat_byte(0xb1)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+
+        let error = contract
+            .validate_intent_creation_anchor(swap_id, 100, creation_hash, &expected)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("creation block was replaced"));
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_exposure_rejects_same_height_hash_conflict() {
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb1)),
+        }]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb2)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        let error = contract
+            .ensure_new_exposure_provider_health()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("different hashes"));
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_read_succeeds_without_querying_a_lower_priority_provider() {
+        let block_hash = B256::repeat_byte(0xb3);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(11, B256::repeat_byte(0xb4)),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, block_hash),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb5)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        assert_eq!(contract.block_clock(10).await.unwrap().hash, block_hash);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn latest_clock_uses_the_freshest_healthy_provider() {
+        let freshest_hash = B256::repeat_byte(0xb4);
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(12, freshest_hash),
+        }]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, B256::repeat_byte(0xb3)),
+        }]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        let clock = contract.latest_clock().await.unwrap();
+        assert_eq!(clock.number, 12);
+        assert_eq!(clock.hash, freshest_hash);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_head_timestamp_bounds_exclude_stale_and_future_views() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (stale_url, stale) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block_at(20, B256::repeat_byte(0xb5), now - 31),
+        }]);
+        let (current_url, current) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block_at(19, B256::repeat_byte(0xb6), now),
+        }]);
+        let mut contract = test_contract_with_urls(vec![stale_url, current_url], 2);
+        contract.maximum_block_age = Duration::from_secs(30);
+        contract.maximum_block_future = Duration::from_secs(5);
+        assert_eq!(contract.latest_clock().await.unwrap().number, 19);
+        stale.join().unwrap();
+        current.join().unwrap();
+
+        let (future_url, future) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block_at(21, B256::repeat_byte(0xb7), now + 60),
+        }]);
+        let mut contract = test_contract(future_url, 2);
+        contract.maximum_block_age = Duration::from_secs(30);
+        contract.maximum_block_future = Duration::from_secs(5);
+        assert!(contract.latest_clock().await.is_err());
+        future.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_exposure_circuit_breaker_rejects_excessive_skew() {
         let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
             method: "eth_getBlockByNumber",
             params: json!(["latest", false]),
@@ -2821,29 +3119,23 @@ mod tests {
             result: rpc_block(10, B256::repeat_byte(0xb6)),
         }]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        assert!(contract.latest_clock().await.is_err());
+        assert!(
+            contract
+                .ensure_new_exposure_provider_health()
+                .await
+                .is_err()
+        );
         primary.join().unwrap();
         secondary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn committed_view_uses_freshest_common_chain_beyond_new_work_skew() {
-        let common_hash = B256::repeat_byte(0xb7);
+    async fn committed_reads_use_freshest_provider_while_broadcast_fans_out() {
         let freshest_hash = B256::repeat_byte(0xb8);
         let raw = vec![0x02, 0x12, 0x34];
         let transaction_hash = keccak256(&raw);
         let raw_text = format!("0x{}", hex::encode(&raw));
         let (primary_url, primary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, freshest_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
-            },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
@@ -2859,12 +3151,7 @@ mod tests {
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
-                result: rpc_block(10, common_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
+                result: rpc_block(10, B256::repeat_byte(0xb7)),
             },
             RpcExpectation {
                 method: "eth_sendRawTransaction",
@@ -2873,9 +3160,8 @@ mod tests {
             },
         ]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let committed = contract.freshest_provider_view().await.unwrap();
-        assert_eq!(committed.rpcs.len(), 1);
-        assert_eq!(committed.broadcast_rpcs.len(), 2);
+        let committed = contract;
+        assert_eq!(committed.rpcs.len(), 2);
         assert_eq!(committed.latest_clock().await.unwrap().number, 13);
         let transaction = SignedTransaction {
             hash: transaction_hash,
@@ -2896,62 +3182,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_selection_tolerates_failed_common_anchor_endpoints() {
+    async fn committed_read_ignores_lagging_provider_without_ancestor_voting() {
         let lagging_hash = B256::repeat_byte(0xbf);
         let latest_hash = B256::repeat_byte(0xc0);
-        let (primary_url, primary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, lagging_hash),
-            },
-        ]);
-        let (secondary_url, secondary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: Value::Null,
-            },
-        ]);
-        let (tertiary_url, tertiary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(10, lagging_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: Value::Null,
-            },
-        ]);
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(13, latest_hash),
+        }]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(13, latest_hash),
+        }]);
+        let (tertiary_url, tertiary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, lagging_hash),
+        }]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url, tertiary_url], 2);
-        let committed = contract.freshest_provider_view().await.unwrap();
-        assert_eq!(
-            committed
-                .rpcs
-                .iter()
-                .map(|rpc| rpc.index)
-                .collect::<Vec<_>>(),
-            vec![0, 1]
-        );
+        assert_eq!(contract.latest_clock().await.unwrap().hash, latest_hash);
         primary.join().unwrap();
         secondary.join().unwrap();
         tertiary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn committed_view_continues_through_an_agreeing_healthy_subset() {
+    async fn failed_read_restarts_on_the_next_provider() {
         let latest_hash = B256::repeat_byte(0xb9);
         let numbered_hash = B256::repeat_byte(0xba);
         let (primary_url, primary) = serve_rpc(vec![
@@ -2963,7 +3220,7 @@ mod tests {
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["0xa", false]),
-                result: rpc_block(10, numbered_hash),
+                result: Value::Null,
             },
         ]);
         let (secondary_url, secondary) = serve_rpc(vec![
@@ -2975,14 +3232,11 @@ mod tests {
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["0xa", false]),
-                result: Value::Null,
+                result: rpc_block(10, numbered_hash),
             },
         ]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let committed = contract.freshest_provider_view().await.unwrap();
-        assert_eq!(committed.rpcs.len(), 2);
-        assert!(!committed.has_full_provider_view());
-        let clock = committed.block_clock(10).await.unwrap();
+        let clock = contract.block_clock(10).await.unwrap();
         assert_eq!(clock.number, 10);
         assert_eq!(clock.hash, numbered_hash);
         primary.join().unwrap();
@@ -2990,31 +3244,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_canonical_wait_reselects_when_the_original_cohort_stalls() {
+    async fn canonical_wait_selects_fresh_provider_when_primary_stalls() {
         let stalled_hash = B256::repeat_byte(0xc7);
         let fresh_hash = B256::repeat_byte(0xc8);
-        let (primary_url, primary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0x64", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0x64", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-        ]);
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(100, stalled_hash),
+        }]);
         let (secondary_url, secondary) = serve_rpc(vec![
             RpcExpectation {
                 method: "eth_getBlockByNumber",
@@ -3026,30 +3263,8 @@ mod tests {
                 params: json!(["0x64", false]),
                 result: rpc_block(100, stalled_hash),
             },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(101, fresh_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(101, fresh_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0x64", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0x64", false]),
-                result: rpc_block(100, stalled_hash),
-            },
         ]);
-        let mut committed = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        committed.rpcs = vec![committed.broadcast_rpcs[0].clone()];
-        committed.read_policy = ProviderReadPolicy::AvailableAgreement;
+        let committed = test_contract_with_urls(vec![primary_url, secondary_url], 2);
 
         let confirmation = committed
             .wait_canonical_confirmations(100, stalled_hash)
@@ -3062,7 +3277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_view_still_rejects_conflicting_successful_responses() {
+    async fn read_operation_does_not_vote_on_unused_provider_responses() {
         let latest_hash = B256::repeat_byte(0xbb);
         let (primary_url, primary) = serve_rpc(vec![
             RpcExpectation {
@@ -3076,28 +3291,20 @@ mod tests {
                 result: rpc_block(10, B256::repeat_byte(0xbc)),
             },
         ]);
-        let (secondary_url, secondary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, B256::repeat_byte(0xbd)),
-            },
-        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(13, latest_hash),
+        }]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let committed = contract.freshest_provider_view().await.unwrap();
-        let error = committed.block_clock(10).await.unwrap_err();
-        assert!(error.to_string().contains("providers disagree"));
+        let clock = contract.block_clock(10).await.unwrap();
+        assert_eq!(clock.hash, B256::repeat_byte(0xbc));
         primary.join().unwrap();
         secondary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn committed_view_requires_one_successful_attested_response() {
+    async fn read_operation_requires_one_successful_provider() {
         let latest_hash = B256::repeat_byte(0xbe);
         let provider = || {
             vec![
@@ -3116,79 +3323,56 @@ mod tests {
         let (primary_url, primary) = serve_rpc(provider());
         let (secondary_url, secondary) = serve_rpc(provider());
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let committed = contract.freshest_provider_view().await.unwrap();
-        let error = committed.block_clock(10).await.unwrap_err();
+        let error = contract.block_clock(10).await.unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("no attested Ethereum provider successfully completed")
+                .contains("every eligible Ethereum provider failed")
         );
         primary.join().unwrap();
         secondary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn committed_view_rejects_a_visible_fork() {
+    async fn new_exposure_rejects_provider_skew_without_ancestor_voting() {
         let common_hash = B256::repeat_byte(0xba);
-        let (primary_url, primary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, B256::repeat_byte(0xb9)),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xc", false]),
-                result: rpc_block(12, B256::repeat_byte(0xbb)),
-            },
-        ]);
-        let (secondary_url, secondary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(12, B256::repeat_byte(0xbc)),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xc", false]),
-                result: rpc_block(12, B256::repeat_byte(0xbc)),
-            },
-        ]);
-        let (tertiary_url, tertiary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(10, common_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, common_hash),
-            },
-        ]);
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(13, B256::repeat_byte(0xb9)),
+        }]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(12, B256::repeat_byte(0xbc)),
+        }]);
+        let (tertiary_url, tertiary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(10, common_hash),
+        }]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url, tertiary_url], 2);
-        let error = contract.freshest_provider_view().await.err().unwrap();
-        assert!(error.to_string().contains("lagging provider block"));
+        let error = contract
+            .ensure_new_exposure_provider_health()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("configured new-exposure bound"));
         primary.join().unwrap();
         secondary.join().unwrap();
         tertiary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn committed_view_can_use_the_only_reachable_provider() {
+    async fn read_can_use_the_only_reachable_eip1898_provider() {
         let runtime = vec![0x60, 0x00];
         let expected_code_hash = keccak256(&runtime);
+        let head_hash = B256::repeat_byte(0xbc);
         let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, head_hash),
+            },
             RpcExpectation {
                 method: "eth_chainId",
                 params: json!([]),
@@ -3196,18 +3380,11 @@ mod tests {
             },
             RpcExpectation {
                 method: "eth_getCode",
-                params: json!([format!("{:#x}", Address::repeat_byte(0x88)), "latest"]),
+                params: json!([
+                    format!("{:#x}", Address::repeat_byte(0x88)),
+                    canonical_block(head_hash)
+                ]),
                 result: json!(format!("0x{}", hex::encode(runtime))),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, B256::repeat_byte(0xbc)),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, B256::repeat_byte(0xbc)),
             },
         ]);
         let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3217,80 +3394,60 @@ mod tests {
         drop(unavailable);
         let mut contract = test_contract_with_urls(vec![primary_url, unavailable_url], 2);
         contract.expected_code_hash = expected_code_hash;
-        for rpc in &mut contract.broadcast_rpcs {
+        for rpc in &mut contract.rpcs {
             rpc.attested = Arc::new(Mutex::new(false));
         }
-        let committed = contract.freshest_provider_view().await.unwrap();
-        assert_eq!(committed.rpcs.len(), 1);
+        let committed = contract;
+        assert_eq!(committed.rpcs.len(), 2);
         assert_eq!(committed.latest_clock().await.unwrap().number, 13);
         primary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn secondary_receipt_disagreement_fails_closed() {
+    async fn first_canonical_positive_receipt_needs_no_provider_vote() {
         let transaction_hash = B256::repeat_byte(0xc1);
-        let receipt = |block_hash: B256| RpcExpectation {
-            method: "eth_getTransactionReceipt",
-            params: json!([format!("{transaction_hash:#x}")]),
-            result: json!({
-                "transactionHash": format!("{transaction_hash:#x}"),
-                "blockNumber": "0xa",
-                "blockHash": format!("{block_hash:#x}"),
-                "status": "0x1"
-            }),
-        };
-        let (primary_url, primary) = serve_rpc(vec![receipt(B256::repeat_byte(0xc2))]);
-        let (secondary_url, secondary) = serve_rpc(vec![receipt(B256::repeat_byte(0xc3))]);
+        let receipt_hash = B256::repeat_byte(0xc2);
+        let head_hash = B256::repeat_byte(0xc0);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, head_hash),
+            },
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({
+                    "transactionHash": format!("{transaction_hash:#x}"),
+                    "blockNumber": "0xa",
+                    "blockHash": format!("{receipt_hash:#x}"),
+                    "status": "0x1"
+                }),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, receipt_hash),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(13, head_hash),
+        }]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        assert!(contract.wait_confirmed(transaction_hash).await.is_err());
+        let receipt = contract.wait_confirmed(transaction_hash).await.unwrap();
+        assert_eq!(receipt.block_hash, receipt_hash);
         primary.join().unwrap();
         secondary.join().unwrap();
     }
 
     #[tokio::test]
-    async fn committed_receipt_recovery_tolerates_one_failed_provider() {
+    async fn receipt_recovery_tolerates_one_null_provider() {
         let transaction_hash = B256::repeat_byte(0xc4);
         let latest_hash = B256::repeat_byte(0xc5);
         let receipt_block_hash = B256::repeat_byte(0xc6);
-        let receipt = RpcExpectation {
-            method: "eth_getTransactionReceipt",
-            params: json!([format!("{transaction_hash:#x}")]),
-            result: json!({
-                "transactionHash": format!("{transaction_hash:#x}"),
-                "blockNumber": "0xa",
-                "blockHash": format!("{receipt_block_hash:#x}"),
-                "status": "0x1"
-            }),
-        };
         let (primary_url, primary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
-            receipt,
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0xa", false]),
-                result: rpc_block(10, receipt_block_hash),
-            },
-        ]);
-        let (secondary_url, secondary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(13, latest_hash),
-            },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
@@ -3301,10 +3458,22 @@ mod tests {
                 params: json!([format!("{transaction_hash:#x}")]),
                 result: Value::Null,
             },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
                 result: rpc_block(13, latest_hash),
+            },
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({
+                    "transactionHash": format!("{transaction_hash:#x}"),
+                    "blockNumber": "0xa",
+                    "blockHash": format!("{receipt_block_hash:#x}"),
+                    "status": "0x1"
+                }),
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
@@ -3313,7 +3482,7 @@ mod tests {
             },
         ]);
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        let committed = contract.freshest_provider_view().await.unwrap();
+        let committed = contract;
         let receipt = committed.wait_confirmed(transaction_hash).await.unwrap();
         assert_eq!(receipt.transaction_hash, transaction_hash);
         assert_eq!(receipt.block_hash, receipt_block_hash);
@@ -3323,33 +3492,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_receipt_wait_reselects_when_the_original_cohort_stalls() {
+    async fn receipt_poll_prefers_fresh_provider_when_primary_stalls() {
         let transaction_hash = B256::repeat_byte(0xc9);
         let stalled_hash = B256::repeat_byte(0xca);
         let fresh_hash = B256::repeat_byte(0xcb);
         let receipt_block_hash = B256::repeat_byte(0xcc);
-        let (primary_url, primary) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0x64", false]),
-                result: rpc_block(100, stalled_hash),
-            },
-        ]);
+        let (primary_url, primary) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block(100, stalled_hash),
+        }]);
         let (secondary_url, secondary) = serve_rpc(vec![
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
                 result: rpc_block(103, fresh_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["0x64", false]),
-                result: rpc_block(100, stalled_hash),
             },
             RpcExpectation {
                 method: "eth_getTransactionReceipt",
@@ -3363,18 +3520,11 @@ mod tests {
             },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(103, fresh_hash),
-            },
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
                 params: json!(["0x65", false]),
                 result: rpc_block(101, receipt_block_hash),
             },
         ]);
-        let mut committed = test_contract_with_urls(vec![primary_url, secondary_url], 2);
-        committed.rpcs = vec![committed.broadcast_rpcs[0].clone()];
-        committed.read_policy = ProviderReadPolicy::AvailableAgreement;
+        let committed = test_contract_with_urls(vec![primary_url, secondary_url], 2);
 
         let receipt = committed.wait_confirmed(transaction_hash).await.unwrap();
 
@@ -3474,7 +3624,7 @@ mod tests {
             })
             .to_string()
         });
-        let rpc = EthereumRpc::new(url, 0).unwrap();
+        let rpc = EthereumRpc::new(url, 0, Duration::from_secs(30)).unwrap();
         let error = rpc
             .request::<Value>("eth_call", json!([]))
             .await
@@ -3493,7 +3643,7 @@ mod tests {
         let response_body = format!("{}{}", "diagnostic context ".repeat(1_024), response_tail);
         assert!(response_body.len() > 16 * 1_024);
         let (url, server) = serve_single_http("429 Too Many Requests", move |_| response_body);
-        let rpc = EthereumRpc::new(url, 0).unwrap();
+        let rpc = EthereumRpc::new(url, 0, Duration::from_secs(30)).unwrap();
         let error = rpc
             .request::<Value>("eth_blockNumber", json!([]))
             .await
@@ -3512,9 +3662,13 @@ mod tests {
     }
 
     fn rpc_block(number: u64, hash: B256) -> Value {
+        rpc_block_at(number, hash, 0x6553_f100)
+    }
+
+    fn rpc_block_at(number: u64, hash: B256, timestamp: u64) -> Value {
         json!({
             "number": format!("0x{number:x}"),
-            "timestamp": "0x6553f100",
+            "timestamp": format!("0x{timestamp:x}"),
             "hash": format!("{hash:#x}"),
             "baseFeePerGas": "0x1"
         })
@@ -3534,7 +3688,11 @@ mod tests {
         }
     }
 
-    fn live_swap_expectation(swap_id: [u8; 32], live: &LiveSwap) -> RpcExpectation {
+    fn live_swap_expectation(
+        swap_id: [u8; 32],
+        live: &LiveSwap,
+        block_hash: B256,
+    ) -> RpcExpectation {
         let calldata = IEthXmrIntentSwap::getSwapCall {
             swapId: B256::from(swap_id),
         }
@@ -3556,7 +3714,7 @@ mod tests {
             params: json!([{
                 "to": format!("{:#x}", Address::repeat_byte(0x88)),
                 "data": format!("0x{}", hex::encode(calldata)),
-            }, "latest"]),
+            }, canonical_block(block_hash)]),
             result: json!(format!("0x{}", hex::encode(result))),
         }
     }
@@ -3570,17 +3728,17 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, url)| {
-                let mut rpc = EthereumRpc::new(url, index)?;
+                let mut rpc = EthereumRpc::new(url, index, Duration::from_secs(30))?;
                 rpc.attested = Arc::new(Mutex::new(true));
                 Ok(rpc)
             })
             .collect::<Result<Vec<_>>>()
             .unwrap();
         ChainjumpContract {
-            rpcs: rpcs.clone(),
-            broadcast_rpcs: rpcs,
-            read_policy: ProviderReadPolicy::StrictAll,
+            rpcs,
             expected_code_hash: B256::ZERO,
+            maximum_block_age: Duration::from_secs(u64::MAX),
+            maximum_block_future: Duration::from_secs(u64::MAX),
             maximum_provider_block_skew: 2,
             chain_id: 1,
             address: Address::repeat_byte(0x88),
@@ -3598,7 +3756,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for expectation in expectations {
+            let mut expectations = std::collections::VecDeque::from(expectations);
+            while let Some(expected) = expectations.front() {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -3608,12 +3767,31 @@ mod tests {
                 let request: Value = serde_json::from_str(body).unwrap();
                 assert_eq!(request["jsonrpc"], "2.0");
                 assert_eq!(request["id"], 1);
-                assert_eq!(request["method"], expectation.method);
-                assert_eq!(request["params"], expectation.params);
+                // Every logical read now begins with an independent latest-tip
+                // probe. Older method-focused test vectors omit that setup;
+                // serve a deterministic canonical tip without consuming the
+                // next method expectation.
+                let automatic_probe = request["method"] == "eth_getBlockByNumber"
+                    && request["params"] == json!(["latest", false])
+                    && !rpc_expectation_matches(expected, &request);
+                let result = if automatic_probe {
+                    rpc_block(1_000, B256::repeat_byte(0xee))
+                } else {
+                    let expectation = expectations.pop_front().unwrap();
+                    assert_eq!(request["method"], expectation.method);
+                    assert!(
+                        rpc_params_match(&expectation.params, &request["params"]),
+                        "unexpected params for {}: expected {}, received {}",
+                        expectation.method,
+                        expectation.params,
+                        request["params"]
+                    );
+                    expectation.result
+                };
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": request["id"],
-                    "result": expectation.result
+                    "result": result
                 })
                 .to_string();
                 write!(
@@ -3627,6 +3805,31 @@ mod tests {
             }
         });
         (format!("http://{address}").parse().unwrap(), server)
+    }
+
+    fn rpc_expectation_matches(expectation: &RpcExpectation, request: &Value) -> bool {
+        request["method"] == expectation.method
+            && rpc_params_match(&expectation.params, &request["params"])
+    }
+
+    fn rpc_params_match(expected: &Value, actual: &Value) -> bool {
+        if expected == actual {
+            return true;
+        }
+        let (Some(expected), Some(actual)) = (expected.as_array(), actual.as_array()) else {
+            return false;
+        };
+        if expected.len() != actual.len()
+            || expected.last() != Some(&Value::String("latest".into()))
+        {
+            return false;
+        }
+        let Some(block) = actual.last().and_then(Value::as_object) else {
+            return false;
+        };
+        block.get("requireCanonical") == Some(&Value::Bool(true))
+            && block.get("blockHash").and_then(Value::as_str).is_some()
+            && expected[..expected.len() - 1] == actual[..actual.len() - 1]
     }
 
     fn serve_single_http<F>(status: &'static str, handler: F) -> (Url, thread::JoinHandle<()>)

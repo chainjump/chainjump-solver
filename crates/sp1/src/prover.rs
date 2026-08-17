@@ -2915,7 +2915,11 @@ async fn ensure_live_proof_context(
         payment.txid = %B256::from(job.txid),
         "revalidating live award and settlement window before paid proof operation"
     );
-    let live = contract.live_swap(job.statement.swap_id).await?;
+    let (snapshot, txid_used) = contract
+        .live_swap_and_transaction_usage(job.statement.swap_id, job.txid)
+        .await?;
+    let live = snapshot.live;
+    let clock = snapshot.clock;
     ensure!(
         live.best_solver == contract.signer_address()?,
         "configured Ethereum signer is no longer the awarded solver"
@@ -2931,10 +2935,9 @@ async fn ensure_live_proof_context(
         "live award terms differ from the proof witness"
     );
     ensure!(
-        !contract.transaction_used(job.txid).await?,
+        !txid_used,
         "payment txid was consumed before proof submission"
     );
-    let clock = contract.latest_clock().await?;
     contract.ensure_fee_cap(&clock)?;
     let auction_end = u64::try_from(live.auction_end_timestamp)
         .context("auction timestamp does not fit host clock")?;

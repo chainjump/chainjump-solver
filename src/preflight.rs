@@ -91,7 +91,7 @@ pub(crate) async fn preflight_with_quote(
     let started = Instant::now();
     config.validate()?;
     fiat_quote.ensure_fresh()?;
-    clients.ensure_new_exposure_provider_agreement().await?;
+    clients.ensure_new_exposure_provider_health().await?;
     let contract = &clients.ethereum;
     let daemon = &clients.monero;
     let remote_daemons = &clients.monero_relays;
@@ -104,8 +104,9 @@ pub(crate) async fn preflight_with_quote(
                 <= u64::from(deployment.maximum_settlement_window_seconds),
         "solver minimum settlement window is outside the live contract bounds"
     );
-    let swap = contract.live_swap(swap_id).await?;
-    let clock = contract.latest_clock().await?;
+    let snapshot = contract.live_swap_snapshot(swap_id).await?;
+    let swap = snapshot.live;
+    let clock = snapshot.clock;
     contract.ensure_fee_cap(&clock)?;
     let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(&config.pricing, swap.eth_principal)?;
     let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr()?;

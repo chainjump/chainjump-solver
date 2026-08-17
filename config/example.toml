@@ -58,47 +58,54 @@ stderr = true
 file = "state/solver.log"
 
 [ethereum]
-# Primary Ethereum mainnet JSON-RPC endpoint. Before a bid is signed, it joins
-# every secondary in the strict integrity-critical read view. For a swap whose
-# bid bytes are already durable, its role is symmetric with the secondaries:
-# the solver reads from whichever reachable provider cohort has the freshest
-# agreeing tip. It always receives every signed raw transaction. A remote URL
-# must use HTTPS, and the operator must verify private, MEV-protected
+# Primary Ethereum mainnet JSON-RPC endpoint. Before every coherent read
+# operation, the solver probes this endpoint and all secondaries, then starts
+# the operation on the freshest healthy provider. All state reads in that
+# operation are pinned to the selected provider's exact latest block hash with
+# EIP-1898 requireCanonical=true. A mid-operation error discards every partial
+# result and restarts the operation on the next-freshest healthy provider. This
+# failover does not hide a completed anchor/state mismatch: semantic safety
+# failures stop immediately. This URL also receives every persisted signed raw
+# transaction. A remote URL must use HTTPS, and the operator must verify
+# private, MEV-protected
 # eth_sendRawTransaction submission with no public-mempool fallback, including
 # exact-byte retries.
 rpc_url = "https://ethereum.example.invalid"
 
-# One or more independent Ethereum RPCs used to cross-check the primary before
-# new exposure. For a durable in-progress swap, responsive providers which lag
-# are excluded after their reported exact tip is confirmed through at least one
-# responding fresher provider and every successful anchor response agrees. An
-# unreachable provider is also excluded. Providers tied at the freshest height
-# must agree on that exact block. After selection, an error from one endpoint
-# does not discard healthy durable-swap responses: at least one attested result
-# is required, and every successful result remains subject to the existing
-# agreement and canonical checks. This exception never applies before new
-# exposure. Every URL must have a distinct host, receives the same raw
-# transactions even while excluded from reads, and requires the same private-
-# submission guarantee.
-# Long block-height and receipt/confirmation waits repeat this complete
-# freshness and common-anchor selection before every committed-swap poll, so a
-# responsive endpoint whose tip stalls cannot pin the cohort selected when the
-# runner action began.
+# One or more independent failover endpoints. Each must support EIP-1898 block-
+# hash selectors for eth_call, eth_getBalance, eth_getCode, and
+# eth_getTransactionCount. The first exact-hash code attestation is also the
+# capability test; an unsupported, stale, future-dated, or unresponsive
+# endpoint is excluded from that operation. Polling iterations probe all URLs
+# again, so a provider which later advances can become the selected provider
+# and one which stalls is left behind. Providers are assumed honest but may lag
+# or fail; ordinary reads do not vote across providers. Every URL must have a
+# distinct host, receives every raw transaction even while unavailable for
+# reads, and requires the same private-submission guarantee as the primary.
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 
-# Largest permitted difference between the highest and lowest provider tip,
-# in Ethereum blocks, for fresh intent discovery, preflight, and bid creation.
-# A larger spread stops new exposure. It does not strand a swap after its bid
-# transaction is durably recorded: every post-bid phase, including bid receipt,
-# auction award and first XMR relay, proof/deadline checks, settlement receipt,
-# terminal-event reconciliation, and nonce cleanup, uses the highest reachable
-# agreeing provider cohort. Every responsive lagging provider's exact tip block
-# must be confirmed by a responding fresher provider; all successful anchor
-# responses must agree. Equal-height or other successful-response disagreement
-# stops. An individual request error does not block committed work while another
-# selected, attested endpoint answers successfully.
-# Exact signed EVM bytes are broadcast to all configured providers regardless
-# of the selected read cohort. Allowed range: 1..=4.
+# Network deadline for one JSON-RPC request to one Ethereum endpoint. Provider
+# probes run concurrently, so an endpoint which reaches this deadline is
+# excluded without serially delaying healthy providers. This is separate from
+# receipt_timeout_seconds, which bounds the complete multi-poll receipt wait.
+rpc_timeout_seconds = 10
+
+# A provider is ineligible when its latest block timestamp is more than this
+# many seconds behind the solver host's UTC clock. This prevents every endpoint
+# from being mutually consistent but jointly stale. Keep the host synchronized.
+maximum_block_age_seconds = 60
+
+# A provider is ineligible when its latest block timestamp is more than this
+# many seconds ahead of the solver host's UTC clock. Small positive headroom
+# tolerates normal clock skew; zero permits no future timestamp at all.
+maximum_block_future_seconds = 15
+
+# Admission-only largest block-number spread among responsive, attested,
+# time-valid providers. A larger spread, or different block hashes reported at
+# the same height, stops discovery/preflight/final pre-signing of new bids.
+# Unresponsive endpoints are excluded rather than treated as votes. This gate
+# never strands a durably signed bid: all post-bid work simply uses the freshest
+# healthy provider. Allowed range: 1..=4.
 maximum_provider_block_skew = 2
 
 # Nonzero Ethereum mainnet address of the reviewed Chainjump settlement
@@ -106,10 +113,11 @@ maximum_provider_block_skew = 2
 contract_address = "0x1111111111111111111111111111111111111111"
 
 # Keccak-256 of the deployed runtime bytecode, including constructor
-# immutables. A provider must return mainnet chain ID and code with this hash
-# before it may serve reads. A provider which cannot be attested blocks fresh
-# work, but a durable swap may omit it and use another attested provider. Use
-# the independently reviewed deployment hash, not a source-build artifact hash.
+# immutables. Before it may serve reads, each provider must return mainnet chain
+# ID and code with this hash through an EIP-1898 exact-block selector. Failed or
+# unsupported providers are excluded while another healthy provider can serve
+# the operation. Use the independently reviewed deployment hash, not a source-
+# build artifact hash.
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
 
 # File containing the dedicated Ethereum signer's 32-byte secp256k1 private key
@@ -121,12 +129,14 @@ signer_key_file = "state/ethereum.key"
 
 # Canonical depth required for solver-sent bid/settlement receipts and for
 # post-auction, deadline, and terminal-event anchors. It does not delay
-# IntentCreated discovery: intents are scanned through the provider-agreed
-# common tip, and bid signing waits for exactly one canonical successor to the
-# creation block regardless of this value. Within intent discovery, this value
-# only adds padding to the rescan lookback. The inclusion block counts as
-# confirmation one: 1 waits for no successor, while 3 requires two successors.
-# Minimum: 1; raising it also raises the required timing budgets.
+# IntentCreated discovery: intents are scanned through a selected provider's
+# stable bounded range, and bid signing waits for exactly one canonical
+# successor to the creation block regardless of this value. Within intent
+# discovery, this value only adds padding to the rescan lookback. Each anchor
+# poll checks the required tip depth and exact anchor hash through one provider.
+# The inclusion block counts as confirmation one: 1 waits for no successor,
+# while 3 requires two successors. Minimum: 1; raising it also raises the
+# required timing budgets.
 confirmations = 3
 
 # Gas limit placed on each bid transaction. It is also reserved in balance and
@@ -141,8 +151,8 @@ settle_gas_limit = 500000
 
 # EIP-1559 maximum total fee per gas, expressed as exact gwei. Up to nine
 # fractional digits are accepted so the value always resolves to whole wei.
-# New signing stops if this cannot cover the greatest provider-observed base
-# fee plus the configured priority fee.
+# New signing stops if this cannot cover the selected exact block's base fee
+# plus the configured priority fee.
 max_fee_per_gas_gwei = "10"
 
 # EIP-1559 validator tip, also expressed as exact gwei. This example is 0.1
@@ -155,8 +165,9 @@ max_priority_fee_per_gas_gwei = "0.1"
 receipt_timeout_seconds = 120
 
 # First block that can contain IntentCreated logs for this exact deployment,
-# normally its deployment block. It is the lower bound for provider-agreed log
-# scans. Must be nonzero.
+# normally its deployment block. It is the lower bound for bounded single-
+# provider log scans. Each scan checks its end-block hash before and after the
+# request and restarts on another provider if the anchor changes. Must be nonzero.
 deployment_block = 1
 
 [monero]
@@ -332,7 +343,7 @@ evm_submission_seconds = 120
 # block interval.
 timing_safety_margin_seconds = 600
 
-# Minimum provider-agreed EVM seconds that must remain before the settlement
+# Minimum exact-block EVM seconds that must remain before the settlement
 # deadline both when preparing XMR and when starting its first relay. Once a
 # relay may have occurred, recovery continues to the real protocol deadline.
 # Must be nonzero and fit after award receipt time in the minimum window.

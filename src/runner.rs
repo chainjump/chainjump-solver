@@ -311,7 +311,7 @@ async fn discover_intents(
         slots_available = maximum,
         "checking providers and scanning open auctions"
     );
-    clients.ensure_new_exposure_provider_agreement().await?;
+    clients.ensure_new_exposure_provider_health().await?;
     let contract = &clients.ethereum;
     let clock = contract.latest_clock().await?;
     if clock.number < config.ethereum.deployment_block {
@@ -458,54 +458,13 @@ async fn run_swap(
             last_error = None;
         }
 
-        // New intent discovery, payment preparation, and the final pre-bid
-        // signing boundary retain the strict all-provider view. Once the bid
-        // bytes are durable, liveness protects both the bond and any relayed
-        // XMR: every remaining phase reads from the freshest provider cohort,
-        // and long EVM polling loops reselect it before each iteration.
-        let in_progress_clients = if uses_freshest_provider_view(current.phase) {
-            match clients.for_in_progress_swap().await {
-                Ok(clients) => Some(clients),
-                Err(error) => {
-                    set_recovery_required(state, swap_id, true)?;
-                    let rendered = format!("selecting freshest Ethereum provider: {error:#}");
-                    if last_error.as_deref() != Some(rendered.as_str()) {
-                        tracing::warn!(
-                            event = "freshest_provider_selection_failed",
-                            phase = ?current.phase,
-                            error = rendered,
-                            retry_seconds = config.pricing.poll_seconds,
-                            "could not select a safe freshest provider view; retrying"
-                        );
-                        last_error = Some(rendered);
-                    } else {
-                        tracing::debug!(
-                            event = "freshest_provider_selection_still_failing",
-                            phase = ?current.phase,
-                            error = rendered,
-                            "freshest provider selection remains unavailable"
-                        );
-                    }
-                    sleep(retry_delay).await;
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let clients = in_progress_clients.as_ref().unwrap_or(clients);
-
         let action = next_action(current.phase);
         let operation_started = Instant::now();
         tracing::debug!(
             event = "swap_action_started",
             phase = ?current.phase,
             action = ?action,
-            ethereum.read_view = if in_progress_clients.is_some() {
-                "freshest_in_progress"
-            } else {
-                "strict_all_provider"
-            },
+            ethereum.read_strategy = "freshest_single_provider_exact_block",
             "starting swap action"
         );
         let (operation, exit_on_success) = match action {
@@ -698,7 +657,8 @@ async fn determine_and_place_bid(
     // canonical creation-block timestamp already verified during discovery so
     // an expired/deleted contract record cannot strand this worker before it
     // reaches the auction-end decision.
-    let clock = contract.latest_clock().await?;
+    let snapshot = contract.live_swap_snapshot(swap_id).await?;
+    let clock = snapshot.clock;
     tracing::debug!(
         event = "bid_candidate_revalidated",
         chain.block_number = clock.number,
@@ -708,7 +668,7 @@ async fn determine_and_place_bid(
         "revalidating transient intent before pricing"
     );
     validate_transient_candidate_before_live_read(candidate, swap_id, clock.timestamp)?;
-    let live = contract.live_swap(swap_id).await?;
+    let live = snapshot.live;
     ensure!(
         u64::try_from(live.auction_end_timestamp)
             .context("auction timestamp does not fit host clock")?
@@ -794,17 +754,19 @@ async fn reconcile_committed_terminal_state(
 
     let contract = &clients.ethereum;
     let signer = contract.signer_address()?;
-    let clock = contract.latest_clock().await?;
-    tracing::debug!(
-        event = "terminal_state_reconciliation_started",
-        phase = ?record.phase,
-        chain.block_number = clock.number,
-        chain.timestamp = clock.timestamp,
-        deadline_timestamp = record.intent_deadline_timestamp,
-        "reconciling committed swap against canonical terminal state"
-    );
-    match contract.live_swap(swap_id).await {
-        Ok(live) => {
+    match contract.live_swap_snapshot(swap_id).await {
+        Ok(snapshot) => {
+            let live = snapshot.live;
+            let clock = snapshot.clock;
+            tracing::debug!(
+                event = "terminal_state_reconciliation_started",
+                phase = ?record.phase,
+                chain.block_number = clock.number,
+                chain.block_hash = %clock.hash,
+                chain.timestamp = clock.timestamp,
+                deadline_timestamp = record.intent_deadline_timestamp,
+                "reconciling committed swap from one exact-block snapshot"
+            );
             ensure_live_matches_snapshot(&live, &record)?;
             let deadline = record
                 .intent_deadline_timestamp
@@ -812,12 +774,9 @@ async fn reconcile_committed_terminal_state(
             if clock.timestamp < deadline {
                 return Ok(false);
             }
-            // Use one exact block from the selected in-progress provider view
-            // as permanent loss evidence rather than its derived clock fields.
-            let anchor = contract.block_clock(clock.number).await?;
-            if anchor.timestamp < deadline {
-                return Ok(false);
-            }
+            // The snapshot clock is already the exact block which produced the
+            // live-state read, so it is the coherent deadline anchor.
+            let anchor = clock;
             tracing::info!(
                 event = "settlement_deadline_anchor_observed",
                 anchor.block_number = anchor.number,
@@ -827,17 +786,21 @@ async fn reconcile_committed_terminal_state(
                 confirmations = config.ethereum.confirmations,
                 "observed deadline anchor; waiting for canonical depth"
             );
-            contract
+            let confirmation_block = contract
                 .wait_canonical_confirmations(anchor.number, anchor.hash)
                 .await?;
-            let canonical_anchor = contract.block_clock(anchor.number).await?;
-            ensure!(
-                canonical_anchor.hash == anchor.hash && canonical_anchor.timestamp >= deadline,
-                "settlement-deadline evidence is no longer canonical"
-            );
             consume_terminal_evm_nonce(state, contract, swap_id, &record).await?;
-            match contract.live_swap(swap_id).await {
-                Ok(confirmed_live) => {
+            match contract
+                .live_swap_at_canonical_anchor(
+                    swap_id,
+                    anchor.number,
+                    anchor.hash,
+                    confirmation_block,
+                )
+                .await
+            {
+                Ok(confirmed) => {
+                    let confirmed_live = confirmed.live;
                     ensure_live_matches_snapshot(&confirmed_live, &record)?;
                     if confirmed_live.best_solver == signer {
                         record_bond_loss(
@@ -1461,10 +1424,6 @@ const fn next_action(phase: PaymentPhase) -> NextAction {
     }
 }
 
-fn uses_freshest_provider_view(phase: PaymentPhase) -> bool {
-    phase >= PaymentPhase::BidBroadcast
-}
-
 fn format_swap_id(swap_id: [u8; 32]) -> String {
     format!("0x{}", hex::encode(swap_id))
 }
@@ -1494,7 +1453,7 @@ mod tests {
         cleanup_finished_swaps, ensure_terminal_event_confirmed, forget_terminal_swap,
         format_swap_id, intent_scan_range, mark_settled_from_event, next_action,
         prioritized_active_swap_ids, should_arm_recovery_after_restart,
-        uses_freshest_provider_view, validate_transient_candidate_before_live_read,
+        validate_transient_candidate_before_live_read,
     };
     use crate::{
         Config, ETHEREUM_CHAIN_ID, SP1_GROTH16_SELECTOR,
@@ -1748,33 +1707,6 @@ mod tests {
         );
         assert_eq!(next_action(PaymentPhase::Settled), NextAction::Complete);
         assert_eq!(next_action(PaymentPhase::Expired), NextAction::Expired);
-    }
-
-    #[test]
-    fn every_post_bid_phase_uses_the_freshest_provider_view() {
-        for phase in [
-            PaymentPhase::Observed,
-            PaymentPhase::PaymentPreparing,
-            PaymentPhase::PaymentPrepared,
-        ] {
-            assert!(!uses_freshest_provider_view(phase), "{phase:?}");
-        }
-        for phase in [
-            PaymentPhase::BidBroadcast,
-            PaymentPhase::BidConfirmed,
-            PaymentPhase::Awarded,
-            PaymentPhase::PaymentRelayed,
-            PaymentPhase::PaymentConfirmed,
-            PaymentPhase::WitnessBuilt,
-            PaymentPhase::ProofSubmitting,
-            PaymentPhase::ProofRequested,
-            PaymentPhase::ProofReady,
-            PaymentPhase::SettlementBroadcast,
-            PaymentPhase::Settled,
-            PaymentPhase::Expired,
-        ] {
-            assert!(uses_freshest_provider_view(phase), "{phase:?}");
-        }
     }
 
     #[test]

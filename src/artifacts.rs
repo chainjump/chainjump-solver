@@ -16,6 +16,28 @@ const SDK_PROOF_SUFFIX: &str = ".proof";
 const EVM_PROOF_SUFFIX: &str = ".evm-proof.hex";
 const DOWNLOADED_PROOF_SUFFIX: &str = ".network-proof";
 
+trait ArtifactFilesystem {
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+    fn sync_directory(&self, path: &Path) -> io::Result<()>;
+    fn remove_directory(&self, path: &Path) -> io::Result<()>;
+}
+
+struct OperatingSystemArtifactFilesystem;
+
+impl ArtifactFilesystem for OperatingSystemArtifactFilesystem {
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        File::open(path)?.sync_all()
+    }
+
+    fn remove_directory(&self, path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactPaths {
     pub witness: PathBuf,
@@ -102,8 +124,17 @@ impl ArtifactPaths {
     }
 
     /// Remove only this completed swap's known files. Unknown files are never
-    /// interpreted or deleted by the solver.
+    /// interpreted or deleted by the solver. Success means every unlink is
+    /// directory-durable, including removal of the artifact directory itself.
     pub fn remove(&self, proof_request_ids: &[[u8; 32]]) -> Result<()> {
+        self.remove_with(proof_request_ids, &OperatingSystemArtifactFilesystem)
+    }
+
+    fn remove_with<F: ArtifactFilesystem>(
+        &self,
+        proof_request_ids: &[[u8; 32]],
+        filesystem: &F,
+    ) -> Result<()> {
         tracing::debug!(
             event = "artifact_cleanup_started",
             witness.path = %self.witness.display(),
@@ -119,7 +150,7 @@ impl ArtifactPaths {
             .chain(downloaded.iter())
         {
             for candidate in [path.to_path_buf(), private_atomic_temporary_path(path)?] {
-                match fs::remove_file(&candidate) {
+                match filesystem.remove_file(&candidate) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
@@ -130,18 +161,40 @@ impl ArtifactPaths {
             }
         }
         if let Some(directory) = self.witness.parent() {
-            match fs::remove_dir(directory) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) => {}
+            let directory_removed_or_absent = match filesystem.sync_directory(directory) {
+                Ok(()) => match filesystem.remove_directory(directory) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => false,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("removing empty artifact directory {}", directory.display())
+                        });
+                    }
+                },
+                // A retry after remove_dir succeeded but its parent fsync failed
+                // observes no artifact directory. Syncing the containing
+                // directory now establishes that absence before state ownership
+                // may be forgotten.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
                 Err(error) => {
                     return Err(error).with_context(|| {
-                        format!("removing empty artifact directory {}", directory.display())
+                        format!(
+                            "syncing artifact directory after removing terminal files {}",
+                            directory.display()
+                        )
                     });
                 }
+            };
+            if directory_removed_or_absent {
+                filesystem
+                    .sync_directory(output_parent(directory))
+                    .with_context(|| {
+                        format!(
+                            "syncing parent of removed or absent artifact directory {}",
+                            output_parent(directory).display()
+                        )
+                    })?;
             }
         }
         tracing::debug!(
@@ -581,16 +634,70 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
+    use std::{
+        cell::RefCell,
+        fs, io,
+        os::unix::fs::PermissionsExt as _,
+        path::{Path, PathBuf},
+    };
 
     use super::{
-        ArtifactPaths, create_private_atomic_temporary,
+        ArtifactFilesystem, ArtifactPaths, create_private_atomic_temporary,
         ensure_operational_paths_outside_artifact_directory,
     };
     use super::{
         ensure_artifact_capacity_for_new_bid, private_atomic_temporary_path, write_private_atomic,
     };
     use crate::{Config, state::SwapRecord};
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum ArtifactOperation {
+        RemoveFile(PathBuf),
+        SyncDirectory(PathBuf),
+        RemoveDirectory(PathBuf),
+    }
+
+    #[derive(Default)]
+    struct RecordingArtifactFilesystem {
+        operations: RefCell<Vec<ArtifactOperation>>,
+        fail_sync_once: RefCell<Option<PathBuf>>,
+    }
+
+    impl RecordingArtifactFilesystem {
+        fn failing_sync_once(path: PathBuf) -> Self {
+            Self {
+                fail_sync_once: RefCell::new(Some(path)),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl ArtifactFilesystem for RecordingArtifactFilesystem {
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.operations
+                .borrow_mut()
+                .push(ArtifactOperation::RemoveFile(path.to_path_buf()));
+            fs::remove_file(path)
+        }
+
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            self.operations
+                .borrow_mut()
+                .push(ArtifactOperation::SyncDirectory(path.to_path_buf()));
+            if self.fail_sync_once.borrow().as_deref() == Some(path) {
+                self.fail_sync_once.borrow_mut().take();
+                return Err(io::Error::other("injected artifact directory sync failure"));
+            }
+            std::fs::File::open(path)?.sync_all()
+        }
+
+        fn remove_directory(&self, path: &Path) -> io::Result<()> {
+            self.operations
+                .borrow_mut()
+                .push(ArtifactOperation::RemoveDirectory(path.to_path_buf()));
+            fs::remove_dir(path)
+        }
+    }
 
     fn config_with_state(path: &Path) -> Config {
         let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
@@ -782,9 +889,12 @@ mod tests {
         let unknown_download = paths.downloaded_proof([0x33; 32]);
         fs::write(&unknown_download, b"preserve").unwrap();
 
-        paths.remove(&[request_id]).unwrap();
-        assert_eq!(fs::read(unknown).unwrap(), b"preserve");
-        assert_eq!(fs::read(unknown_download).unwrap(), b"preserve");
+        let artifact_directory = paths.witness.parent().unwrap().to_path_buf();
+        let state_directory = artifact_directory.parent().unwrap().to_path_buf();
+        let recording = RecordingArtifactFilesystem::default();
+        paths.remove_with(&[request_id], &recording).unwrap();
+        assert_eq!(fs::read(&unknown).unwrap(), b"preserve");
+        assert_eq!(fs::read(&unknown_download).unwrap(), b"preserve");
         for path in [
             &paths.witness,
             &paths.sdk_proof,
@@ -794,6 +904,62 @@ mod tests {
             assert!(!path.exists());
             assert!(!private_atomic_temporary_path(path).unwrap().exists());
         }
+        let operations = recording.operations.borrow();
+        let last_file_removal = operations
+            .iter()
+            .rposition(|operation| matches!(operation, ArtifactOperation::RemoveFile(_)))
+            .unwrap();
+        let directory_sync = operations
+            .iter()
+            .position(|operation| {
+                operation == &ArtifactOperation::SyncDirectory(artifact_directory.clone())
+            })
+            .unwrap();
+        let directory_removal = operations
+            .iter()
+            .position(|operation| {
+                operation == &ArtifactOperation::RemoveDirectory(artifact_directory.clone())
+            })
+            .unwrap();
+        assert!(last_file_removal < directory_sync && directory_sync < directory_removal);
+        assert!(!operations.contains(&ArtifactOperation::SyncDirectory(state_directory.clone())));
+        drop(operations);
+
+        fs::remove_file(&unknown).unwrap();
+        fs::remove_file(&unknown_download).unwrap();
+        let retry = RecordingArtifactFilesystem::failing_sync_once(state_directory.clone());
+        let error = paths.remove_with(&[], &retry).unwrap_err();
+        assert!(format!("{error:#}").contains("injected artifact directory sync failure"));
+        assert!(!artifact_directory.exists());
+        let operations = retry.operations.borrow();
+        let directory_sync = operations
+            .iter()
+            .position(|operation| {
+                operation == &ArtifactOperation::SyncDirectory(artifact_directory.clone())
+            })
+            .unwrap();
+        let directory_removal = operations
+            .iter()
+            .position(|operation| {
+                operation == &ArtifactOperation::RemoveDirectory(artifact_directory.clone())
+            })
+            .unwrap();
+        let parent_sync = operations
+            .iter()
+            .position(|operation| {
+                operation == &ArtifactOperation::SyncDirectory(state_directory.clone())
+            })
+            .unwrap();
+        assert!(directory_sync < directory_removal && directory_removal < parent_sync);
+        drop(operations);
+
+        // Once remove_dir has succeeded, a retry sees the directory absent and
+        // must still fsync its parent before reporting durable success.
+        paths.remove_with(&[], &retry).unwrap();
+        assert_eq!(
+            retry.operations.borrow().last(),
+            Some(&ArtifactOperation::SyncDirectory(state_directory))
+        );
     }
 
     #[test]

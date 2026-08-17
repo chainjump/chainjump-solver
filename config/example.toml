@@ -431,5 +431,7 @@ state_file = "state/solver-state.json"
 # Fresh-bid admission threshold for regular files in the managed artifact
 # directory, in whole mebibytes (1 MiB = 1,048,576 bytes). Usage at or above
 # the threshold blocks new bids but never interrupts committed recovery or
-# deletes unknown files. Must be nonzero.
+# deletes unknown files. Terminal records remain scheduled until their owned
+# files have been deleted and the affected directory entries fsynced. Must be
+# nonzero.
 maximum_artifact_storage_mib = 1024

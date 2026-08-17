@@ -244,10 +244,11 @@ preserved in state; new bids halt rather than risk reusing it.
   correct the durability or trust boundary.
 
 The state file uses one strict schema. Completed records are removed only after any signed EVM nonce
-has a canonical receipt, every Monero reservation is released, and every ambiguous prover invocation
-is resolved or expired; bond-loss evidence remains durable. The next EVM nonce is stored separately
-from swap history. Saves and opens enforce a 16 MiB limit; a failed save leaves the preceding valid
-file and shared in-memory snapshot unchanged only when failure occurs before atomic replacement.
+has a canonical receipt, every Monero reservation is released, every ambiguous prover invocation is
+resolved or expired, and deletion of every known artifact is directory-durable; bond-loss evidence
+remains durable. The next EVM nonce is stored separately from swap history. Saves and opens enforce
+a 16 MiB limit; a failed save leaves the preceding valid file and shared in-memory snapshot unchanged
+only when failure occurs before atomic replacement.
 The parent directory is opened before rename and its post-rename sync is attempted three times. If
 all attempts fail, the state path and process snapshot both retain the new state, every subsequent
 state session is rejected, and the runner stops. Before trusting the first existing component found
@@ -264,13 +265,16 @@ fulfilled response, it atomically saves the bounded bytes at a path containing b
 request ID. Restart prefers this recovery copy, repeats shape/public-values/vkey/Groth16/route
 verification, and regenerates the final files. It can also bounded-load and fully reverify an orphan
 SDK proof written before an interrupted state save. On terminal completion it removes only that
-swap's derived witness, SDK proof, EVM proof, and known request-specific recovery paths; startup
-repeats cleanup interrupted by a process exit. Each artifact is first written owner-only to its
-exact `.partial` path, synced, and then atomically replaces the final path. A retry removes only that
-exact stale partial file. Before a write it rejects any final or partial destination recorded for a
-different durable swap, including normalized or hard-link aliases. The managed directory is
-reserved against all configured operational files and the loaded configuration itself. It does not
-scan unknown filesystem entries to infer orphan ownership,
+swap's derived witness, SDK proof, EVM proof, known request-specific recovery paths, and their exact
+partials. After unlinking, it syncs the artifact directory. If that directory is empty, it removes
+the directory and syncs its containing directory. The terminal record is forgotten only after this
+sequence succeeds; otherwise it remains scheduled recovery work, startup defers the failed cleanup
+to a retrying worker, and a retry after directory removal still syncs the parent before succeeding.
+Each artifact is first written owner-only to its exact `.partial` path, synced, and then atomically
+replaces the final path. A retry removes only that exact stale partial file. Before a write it rejects
+any final or partial destination recorded for a different durable swap, including normalized or
+hard-link aliases. The managed directory is reserved against all configured operational files and
+the loaded configuration itself. It does not scan unknown filesystem entries to infer orphan ownership,
 evict oldest files, or delete unknown files. Before fresh exposure it sums regular files in this
 directory. At or above `storage.maximum_artifact_storage_mib`, new bidding stops while committed
 recovery continues.
@@ -328,7 +332,7 @@ Pricing health is therefore deliberately absent after a bid becomes durable.
 | `payment_relayed` through `witness_built` | No | Confirm the payment and build the witness; XMR has already left or is irrevocably committed. |
 | `proof_submitting`, `proof_requested`, and `proof_ready` | No | Recover/finish the paid proof and proceed to settlement; stopping can lose both XMR and bond. |
 | `settlement_broadcast` | No | Rebroadcast and confirm the exact signed settlement until terminal state. |
-| `settled` or `expired` | Yes | No further action is required for that swap. An unacknowledged `expired` winning swap retains the global bond-loss halt. |
+| `settled` or `expired` | Yes | No further capital action is required. The terminal record remains automated recovery work until nonce/prover/reservation handling and crash-durable artifact cleanup finish. An unacknowledged `expired` winning swap retains the global bond-loss halt. |
 
 `settled` has two durable origins. For a local origin, the stored raw transaction and its consumed
 solver nonce remain authoritative. For an external origin, the runner first confirms and refetches

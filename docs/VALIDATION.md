@@ -176,6 +176,18 @@ matrix remained 193 core library tests, two core integration tests, 27 SP1 libra
 SP1 binary/integration tests (226 total). Locked all-target workspace check and clippy with warnings
 denied, formatting, `git diff --check`, and the example `check-config` execution passed.
 
+Later on 2026-08-17, terminal artifact cleanup became a durable prerequisite for deleting a swap's
+state record. Cleanup now syncs the artifact directory after unlinking known final and partial files;
+when that directory becomes empty, it removes it and syncs the containing directory. An unlink or
+directory-sync failure retains the terminal record, startup defers it to an active retrying worker,
+and a retry after directory removal still establishes the durable parent entry before forgetting the
+swap. Existing regressions were extended to inject a parent-sync failure, verify unlink/directory/
+parent ordering, preserve unknown files, retain the failed record as active work, and complete on
+retry. The locked all-target workspace matrix remained 193 core library tests, two core integration
+tests, 27 SP1 library tests, and four SP1 binary/integration tests (226 total). Locked all-target
+workspace check and clippy with warnings denied, formatting, `git diff --check`, the example
+`check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero

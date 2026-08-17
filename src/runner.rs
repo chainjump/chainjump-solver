@@ -1113,6 +1113,7 @@ fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<
                 || (!record.bid_nonce_consumed && record.bid_raw_transaction.is_some())
                 || (!record.settlement_nonce_consumed
                     && record.settlement_raw_transaction.is_some())
+                || terminal_cleanup_ready(record)
         })
         .map(|(key, record)| {
             let priority = if matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
@@ -1130,7 +1131,8 @@ fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<
     // The configured limit bounds only fresh exposure. Every durable record
     // must run even after the operator lowers it: an interrupted pre-bid
     // reservation owns wallet cleanup, while a committed record may own an
-    // EVM/prover operation. Omitting either can block every other worker.
+    // EVM/prover operation, and a terminal record may own retryable artifact
+    // cleanup. Omitting any of them can block every other worker.
     active
         .into_iter()
         .map(|(_, key)| parse_state_swap_id(key))
@@ -1147,14 +1149,7 @@ fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
             .state
             .swaps
             .iter()
-            .filter(|(_, record)| {
-                matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
-                    && !record.payment_inputs_reserved
-                    && !record.proof_submission_pending
-                    && (record.bid_raw_transaction.is_none() || record.bid_nonce_consumed)
-                    && (record.settlement_raw_transaction.is_none()
-                        || record.settlement_nonce_consumed)
-            })
+            .filter(|(_, record)| terminal_cleanup_ready(record))
             .map(|(swap_id, _)| parse_state_swap_id(swap_id))
             .collect::<Result<Vec<_>>>()?
     };
@@ -1164,9 +1159,25 @@ fn cleanup_finished_swaps(config: &Config, state: &StateStore) -> Result<()> {
         "scanned durable state for completed swap cleanup"
     );
     for swap_id in finished {
-        remove_finished_swap(config, state, swap_id)?;
+        if let Err(error) = remove_finished_swap(config, state, swap_id) {
+            let rendered = crate::logging::render_error(&error);
+            tracing::warn!(
+                event = "startup_terminal_cleanup_deferred",
+                swap_id = %format_swap_id(swap_id),
+                error = rendered,
+                "terminal cleanup remains durable recovery work and will be retried by its worker"
+            );
+        }
     }
     Ok(())
+}
+
+fn terminal_cleanup_ready(record: &SwapRecord) -> bool {
+    matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+        && !record.payment_inputs_reserved
+        && !record.proof_submission_pending
+        && (record.bid_raw_transaction.is_none() || record.bid_nonce_consumed)
+        && (record.settlement_raw_transaction.is_none() || record.settlement_nonce_consumed)
 }
 
 async fn finalize_terminal_swap(
@@ -1263,16 +1274,16 @@ fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) 
             swap_id = %format_swap_id(swap_id),
             proof_request_count = proof_request_ids.len(),
             error = error_chain,
-            "could not remove artifacts for completed swap"
+            "could not durably remove artifacts for completed swap; retaining terminal state for retry"
         );
-    } else {
-        tracing::debug!(
-            event = "terminal_artifact_cleanup_completed",
-            swap_id = %format_swap_id(swap_id),
-            proof_request_count = proof_request_ids.len(),
-            "removed managed artifacts for completed swap"
-        );
+        return Err(error).context("durably removing terminal swap artifacts");
     }
+    tracing::debug!(
+        event = "terminal_artifact_cleanup_completed",
+        swap_id = %format_swap_id(swap_id),
+        proof_request_count = proof_request_ids.len(),
+        "durably removed managed artifacts for completed swap"
+    );
     forget_terminal_swap(state, swap_id)
 }
 
@@ -1426,7 +1437,7 @@ fn parse_state_swap_id(value: &str) -> Result<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{fs, path::PathBuf};
 
     use alloy::{
         consensus::{SignableTransaction as _, TxEip1559},
@@ -1866,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_terminal_tombstone_becomes_cleanup_eligible() {
+    fn terminal_artifact_failure_retains_record_until_cleanup_can_retry() {
         let mut config = config();
         let directory = tempfile::tempdir().unwrap();
         config.storage.state_file = directory.path().join("state.json");
@@ -1883,6 +1894,23 @@ mod tests {
             session.save().unwrap();
         }
 
+        let artifacts = ArtifactPaths::new(&config, swap_id);
+        // A directory at a managed file path deterministically makes unlink
+        // fail even when tests run as root.
+        fs::create_dir_all(&artifacts.witness).unwrap();
+        cleanup_finished_swaps(&config, &state).unwrap();
+        assert!(
+            state
+                .session()
+                .unwrap()
+                .state
+                .record(&format_swap_id(swap_id))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(active_swap_ids(&state).unwrap(), vec![swap_id]);
+
+        fs::remove_dir(&artifacts.witness).unwrap();
         cleanup_finished_swaps(&config, &state).unwrap();
         assert!(
             state
@@ -1893,6 +1921,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(!artifacts.witness.parent().unwrap().exists());
     }
 
     #[test]

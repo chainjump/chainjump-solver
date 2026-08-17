@@ -179,8 +179,11 @@ Therefore the fresh-proof/measurement gate is open.
   before `ProofReady`; make the remote URI unavailable and confirm restart re-verifies the local
   request-specific response. Also confirm a complete orphan SDK proof is bounded, fully reverified,
   and used to regenerate EVM bytes. Rehearse exact per-swap cleanup, a crash between the terminal
-  save and cleanup, and an over-threshold condition. Confirm unknown files are not deleted,
-  recovery continues, and every fresh bid fails closed until usage falls below the cap.
+  save and cleanup, after artifact unlink but before the artifact-directory sync, and after removing
+  an empty artifact directory but before syncing its parent. Inject unlink and directory-sync
+  failures and verify the terminal record remains scheduled until a retry durably completes cleanup.
+  Also rehearse an over-threshold condition. Confirm unknown files are not deleted, recovery
+  continues, and every fresh bid fails closed until usage falls below the cap.
 - Rehearse a total pricing outage while swaps are in every durable phase. Confirm it blocks only new
   bids and does not delay award resolution, payment, proof recovery, or settlement.
 - Rehearse unavailable SP1 quote/program/balance checks before a bid and after a simulated win.

@@ -463,8 +463,12 @@ normalized-path and hard-link aliases. Manual `build-witness`, `chainjump-prover
 `chainjump-prover resume` commands derive these paths and provide no arbitrary destination option.
 After `settled` or `expired`, the runner removes that swap's exact `.witness`,
 `.proof`, `.evm-proof.hex`, request-specific recovery files, and corresponding partial files.
-Startup finishes terminal cleanup interrupted by a process exit. There is no artifact garbage collector or oldest-file
-eviction. If files in the managed directory reach
+It then syncs the artifact directory so those unlinks are durable. If the directory becomes empty,
+it removes it and syncs its containing directory. The terminal state record remains scheduled
+recovery work until every required removal and directory sync succeeds; startup retries cleanup and
+defers a failed attempt to the swap's worker. Only then does the runner forget the record. Unknown
+files and artifacts belonging to other swaps are never removed. There is no artifact garbage
+collector or oldest-file eviction. If files in the managed directory reach
 `maximum_artifact_storage_mib`, committed recovery continues and fresh bids stop until usage falls
 below the threshold.
 

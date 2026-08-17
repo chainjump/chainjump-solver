@@ -354,9 +354,10 @@ resumable task for each. Existing commitments still run if the operator later lo
 Committed swaps are scheduled before transient auction candidates and then by earliest settlement
 deadline. When admission is full, additional uncommitted intents are skipped before persistence or
 bidding; this intentionally sacrifices opportunity instead of allowing an RPC burst to exhaust the
-host. Each transient worker carries the canonical auction-end timestamp derived during discovery and
-checks it before reading the live swap on every retry. It exits and releases its slot at auction end
-even if the user's `expire()` call has already deleted the live contract record. A worker obtains
+host. Each transient worker carries the canonical auction-end timestamp derived during discovery. On
+every retry, one freshly selected exact-block operation checks that timestamp before issuing
+`getSwap`; it exits and releases its slot at auction end even if the user's `expire()` call has
+already deleted the live contract record. A worker obtains
 current fiat prices, calculates the bid, performs preflight, constructs and reserves the exact
 unrelayed XMR transaction, signs and confirms the bid, waits for the canonical award, and relays only
 that transaction after a win. It then confirms and if needed repropagates the payment, builds the

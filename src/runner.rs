@@ -653,21 +653,24 @@ async fn determine_and_place_bid(
 ) -> Result<()> {
     let contract = &clients.ethereum;
     let candidate = candidate.context("transient intent omitted its discovery metadata")?;
-    // Uncommitted intent state is deliberately not persisted. Use the
-    // canonical creation-block timestamp already verified during discovery so
-    // an expired/deleted contract record cannot strand this worker before it
-    // reaches the auction-end decision.
-    let snapshot = contract.live_swap_snapshot(swap_id).await?;
-    let clock = snapshot.clock;
+    ensure!(
+        candidate.swap_id == swap_id,
+        "transient intent worker has mismatched discovery metadata"
+    );
+    let snapshot = contract
+        .live_swap_snapshot_before(swap_id, candidate.auction_end_timestamp)
+        .await?
+        .ok_or(AuctionNotAwarded)?;
     tracing::debug!(
         event = "bid_candidate_revalidated",
-        chain.block_number = clock.number,
-        chain.timestamp = clock.timestamp,
+        chain.block_number = snapshot.clock.number,
+        chain.block_hash = %snapshot.clock.hash,
+        chain.timestamp = snapshot.clock.timestamp,
         intent.creation_block = candidate.creation_block,
+        intent.creation_block_hash = %candidate.creation_block_hash,
         intent.auction_end_timestamp = candidate.auction_end_timestamp,
-        "revalidating transient intent before pricing"
+        "revalidated an open transient intent before pricing"
     );
-    validate_transient_candidate_before_live_read(candidate, swap_id, clock.timestamp)?;
     let live = snapshot.live;
     ensure!(
         u64::try_from(live.auction_end_timestamp)
@@ -709,21 +712,6 @@ async fn determine_and_place_bid(
     )
     .await
     .map(|_| ())
-}
-
-fn validate_transient_candidate_before_live_read(
-    candidate: IntentCandidate,
-    swap_id: [u8; 32],
-    now: u64,
-) -> Result<()> {
-    ensure!(
-        candidate.swap_id == swap_id,
-        "transient intent worker has mismatched discovery metadata"
-    );
-    if now >= candidate.auction_end_timestamp {
-        return Err(AuctionNotAwarded.into());
-    }
-    Ok(())
 }
 
 /// Reconcile an errored committed swap against canonical contract state. A
@@ -1449,11 +1437,10 @@ mod tests {
     };
 
     use super::{
-        ArtifactPaths, IntentCandidate, NextAction, active_swap_ids, arm_recovery_after_restart,
+        ArtifactPaths, NextAction, active_swap_ids, arm_recovery_after_restart,
         cleanup_finished_swaps, ensure_terminal_event_confirmed, forget_terminal_swap,
         format_swap_id, intent_scan_range, mark_settled_from_event, next_action,
         prioritized_active_swap_ids, should_arm_recovery_after_restart,
-        validate_transient_candidate_before_live_read,
     };
     use crate::{
         Config, ETHEREUM_CHAIN_ID, SP1_GROTH16_SELECTOR,
@@ -1779,22 +1766,6 @@ mod tests {
     fn discovery_rescans_the_live_auction_tail() {
         let config = config();
         assert_eq!(intent_scan_range(&config, 1_000, 60).unwrap(), (936, 1_000));
-    }
-
-    #[test]
-    fn expired_uncommitted_candidate_finishes_without_reading_deleted_live_state() {
-        let candidate = IntentCandidate {
-            swap_id: [0x01; 32],
-            creation_block: 100,
-            creation_block_hash: B256::repeat_byte(0x22),
-            auction_end_timestamp: 1_000,
-        };
-        validate_transient_candidate_before_live_read(candidate, candidate.swap_id, 999).unwrap();
-        let error =
-            validate_transient_candidate_before_live_read(candidate, candidate.swap_id, 1_000)
-                .unwrap_err();
-        assert!(error.downcast_ref::<super::AuctionNotAwarded>().is_some());
-        assert!(validate_transient_candidate_before_live_read(candidate, [0x02; 32], 999).is_err());
     }
 
     #[test]

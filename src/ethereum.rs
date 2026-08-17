@@ -1166,6 +1166,46 @@ impl ChainjumpContract {
         Ok(snapshot)
     }
 
+    /// Read a transient intent only when the selected canonical block precedes
+    /// its discovery-derived auction end. Checking the clock inside the exact-
+    /// block operation ensures an expired/deleted intent exits without calling
+    /// `getSwap`, while an open intent and its clock remain one coherent view.
+    pub(crate) async fn live_swap_snapshot_before(
+        &self,
+        swap_id: [u8; 32],
+        auction_end_timestamp: u64,
+    ) -> Result<Option<LiveSwapSnapshot>> {
+        let address = self.address;
+        let snapshot = self
+            .execute_read(
+                "transient live swap snapshot",
+                move |operation| async move {
+                    if operation.clock.timestamp >= auction_end_timestamp {
+                        tracing::debug!(
+                            event = "transient_intent_auction_end_observed",
+                            swap_id = %B256::from(swap_id),
+                            block.number = operation.clock.number,
+                            block.hash = %operation.clock.hash,
+                            block.timestamp = operation.clock.timestamp,
+                            intent.auction_end_timestamp = auction_end_timestamp,
+                            "skipping getSwap for an expired transient intent"
+                        );
+                        return Ok(None);
+                    }
+                    let live = operation.live_swap(address, swap_id).await?;
+                    Ok(Some(LiveSwapSnapshot {
+                        live,
+                        clock: operation.clock,
+                    }))
+                },
+            )
+            .await?;
+        if let Some(snapshot) = &snapshot {
+            log_live_swap(swap_id, &snapshot.live, &snapshot.clock);
+        }
+        Ok(snapshot)
+    }
+
     /// Recheck a durable canonical anchor at its already-established depth and
     /// read the live swap at the same selected exact tip. This is the final
     /// coherent read boundary before an irreversible payment relay or durable
@@ -3261,6 +3301,51 @@ mod tests {
         assert!(error.to_string().contains("creation block was replaced"));
         primary.join().unwrap();
         secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn transient_snapshot_checks_auction_end_before_get_swap() {
+        let swap_id = [0x15; 32];
+        let head_hash = B256::repeat_byte(0xb2);
+        let auction_end = 1_000;
+        // With no eth_call expectation, any getSwap request after the exact
+        // cutoff makes the operation fail instead of returning None.
+        let (expired_url, expired_server) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["latest", false]),
+            result: rpc_block_at(101, head_hash, auction_end),
+        }]);
+        let contract = test_contract(expired_url, 2);
+
+        let expired = contract
+            .live_swap_snapshot_before(swap_id, auction_end)
+            .await
+            .unwrap();
+
+        assert_eq!(expired, None);
+        expired_server.join().unwrap();
+
+        let mut expected = sample_live_swap();
+        expected.auction_end_timestamp = U256::from(auction_end);
+        let (open_url, open_server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block_at(100, head_hash, auction_end - 1),
+            },
+            live_swap_expectation(swap_id, &expected, head_hash),
+        ]);
+        let contract = test_contract(open_url, 2);
+
+        let open = contract
+            .live_swap_snapshot_before(swap_id, auction_end)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(open.live, expected);
+        assert_eq!(open.clock.timestamp, auction_end - 1);
+        open_server.join().unwrap();
     }
 
     #[tokio::test]

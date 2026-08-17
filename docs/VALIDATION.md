@@ -164,6 +164,18 @@ workspace matrix passed all 226 tests. Locked all-target workspace check and cli
 denied, formatting, `git diff --check`, the example `check-config`, `forge fmt --check`, `forge lint`,
 and all seven Foundry tests passed.
 
+Later on 2026-08-17, transient intent expiry was moved ahead of `getSwap` inside the same selected
+exact-block operation. The discovery-derived auction end is compared to that operation's canonical
+block timestamp first; equality or a later timestamp returns the existing no-award outcome without
+an `eth_call`, while an earlier timestamp reads the live swap with EIP-1898 at that exact hash. This
+prevents an already deleted `SwapNotFound` record from trapping an uncommitted worker and consuming
+one `maximum_concurrent_swaps` slot indefinitely. The prior pure timestamp regression was replaced
+by an RPC-level boundary regression: the exact cutoff has no `eth_call` expectation, while one second
+before the cutoff requires and validates the pinned live-state call. The locked all-target workspace
+matrix remained 193 core library tests, two core integration tests, 27 SP1 library tests, and four
+SP1 binary/integration tests (226 total). Locked all-target workspace check and clippy with warnings
+denied, formatting, `git diff --check`, and the example `check-config` execution passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero

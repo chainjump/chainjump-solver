@@ -80,6 +80,10 @@ rpc_url = "https://ethereum.example.invalid"
 # exposure. Every URL must have a distinct host, receives the same raw
 # transactions even while excluded from reads, and requires the same private-
 # submission guarantee.
+# Long block-height and receipt/confirmation waits repeat this complete
+# freshness and common-anchor selection before every committed-swap poll, so a
+# responsive endpoint whose tip stalls cannot pin the cohort selected when the
+# runner action began.
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 
 # Largest permitted difference between the highest and lowest provider tip,
@@ -395,13 +399,16 @@ requester_balance_cushion_prove = "10"
 # wallet-password, reviewed-ELF, and log paths must remain outside that managed
 # directory; an existing symlink at the directory path is rejected. The state
 # path must name a file on storage which supports file and directory fsync. The
-# solver creates any missing parent components one at a time and fsyncs each
-# containing directory before descending, then fsyncs the final state directory
-# before opening state. It also opens that directory before every rename and
-# retries its post-rename sync three times. A startup sync failure prevents
-# state from being accepted. An exhausted post-rename sync failure keeps the
-# new snapshot in memory, poisons all further state access, and stops the
-# process so stale state cannot overwrite the replaced file.
+# solver first fsyncs the containing directory of the first existing component
+# found while walking upward; this repairs a previous interruption after mkdir
+# but before its parent sync. It then creates any missing parent components one
+# at a time and fsyncs each containing directory before descending, followed by
+# an fsync of the final state directory before opening state. It also opens that
+# directory before every rename and retries its post-rename sync three times. A
+# startup sync failure prevents state from being accepted. An exhausted post-
+# rename sync failure keeps the new snapshot in memory, poisons all further
+# state access, and stops the process so stale state cannot overwrite the
+# replaced file.
 state_file = "state/solver-state.json"
 
 # Fresh-bid admission threshold for regular files in the managed artifact

@@ -101,7 +101,8 @@ impl ProcessClients {
     /// Ethereum transaction broadcasts still fan out to every configured RPC.
     /// A later endpoint failure drops only that response: at least one attested
     /// response must remain, and all remaining responses undergo the existing
-    /// agreement and canonical-chain checks.
+    /// agreement and canonical-chain checks. Long block and receipt waits
+    /// reselect this cohort from every configured provider before each poll.
     pub async fn for_in_progress_swap(&self) -> Result<Self> {
         tracing::debug!(
             event = "in_progress_provider_view_requested",

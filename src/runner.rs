@@ -461,7 +461,8 @@ async fn run_swap(
         // New intent discovery, payment preparation, and the final pre-bid
         // signing boundary retain the strict all-provider view. Once the bid
         // bytes are durable, liveness protects both the bond and any relayed
-        // XMR: every remaining phase reads from the freshest provider cohort.
+        // XMR: every remaining phase reads from the freshest provider cohort,
+        // and long EVM polling loops reselect it before each iteration.
         let in_progress_clients = if uses_freshest_provider_view(current.phase) {
             match clients.for_in_progress_swap().await {
                 Ok(clients) => Some(clients),

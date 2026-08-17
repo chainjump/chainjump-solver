@@ -287,10 +287,12 @@ provider's exact tip must be confirmed by at least one responding fresher provid
 successful anchor response agreeing; an unavailable provider is excluded. After selection, a
 provider which fails a particular read is omitted from that durable-swap request. At least one
 attested response must succeed, and all successful responses retain the existing equality,
-canonical-chain, receipt, and bounded-tip checks. This freshest view applies to bid and settlement
-receipts, award/relay decisions, deadline checks, proof context, terminal logs, and cleanup. It may
-contain one provider under the documented recovery risk model. New-work reads remain strict even if
-another provider succeeds.
+canonical-chain, receipt, and bounded-tip checks. Block-height and transaction-receipt waits repeat
+the complete freshness/common-anchor selection before every recovery poll, so a responsive provider
+whose tip stops advancing cannot pin the action's original cohort. This freshest view applies to bid
+and settlement receipts, award/relay decisions, deadline checks, proof context, terminal logs, and
+cleanup. It may contain one provider under the documented recovery risk model. New-work reads
+remain strict even if another provider succeeds.
 New intent work continues using the strict view and stops when tip skew exceeds
 `maximum_provider_block_skew`. The solver offers each persisted raw EVM transaction to every
 configured provider, including providers excluded from reads, and proceeds when at least one accepts
@@ -426,11 +428,13 @@ renaming, syncs the temporary file, atomically replaces the state path, and retr
 directory sync up to three times. A failure before replacement restores the prior in-memory
 snapshot. If every post-replacement directory sync fails, the process retains the new snapshot,
 poisons the shared state store, and stops rather than allowing stale memory to overwrite the new
-path. If the state directory is absent, startup creates each missing component separately and syncs
-its containing directory before creating the next component. It then syncs the final state
-directory before accepting a snapshot. Thus both a newly created directory's namespace entry and
-later state-file replacements must be durable; a persistent storage fault prevents automatic
-recovery from proceeding.
+path. Before trusting the first existing component in the state-directory traversal, startup syncs
+that component's containing directory; this closes a prior process interruption between `mkdir`
+and its parent sync. Startup then creates each missing component separately and syncs its containing
+directory before creating the next component, followed by a sync of the final state directory before
+accepting a snapshot. Thus both a newly created directory's namespace entry and later state-file
+replacements must be durable; a persistent storage fault prevents automatic recovery from
+proceeding.
 
 Witness and proof artifacts are first written and synced at exact `.partial` paths, then atomically
 replace the final path followed by a parent-directory sync. Each bounded SP1 response is likewise

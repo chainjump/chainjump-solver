@@ -8,8 +8,10 @@
 //! rename commit point: only pre-rename failures roll memory back, while an
 //! exhausted post-rename directory-sync failure retains the new snapshot and
 //! poisons all further access until process restart. Missing state-directory
-//! components are created one at a time and each containing directory is
-//! synced before startup may descend into the new child.
+//! traversal first syncs the containing directory of its first existing
+//! component to repair an interrupted prior creation. Missing components are
+//! then created one at a time and each containing directory is synced before
+//! startup may descend into the new child.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -1960,6 +1962,33 @@ fn prepare_state_directory_with<P: StatePersistence>(path: &Path, persistence: &
         }
     }
 
+    // The first existing component may have been created by an earlier
+    // process which died after mkdir but before synchronizing its containing
+    // directory. Sync exactly that containing directory before trusting the
+    // component. Because every component created below it is synchronized
+    // before descent, no walk to the filesystem root is necessary.
+    let existing_containing_path = parent_directory(&current);
+    if existing_containing_path != current {
+        let existing_containing_directory = open_state_directory(existing_containing_path)?;
+        sync_state_directory_with_retry(
+            persistence,
+            &existing_containing_directory,
+            existing_containing_path,
+        )
+        .with_context(|| {
+            format!(
+                "establishing durability of existing state-directory entry: {}",
+                current.display()
+            )
+        })?;
+        tracing::debug!(
+            event = "state_existing_directory_entry_synchronized",
+            state.directory = %current.display(),
+            state.containing_directory = %existing_containing_path.display(),
+            "synchronized the containing directory of the first existing state-directory component"
+        );
+    }
+
     for directory_path in missing.into_iter().rev() {
         let containing_path = parent_directory(&directory_path);
         // Acquire the containing-directory handle before creating the child.
@@ -2547,20 +2576,29 @@ mod tests {
         };
         assert_eq!(
             *persistence.synced_directories.borrow(),
-            vec![identity(root.path()), identity(&first), identity(&second)]
+            vec![
+                identity(parent_directory(root.path())),
+                identity(root.path()),
+                identity(&first),
+                identity(&second),
+            ]
         );
         assert!(state_directory.is_dir());
 
         let existing = RecordingStatePersistence::default();
         prepare_state_directory_with(&state_directory, &existing).unwrap();
-        assert!(existing.synced_directories.borrow().is_empty());
+        assert_eq!(
+            *existing.synced_directories.borrow(),
+            vec![identity(&second)]
+        );
     }
 
     #[test]
-    fn state_directory_creation_stops_before_descending_when_parent_sync_fails() {
+    fn state_directory_creation_stops_when_existing_entry_parent_sync_fails() {
         let root = tempfile::tempdir().unwrap();
         let first = root.path().join("first");
         let state_directory = first.join("state");
+        fs::create_dir(&first).unwrap();
         let persistence =
             FaultingStatePersistence::fail_directory_syncs(STATE_DIRECTORY_SYNC_ATTEMPTS);
 

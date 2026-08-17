@@ -82,7 +82,9 @@ Therefore the fresh-proof/measurement gate is open.
   deadline, fee cap, daemon divergence, stuck transaction, and prover request. Rehearse one provider
   passing the freshness probe and then failing an `eth_call`, log, or receipt request: committed work
   must continue through an agreeing healthy response, while the same failure before new exposure,
-  zero committed successes, or conflicting successful responses must stop.
+  zero committed successes, or conflicting successful responses must stop. Also let the selected
+  provider remain responsive at a fixed tip while an excluded provider advances; every committed
+  block and receipt poll must reselect the advancing provider without waiting for the action timeout.
 - Configure `[logging]` at `debug`/JSON for the preliminary deployment. Verify process start/failure,
   panic backtrace, provider-selection, durable-state, ambiguity-marker, transaction, payment,
   proof-attempt, deadline, and terminal events reach the monitored collector. Confirm the direct
@@ -216,7 +218,9 @@ Therefore the fresh-proof/measurement gate is open.
   directory cannot be synced and loads the replaced snapshot after storage recovers. Separately
   start with multiple missing state-directory components and verify startup creates them one at a
   time, synchronizes each containing directory before descending, and refuses to initialize state
-  if any containing-directory sync exhausts its retries.
+  if any containing-directory sync exhausts its retries. Kill immediately after one `mkdir`, then
+  restart without a machine reboot and verify startup synchronizes that first existing component's
+  containing directory before trusting it or creating the next component.
 - Rehearse both bond-loss evidence paths: a confirmed live winning swap at its exact deadline and a
   confirmed `SwapExpired` event after terminal-state deletion. Verify `status` retains the exact
   evidence, every fresh bid is rejected after restart, no successful operation clears the latch,

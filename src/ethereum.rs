@@ -590,6 +590,8 @@ impl ChainjumpContract {
     /// Subsequent reads continue through any nonempty subset which still
     /// answers successfully, with every successful result retained for the
     /// existing method-specific agreement and canonical checks.
+    /// Long block-height and receipt waits rebuild this view from every
+    /// configured provider before each committed-recovery polling iteration.
     /// Signed transaction bytes continue to be offered to every configured
     /// provider, including lagging providers outside the read cohort.
     pub(crate) async fn freshest_provider_view(&self) -> Result<Self> {
@@ -790,6 +792,20 @@ impl ChainjumpContract {
         Ok(view)
     }
 
+    /// Refresh a committed recovery view at the boundary of one polling
+    /// iteration. Strict pre-exposure callers retain their original complete
+    /// provider set; recovery callers reconsider every configured provider so
+    /// a responsive endpoint whose tip has stalled cannot pin a long wait.
+    async fn polling_read_view(&self) -> Result<Self> {
+        match self.read_policy {
+            ProviderReadPolicy::StrictAll => Ok(self.clone()),
+            ProviderReadPolicy::AvailableAgreement => self
+                .freshest_provider_view()
+                .await
+                .context("refreshing freshest Ethereum provider view for recovery polling"),
+        }
+    }
+
     pub async fn wait_until_block(&self, minimum: u64) -> Result<ChainClock> {
         let started = Instant::now();
         tracing::debug!(
@@ -803,12 +819,15 @@ impl ChainjumpContract {
                 started.elapsed() < self.receipt_timeout,
                 "timed out waiting for EVM confirmation block"
             );
-            let clock = self.latest_clock().await?;
+            let view = self.polling_read_view().await?;
+            let clock = view.latest_clock().await?;
             if clock.number >= minimum {
                 tracing::debug!(
                     event = "ethereum_block_wait_completed",
                     required_block = minimum,
                     observed_block = clock.number,
+                    provider.selected_count = view.rpcs.len(),
+                    provider.read_policy = view.read_policy.name(),
                     elapsed_ms = started.elapsed().as_millis(),
                     "Ethereum provider view reached required block"
                 );
@@ -819,6 +838,8 @@ impl ChainjumpContract {
                 required_block = minimum,
                 observed_block = clock.number,
                 remaining_blocks = minimum - clock.number,
+                provider.selected_count = view.rpcs.len(),
+                provider.read_policy = view.read_policy.name(),
                 elapsed_ms = started.elapsed().as_millis(),
                 retry_seconds = 3,
                 "Ethereum provider view has not reached required block"
@@ -847,7 +868,11 @@ impl ChainjumpContract {
             "waiting for configured canonical depth on exact Ethereum anchor"
         );
         self.wait_until_block(required).await?;
-        let canonical = self.block_clock(block_number).await?;
+        // The wait may have outlived its initial recovery cohort. Reselect once
+        // more for the exact canonical-anchor check instead of returning to
+        // the action's older fixed view.
+        let view = self.polling_read_view().await?;
+        let canonical = view.block_clock(block_number).await?;
         ensure!(
             canonical.hash == block_hash,
             "award anchor block is no longer canonical"
@@ -1633,7 +1658,8 @@ impl ChainjumpContract {
                 );
                 bail!("timed out waiting for EVM receipt");
             }
-            let receipts = self
+            let view = self.polling_read_view().await?;
+            let receipts = view
                 .request_all::<Option<RpcReceipt>>(
                     "eth_getTransactionReceipt",
                     json!([format!("{transaction_hash:#x}")]),
@@ -1647,8 +1673,8 @@ impl ChainjumpContract {
                 event = "ethereum_receipt_poll_completed",
                 transaction.hash = %transaction_hash,
                 provider.successful_count = receipts.len(),
-                provider.selected_count = self.rpcs.len(),
-                provider.read_policy = self.read_policy.name(),
+                provider.selected_count = view.rpcs.len(),
+                provider.read_policy = view.read_policy.name(),
                 provider.receipt_count = observed_count,
                 elapsed_ms = started.elapsed().as_millis(),
                 "polled current provider view for transaction receipt"
@@ -1661,7 +1687,7 @@ impl ChainjumpContract {
                     transaction.hash = %transaction_hash,
                     provider.receipt_count = observed_count,
                     provider.successful_count = receipts.len(),
-                    provider.selected_count = self.rpcs.len(),
+                    provider.selected_count = view.rpcs.len(),
                     retry_seconds = 3,
                     "successful providers returned mixed receipt visibility"
                 );
@@ -1687,7 +1713,7 @@ impl ChainjumpContract {
                     returned_hash == transaction_hash,
                     "receipt has the wrong transaction hash"
                 );
-                let clock = self.latest_clock().await?;
+                let clock = view.latest_clock().await?;
                 let required = block_number
                     .checked_add(self.confirmations - 1)
                     .context("EVM confirmation height overflow")?;
@@ -1703,7 +1729,7 @@ impl ChainjumpContract {
                     "observed matching Ethereum receipt"
                 );
                 if clock.number >= required {
-                    let canonical = self.block_clock(block_number).await?;
+                    let canonical = view.block_clock(block_number).await?;
                     ensure!(
                         canonical.hash == block_hash,
                         "receipt block is no longer canonical"
@@ -2964,6 +2990,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_canonical_wait_reselects_when_the_original_cohort_stalls() {
+        let stalled_hash = B256::repeat_byte(0xc7);
+        let fresh_hash = B256::repeat_byte(0xc8);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(101, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+        ]);
+        let mut committed = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        committed.rpcs = vec![committed.broadcast_rpcs[0].clone()];
+        committed.read_policy = ProviderReadPolicy::AvailableAgreement;
+
+        let confirmation = committed
+            .wait_canonical_confirmations(100, stalled_hash)
+            .await
+            .unwrap();
+
+        assert_eq!(confirmation, 101);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn committed_view_still_rejects_conflicting_successful_responses() {
         let latest_hash = B256::repeat_byte(0xbb);
         let (primary_url, primary) = serve_rpc(vec![
@@ -3170,6 +3268,11 @@ mod tests {
                 params: json!(["latest", false]),
                 result: rpc_block(13, latest_hash),
             },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, latest_hash),
+            },
             receipt,
             RpcExpectation {
                 method: "eth_getBlockByNumber",
@@ -3183,6 +3286,11 @@ mod tests {
             },
         ]);
         let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, latest_hash),
+            },
             RpcExpectation {
                 method: "eth_getBlockByNumber",
                 params: json!(["latest", false]),
@@ -3207,6 +3315,69 @@ mod tests {
         let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
         let committed = contract.freshest_provider_view().await.unwrap();
         let receipt = committed.wait_confirmed(transaction_hash).await.unwrap();
+        assert_eq!(receipt.transaction_hash, transaction_hash);
+        assert_eq!(receipt.block_hash, receipt_block_hash);
+        assert!(receipt.succeeded);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_receipt_wait_reselects_when_the_original_cohort_stalls() {
+        let transaction_hash = B256::repeat_byte(0xc9);
+        let stalled_hash = B256::repeat_byte(0xca);
+        let fresh_hash = B256::repeat_byte(0xcb);
+        let receipt_block_hash = B256::repeat_byte(0xcc);
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(103, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x64", false]),
+                result: rpc_block(100, stalled_hash),
+            },
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({
+                    "transactionHash": format!("{transaction_hash:#x}"),
+                    "blockNumber": "0x65",
+                    "blockHash": format!("{receipt_block_hash:#x}"),
+                    "status": "0x1"
+                }),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(103, fresh_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0x65", false]),
+                result: rpc_block(101, receipt_block_hash),
+            },
+        ]);
+        let mut committed = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+        committed.rpcs = vec![committed.broadcast_rpcs[0].clone()];
+        committed.read_policy = ProviderReadPolicy::AvailableAgreement;
+
+        let receipt = committed.wait_confirmed(transaction_hash).await.unwrap();
+
         assert_eq!(receipt.transaction_hash, transaction_hash);
         assert_eq!(receipt.block_hash, receipt_block_hash);
         assert!(receipt.succeeded);

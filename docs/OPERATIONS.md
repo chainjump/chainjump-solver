@@ -172,8 +172,9 @@ response must match it; otherwise the solver retries without advancing. An unrea
 omitted from this in-progress read view. If a selected endpoint later fails a particular RPC,
 recovery retains the nonempty successful subset and applies the same method-specific agreement and
 canonical checks to every retained response. A conflicting successful response still fails closed.
-Thus bid
-confirmation, auction-close/award anchoring, the first XMR relay decision, deadline
+Block-height and transaction-receipt waits rerun the all-configured-provider tip and common-anchor
+selection before every recovery poll; the cohort is not pinned for the duration of a runner action.
+Thus bid confirmation, auction-close/award anchoring, the first XMR relay decision, deadline
 and terminal-event anchoring, proof-context checks, settlement, receipt confirmation, and terminal
 nonce cleanup follow the freshest validated view. This deliberately favors recovery liveness under
 the operating assumption that lag or outage is more likely than a malicious provider.
@@ -240,12 +241,14 @@ from swap history. Saves and opens enforce a 16 MiB limit; a failed save leaves 
 file and shared in-memory snapshot unchanged only when failure occurs before atomic replacement.
 The parent directory is opened before rename and its post-rename sync is attempted three times. If
 all attempts fail, the state path and process snapshot both retain the new state, every subsequent
-state session is rejected, and the runner stops. When the configured state directory is absent,
-startup creates one missing component at a time and synchronizes its containing directory before
-descending into it. Startup then syncs the final directory before loading state; a supervisor
-restart therefore proceeds only once every required namespace and directory durability operation
-succeeds. Alert on `state_persist_durability_uncertain` and preserve both the log and state file for
-investigation.
+state session is rejected, and the runner stops. Before trusting the first existing component found
+in the state-directory traversal, startup synchronizes its containing directory. This repairs a
+prior process death or exhausted sync after `mkdir` but before the parent entry became durable.
+Startup then creates one missing component at a time and synchronizes its containing directory
+before descending into it, followed by a sync of the final directory before loading state. A
+supervisor restart therefore proceeds only once every required namespace and directory durability
+operation succeeds. Alert on `state_persist_durability_uncertain` and preserve both the log and state
+file for investigation.
 
 The autonomous runner writes sensitive files below `<state-file>.artifacts/`. Before decoding a
 fulfilled response, it atomically saves the bounded bytes at a path containing both the swap ID and

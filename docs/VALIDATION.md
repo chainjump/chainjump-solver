@@ -105,6 +105,18 @@ initialization/save through a missing nested path. The serial 216-test workspace
 workspace check, clippy with warnings denied, formatting, `git diff --check`, the example
 `check-config` execution, and both binary builds passed.
 
+On 2026-08-17, committed Ethereum block-height and transaction-receipt waits began rebuilding their
+freshest provider view before every polling iteration. Strict pre-exposure waits retain the fixed
+all-provider policy. Canonical-anchor completion performs one final reselection before checking the
+exact block. Two regressions start from a recovery view pinned to a responsive stalled endpoint and
+verify that canonical confirmation and receipt confirmation move to the advancing provider while
+still proving the common lagging anchor and exact receipt block. State-directory traversal also now
+synchronizes the containing directory of its first existing component before trusting it, closing a
+restart after `mkdir` but before the original parent sync. The inode-recording regression verifies
+that restart sync, and fault injection verifies startup does not descend when it fails. The serial
+218-test workspace matrix, locked workspace check, clippy with warnings denied, formatting,
+`git diff --check`, the example `check-config` execution, and both binary builds passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero

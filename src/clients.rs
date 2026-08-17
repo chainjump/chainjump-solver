@@ -99,6 +99,9 @@ impl ProcessClients {
     /// freshest reachable, internally agreeing provider cohort. This view is
     /// reserved for a swap whose bid transaction is already durable; all raw
     /// Ethereum transaction broadcasts still fan out to every configured RPC.
+    /// A later endpoint failure drops only that response: at least one attested
+    /// response must remain, and all remaining responses undergo the existing
+    /// agreement and canonical-chain checks.
     pub async fn for_in_progress_swap(&self) -> Result<Self> {
         tracing::debug!(
             event = "in_progress_provider_view_requested",

@@ -10,8 +10,10 @@
 4. Confirm the configured primary and secondary Ethereum providers are independently operated. The
    solver requires strict full-provider agreement before accepting new exposure. Once a bid is
    durable, it uses the freshest reachable agreeing cohort so a lagging or unavailable endpoint
-   cannot strand an existing commitment. Provider hostnames must be distinct and every non-loopback
-   RPC URL must use HTTPS. Separately confirm that every provider offers private, MEV-protected
+   cannot strand an existing commitment. A selected endpoint's later per-method failure is likewise
+   omitted when at least one attested response remains; conflicting successful responses still stop.
+   Provider hostnames must be distinct and every non-loopback RPC URL must use HTTPS. Separately
+   confirm that every provider offers private, MEV-protected
    `eth_sendRawTransaction` submission, including exact-byte retries, with no public-mempool fallback
    or pre-inclusion disclosure outside its protected builder/validator path. A single public endpoint
    invalidates this property.
@@ -164,9 +166,13 @@ and the last checks before signing a new bid use every configured provider and e
 `ethereum.maximum_provider_block_skew`. A provider error, excessive skew, or critical-read
 disagreement stops new exposure. Starting at `bid_broadcast`, every durable phase obtains all
 reachable tips and selects the providers at the highest height. Providers tied at that height must
-report the same complete block. For every distinct lagging tip height, all providers at or beyond
-that height must return the same exact block; otherwise the solver has observed a fork and retries
-without advancing. An unreachable provider is omitted from this in-progress read view. Thus bid
+report the same complete block. For every distinct lagging tip height, at least one fresher provider
+must return the lagging provider's previously observed exact block, and every successful anchor
+response must match it; otherwise the solver retries without advancing. An unreachable provider is
+omitted from this in-progress read view. If a selected endpoint later fails a particular RPC,
+recovery retains the nonempty successful subset and applies the same method-specific agreement and
+canonical checks to every retained response. A conflicting successful response still fails closed.
+Thus bid
 confirmation, auction-close/award anchoring, the first XMR relay decision, deadline
 and terminal-event anchoring, proof-context checks, settlement, receipt confirmation, and terminal
 nonce cleanup follow the freshest validated view. This deliberately favors recovery liveness under
@@ -176,8 +182,9 @@ The read selection never changes transaction identity or propagation. Bid and se
 signed and persisted before their first send, and every initial or recovery broadcast offers those
 same bytes to every configured provider, including endpoints currently excluded from reads. A
 freshest cohort may contain only one provider. If the freshest providers disagree at equal height,
-responsive providers do not share a lagging anchor, or no provider responds, committed work waits
-and remains durable. New intent admission continues using the strict view throughout.
+successful providers do not share a lagging anchor or read result, or no provider succeeds,
+committed work waits and remains durable. New intent admission continues using the strict view
+throughout and fails if any configured provider errors even when another succeeds.
 
 Once a bid is signed, estimated processing/proof durations no longer gate progress. The dedicated
 `policy.minimum_seconds_before_payment` cutoff gates pre-bid payment reservation and the first relay

@@ -70,11 +70,16 @@ rpc_url = "https://ethereum.example.invalid"
 
 # One or more independent Ethereum RPCs used to cross-check the primary before
 # new exposure. For a durable in-progress swap, responsive providers which lag
-# are excluded from reads after proving the fresher cohorts share each lagging
-# provider's exact tip block; an unreachable provider is also excluded.
-# Providers tied at the freshest height must agree on that exact block. Every
-# URL must have a distinct host, receives the same raw transactions even while
-# excluded from reads, and requires the same private-submission guarantee.
+# are excluded after their reported exact tip is confirmed through at least one
+# responding fresher provider and every successful anchor response agrees. An
+# unreachable provider is also excluded. Providers tied at the freshest height
+# must agree on that exact block. After selection, an error from one endpoint
+# does not discard healthy durable-swap responses: at least one attested result
+# is required, and every successful result remains subject to the existing
+# agreement and canonical checks. This exception never applies before new
+# exposure. Every URL must have a distinct host, receives the same raw
+# transactions even while excluded from reads, and requires the same private-
+# submission guarantee.
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 
 # Largest permitted difference between the highest and lowest provider tip,
@@ -84,7 +89,10 @@ secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 # auction award and first XMR relay, proof/deadline checks, settlement receipt,
 # terminal-event reconciliation, and nonce cleanup, uses the highest reachable
 # agreeing provider cohort. Every responsive lagging provider's exact tip block
-# must remain on the fresher providers' chain; equal-height disagreement stops.
+# must be confirmed by a responding fresher provider; all successful anchor
+# responses must agree. Equal-height or other successful-response disagreement
+# stops. An individual request error does not block committed work while another
+# selected, attested endpoint answers successfully.
 # Exact signed EVM bytes are broadcast to all configured providers regardless
 # of the selected read cohort. Allowed range: 1..=4.
 maximum_provider_block_skew = 2

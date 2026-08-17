@@ -283,10 +283,14 @@ new state domain initializes the dedicated signer's nonce from provider-agreed c
 the common block. After that, the durable local nonce sequence is authoritative; provider mempools
 are not consulted. From `bid_broadcast` onward, every swap selects the reachable providers at the
 highest tip. Equally fresh providers must agree on that block, and each responsive lagging
-provider's exact tip must be on every fresher provider's chain; an unavailable provider is excluded.
-This freshest view applies to bid and settlement receipts, award/relay decisions, deadline checks,
-proof context, terminal logs, and cleanup. It may contain one provider under the documented recovery
-risk model.
+provider's exact tip must be confirmed by at least one responding fresher provider, with every
+successful anchor response agreeing; an unavailable provider is excluded. After selection, a
+provider which fails a particular read is omitted from that durable-swap request. At least one
+attested response must succeed, and all successful responses retain the existing equality,
+canonical-chain, receipt, and bounded-tip checks. This freshest view applies to bid and settlement
+receipts, award/relay decisions, deadline checks, proof context, terminal logs, and cleanup. It may
+contain one provider under the documented recovery risk model. New-work reads remain strict even if
+another provider succeeds.
 New intent work continues using the strict view and stops when tip skew exceeds
 `maximum_provider_block_skew`. The solver offers each persisted raw EVM transaction to every
 configured provider, including providers excluded from reads, and proceeds when at least one accepts

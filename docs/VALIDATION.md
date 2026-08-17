@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-16 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-17 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
@@ -83,6 +83,17 @@ raw and redacted rendering plus the dense 100,000-URL case, and a separate proce
 covers the actual default-to-enabled initialization path. The serial 207-test workspace matrix,
 locked workspace check, clippy with warnings denied, formatting, `git diff --check`, the example
 `check-config` execution, and both binary builds passed.
+
+On 2026-08-17, Ethereum reads gained an explicit committed-recovery policy. Fresh work still
+requires every configured provider to attest and answer, while a freshness-selected recovery view
+can continue with any nonempty subset of successfully attested providers. Every successful answer
+still enters the existing agreement, canonicality, and bounded-skew checks; zero successful answers
+or conflicting successful answers fail closed. Common-anchor selection likewise tolerates endpoint
+errors only when a responding provider from the fresher cohort proves the agreed anchor. Six
+regressions cover strict-view failure, common-anchor endpoint failure, agreeing recovery subsets,
+conflicting and empty recovery subsets, and receipt recovery after one provider fails. The serial
+213-test workspace matrix, locked workspace check, clippy with warnings denied, formatting,
+`git diff --check`, the example `check-config` execution, and both binary builds passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

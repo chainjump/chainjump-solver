@@ -79,7 +79,10 @@ Therefore the fresh-proof/measurement gate is open.
   disclosure for sending a stalled raw transaction to every relay. Rehearse that relay skew
   halts only new bids while committed swaps continue.
 - Use redundant trusted Ethereum reads, a dedicated nonce domain, alerting for every workflow phase,
-  deadline, fee cap, daemon divergence, stuck transaction, and prover request.
+  deadline, fee cap, daemon divergence, stuck transaction, and prover request. Rehearse one provider
+  passing the freshness probe and then failing an `eth_call`, log, or receipt request: committed work
+  must continue through an agreeing healthy response, while the same failure before new exposure,
+  zero committed successes, or conflicting successful responses must stop.
 - Configure `[logging]` at `debug`/JSON for the preliminary deployment. Verify process start/failure,
   panic backtrace, provider-selection, durable-state, ambiguity-marker, transaction, payment,
   proof-attempt, deadline, and terminal events reach the monitored collector. Confirm the direct
@@ -92,8 +95,8 @@ Therefore the fresh-proof/measurement gate is open.
   solver-authored fields. Decide whether the diagnostic benefit of the default
   `redact_urls = false` outweighs preserving echoed URL credentials in the protected logs; exercise
   both modes in failure fixtures. Separately confirm that JSON-RPC error messages/data and complete
-  accepted HTTP/malformed-response bodies are present in failure fixtures, including content beyond 16 KiB;
-  treat those server-controlled fields as capable of echoing sensitive request material.
+  accepted HTTP/malformed-response bodies are present in failure fixtures, including content beyond
+  16 KiB; treat those server-controlled fields as capable of echoing sensitive request material.
 - Record the deployment block and rehearse autonomous provider-agreed intent discovery. Verify the
   exact 80% KuCoin / 20% Kraken provider-ratio calculation, complete 60-minute candle enforcement,
   strict 10% component-price and provider-ratio TWAP boundaries, the exact 2% cross-provider ratio

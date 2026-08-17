@@ -15,15 +15,13 @@
 # retries, amounts, block/transaction identifiers, and proof-request progress.
 # Trace is reserved for still noisier diagnostics added in the future. RPC
 # failures retain the server-supplied JSON-RPC error message and optional error
-# data, except that complete HTTP(S) locators are redacted as described below.
-# Non-success HTTP responses and JSON decoding failures retain the entire
+# data. Non-success HTTP responses and JSON decoding failures retain the entire
 # response accepted by the client (up to its 32 MiB response safety limit).
 # Invalid UTF-8 is preserved as complete hexadecimal bytes. Request bodies and
 # successful response bodies are not logged. Private keys, passwords,
-# authentication headers, proof resource URLs, and full RPC URLs are also
-# omitted. Because a server-controlled error can echo request data, treat the
-# resulting logs as sensitive funds-incident evidence even though the solver
-# never deliberately logs transaction secrets.
+# authentication headers, proof resource URLs, and configured RPC URLs are
+# omitted from solver-authored fields. A server-controlled error can echo any
+# of that data, however, so treat logs as sensitive funds-incident evidence.
 level = "debug"
 
 # Event encoding. "json" emits one machine-readable object per event with UTC
@@ -31,6 +29,18 @@ level = "debug"
 # structured fields. "compact" emits single-line human-readable text with the
 # same event fields. JSON is recommended for ingestion and incident timelines.
 format = "json"
+
+# Whether to replace every complete HTTP(S) locator found in diagnostic error
+# chains, panic messages, JSON-RPC error messages/data, non-success HTTP bodies,
+# and malformed JSON responses with "[redacted URL]". Disabled by default so
+# logs preserve the full provider-supplied evidence needed to identify a
+# malfunction, including URL paths and queries. Those locators can contain API
+# keys, signed tokens, credentials, or echoed request data; restrict access to
+# both stderr and the log file accordingly. Enabling this setting performs one
+# linear pass over each diagnostic, but cannot remove secrets which are not
+# inside a complete http:// or https:// locator. It does not change which
+# solver-authored fields are logged.
+redact_urls = false
 
 # Also write every event synchronously to stderr, where a service manager can
 # capture it. File and stderr writes happen inline to minimize missing context

@@ -59,6 +59,8 @@ pub struct LoggingConfig {
     pub level: LogLevel,
     #[serde(default = "default_log_format")]
     pub format: LogFormat,
+    #[serde(default)]
+    pub redact_urls: bool,
     #[serde(default = "default_stderr_logging")]
     pub stderr: bool,
     #[serde(default)]
@@ -70,6 +72,7 @@ impl Default for LoggingConfig {
         Self {
             level: default_log_level(),
             format: default_log_format(),
+            redact_urls: false,
             stderr: default_stderr_logging(),
             file: None,
         }
@@ -1014,6 +1017,7 @@ mod tests {
         assert!(!config.policy.enable_eth_profitability_check);
         assert_eq!(config.logging.level, super::LogLevel::Debug);
         assert_eq!(config.logging.format, super::LogFormat::Json);
+        assert!(!config.logging.redact_urls);
         assert!(config.logging.stderr);
         assert_eq!(
             config.logging.file.as_deref(),
@@ -1037,6 +1041,12 @@ mod tests {
         assert!(!config.policy.enable_eth_profitability_check);
         config.validate().unwrap();
 
+        let without_url_redaction =
+            include_str!("../config/example.toml").replacen("redact_urls = false\n", "", 1);
+        let config: Config = toml::from_str(&without_url_redaction).unwrap();
+        assert!(!config.logging.redact_urls);
+        config.validate().unwrap();
+
         let without_logging = include_str!("../config/example.toml")
             .split_once("[logging]")
             .and_then(|(prefix, rest)| {
@@ -1047,6 +1057,7 @@ mod tests {
         let config: Config = toml::from_str(&without_logging).unwrap();
         assert_eq!(config.logging.level, super::LogLevel::Debug);
         assert_eq!(config.logging.format, super::LogFormat::Json);
+        assert!(!config.logging.redact_urls);
         assert!(config.logging.stderr);
         assert!(config.logging.file.is_none());
         config.validate().unwrap();
@@ -1095,10 +1106,12 @@ mod tests {
 
         let source = include_str!("../config/example.toml")
             .replacen("level = \"debug\"", "level = \"trace\"", 1)
-            .replacen("format = \"json\"", "format = \"compact\"", 1);
+            .replacen("format = \"json\"", "format = \"compact\"", 1)
+            .replacen("redact_urls = false", "redact_urls = true", 1);
         let config: Config = toml::from_str(&source).unwrap();
         assert_eq!(config.logging.level, super::LogLevel::Trace);
         assert_eq!(config.logging.format, super::LogFormat::Compact);
+        assert!(config.logging.redact_urls);
         config.validate().unwrap();
     }
 

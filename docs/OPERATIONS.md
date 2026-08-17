@@ -53,15 +53,17 @@ funds incident: exact bid/payment/bond/gas/proof amounts, balances and reserves,
 intermediates, canonical anchors, provider selection, every durable state transition, ambiguity
 marker, serialized gate wait, RPC method/status/body-size timing, rebroadcast result, and proof
 candidate decision. Ethereum and Monero failures preserve the JSON-RPC error message and optional
-error data, except for redacted complete HTTP(S) locators. An HTTP failure or unexpected JSON
-response preserves the complete body accepted under the 32 MiB RPC response limit. Invalid UTF-8
-is represented as complete hexadecimal bytes rather than being lossily decoded. Complete HTTP(S)
-locator redaction is one forward pass over that body, including dense URL-like failure text, so it
-cannot impose quadratic recovery work. The solver does
+error data. An HTTP failure or unexpected JSON response preserves the complete body accepted under
+the 32 MiB RPC response limit. Invalid UTF-8 is represented as complete hexadecimal bytes rather
+than being lossily decoded. `logging.redact_urls` is disabled by default, preserving complete
+HTTP(S) locators, including any endpoint-identifying path/query and any credentials or signed tokens
+inside it. Enable it to replace complete locators with `[redacted URL]`; its one-pass renderer remains
+linear even for dense URL-like failure text. The solver does
 not deliberately emit private keys, passwords, authentication headers, recipient addresses,
 Monero key images or transaction secrets, raw/signed transactions, witness/proof or signed-request
-contents, resource URLs, RPC request bodies, successful response bodies, or full RPC URLs. A
-provider or proxy controls its failure text and may echo request material, however. Treat logs as
+contents, resource URLs, RPC request bodies, successful response bodies, or configured RPC URLs in
+solver-authored fields. A provider or proxy controls its failure text and may echo request material
+or complete URLs, however. Treat logs as
 potentially containing sensitive transaction diagnostics as well as txids, public identities,
 balances, amounts, provider hosts, local paths, and timing. Restrict both direct-file and
 service-journal access to the solver operator and include them in the host's encrypted incident-data

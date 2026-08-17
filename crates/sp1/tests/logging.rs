@@ -24,11 +24,11 @@ fn solver_binary_emits_private_parseable_json_log() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert!(
-        events
-            .iter()
-            .any(|event| event["event"] == "process_started")
-    );
+    let started = events
+        .iter()
+        .find(|event| event["event"] == "process_started")
+        .unwrap();
+    assert_eq!(started["logging.redact_urls"], false);
     assert!(
         events
             .iter()

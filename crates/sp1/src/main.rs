@@ -89,6 +89,7 @@ async fn main() -> Result<()> {
         config.path = %cli.config.display(),
         logging.level = ?config.logging.level,
         logging.format = ?config.logging.format,
+        logging.redact_urls = config.logging.redact_urls,
         logging.stderr = config.logging.stderr,
         logging.file = config.logging.file.as_ref().map_or("disabled".into(), |path| path.display().to_string()),
         "solver command started"

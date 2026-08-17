@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io, panic,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -18,6 +21,12 @@ use crate::{
     Config,
     config::{LogFormat, LogLevel, LoggingConfig},
 };
+
+/// Logging is initialized once near process startup. An atomic keeps the
+/// diagnostic renderers usable without threading configuration through every
+/// funds-recovery error path, while defaulting safely to the documented raw
+/// diagnostic behavior before initialization.
+static REDACT_URLS: AtomicBool = AtomicBool::new(false);
 
 /// Install the one global solver subscriber and a panic hook which records a
 /// structured crash event before Rust's normal panic report.
@@ -66,18 +75,26 @@ pub fn init(config: &Config, config_path: &Path) -> Result<()> {
     }
     .map_err(|error| anyhow::anyhow!("installing global logging subscriber: {error}"))?;
 
+    REDACT_URLS.store(logging.redact_urls, Ordering::SeqCst);
     install_panic_hook();
     Ok(())
 }
 
-/// Render an error chain for diagnostics while removing complete HTTP(S)
-/// resource locators, which may contain provider account paths or query keys.
+/// Render a complete error chain according to the configured URL policy.
 pub fn render_error(error: &anyhow::Error) -> String {
     redact_text(&format!("{error:#}"))
 }
 
-/// Remove HTTP(S) resource locators from arbitrary diagnostic text.
+/// Apply the configured URL policy to arbitrary diagnostic text.
 pub fn redact_text(value: &str) -> String {
+    render_text(value, REDACT_URLS.load(Ordering::SeqCst))
+}
+
+fn render_text(value: &str, redact_urls: bool) -> String {
+    if !redact_urls {
+        return value.to_owned();
+    }
+
     let mut redacted = String::with_capacity(value.len());
     let mut offset = 0usize;
     loop {
@@ -410,8 +427,7 @@ fn parent_directory(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_distinct_operational_path, open_log_file, redact_text, render_error,
-        render_rpc_response_body,
+        ensure_distinct_operational_path, open_log_file, render_rpc_response_body, render_text,
     };
     use crate::{
         Config,
@@ -424,6 +440,7 @@ mod tests {
         let config = LoggingConfig::default();
         assert_eq!(config.level, LogLevel::Debug);
         assert_eq!(config.format, LogFormat::Json);
+        assert!(!config.redact_urls);
         assert!(config.stderr);
         assert!(config.file.is_none());
     }
@@ -479,14 +496,11 @@ mod tests {
     }
 
     #[test]
-    fn rendered_error_chains_redact_complete_urls() {
-        let error = anyhow::anyhow!(
-            "provider https://example.invalid/account/key?token=secret failed; fallback http://127.0.0.1:8545/path"
-        )
-        .context("request failed");
-        let rendered = render_error(&error);
+    fn url_redaction_policy_preserves_or_redacts_complete_urls() {
+        let input = "request failed: provider https://example.invalid/account/key?token=secret failed; fallback http://127.0.0.1:8545/path";
+        assert_eq!(render_text(input, false), input);
         assert_eq!(
-            rendered,
+            render_text(input, true),
             "request failed: provider [redacted URL] failed; fallback [redacted URL]"
         );
     }
@@ -496,7 +510,7 @@ mod tests {
         const URL_COUNT: usize = 100_000;
         let input = "http://x ".repeat(URL_COUNT);
         let expected = "[redacted URL] ".repeat(URL_COUNT);
-        assert_eq!(redact_text(&input), expected);
+        assert_eq!(render_text(&input, true), expected);
     }
 
     #[test]

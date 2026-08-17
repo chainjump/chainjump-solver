@@ -112,17 +112,19 @@ state directory even when using a different filename; Git cannot infer that an a
 path contains a secret.
 
 The `[logging]` section controls both production binaries. It defaults to `level = "debug"`,
-`format = "json"`, and stderr output when the section is omitted. The example additionally appends
-every event to `state/solver.log`. Debug is deliberately detailed during early deployment: it
-records per-swap phases and actions, state-save deltas, provider tips and selection, RPC
+`format = "json"`, `redact_urls = false`, and stderr output when the section is omitted. The example
+additionally appends every event to `state/solver.log`. Debug is deliberately detailed during early
+deployment: it records per-swap phases and actions, state-save deltas, provider tips and selection, RPC
 method/status/size/timing metadata, quotes and checked arithmetic, monetary amounts, block and
 transaction identifiers, serialized-operation queue time, retry decisions, and the complete SP1
 request/candidate lifecycle. Ethereum and Monero failures include the server-supplied JSON-RPC
-error message and optional error data, with complete HTTP(S) locators redacted. Non-success HTTP
-and JSON-decoding failures include the complete accepted response body, up to the existing 32 MiB
-RPC response limit; invalid UTF-8 is represented as complete hexadecimal bytes. URL redaction scans
-each diagnostic once, so a response containing many URL-like tokens cannot amplify synchronous
-recovery work quadratically. A panic produces a
+error message and optional error data. Non-success HTTP and JSON-decoding failures include the
+complete accepted response body, up to the existing 32 MiB RPC response limit; invalid UTF-8 is
+represented as complete hexadecimal bytes. By default those diagnostics preserve complete HTTP(S)
+locators, including paths and queries that can identify a failing endpoint but can also expose API
+keys or signed tokens. Set `redact_urls = true` to replace each such locator with `[redacted URL]`.
+The enabled redaction scan is linear, so dense URL-like text cannot amplify synchronous recovery
+work quadratically. A panic produces a
 structured event with its source location, thread, message, and forced backtrace before the normal
 Rust panic report.
 
@@ -130,8 +132,9 @@ Logging never authorizes recovery and is not a substitute for the state file. Ev
 omit secret-file contents, credentials, authorization headers, raw or signed EVM/Monero
 transactions, Monero key images and transaction secrets, recipient addresses, witness/proof
 contents, signed proof requests, artifact URLs, RPC request bodies, successful RPC response bodies,
-and full RPC URLs. Failure response text is server-controlled and can echo otherwise omitted request
-material, so logs must be treated as potentially containing sensitive transaction diagnostics in
+and configured RPC URLs from solver-authored fields. Failure response text is server-controlled and
+can echo otherwise omitted request material or complete URLs, especially with URL redaction disabled,
+so logs must be treated as potentially containing sensitive transaction diagnostics in
 addition to balances, amounts, public identities, txids, request IDs, deadlines, provider hosts,
 and filesystem paths. Protect stderr/journal access accordingly. A direct log file is created mode
 `0600` on Unix and an existing public, symlinked, or non-regular target is rejected. Its directory

@@ -75,6 +75,15 @@ partial destination against normalized and hard-link ownership by another durabl
 206-test workspace matrix, locked workspace check/clippy with warnings denied, formatting, example
 configuration, and both help surfaces passed.
 
+On 2026-08-17, complete HTTP(S) locator redaction became controlled by
+`logging.redact_urls`, with both an omitted setting and the example defaulting to `false`. The
+default now preserves full server-supplied diagnostic URLs; opting in retains the linear-time
+renderer. Both production binaries record the active policy in their startup event. Unit tests cover
+raw and redacted rendering plus the dense 100,000-URL case, and a separate process-level regression
+covers the actual default-to-enabled initialization path. The serial 207-test workspace matrix,
+locked workspace check, clippy with warnings denied, formatting, `git diff --check`, the example
+`check-config` execution, and both binary builds passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero

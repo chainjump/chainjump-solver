@@ -140,9 +140,10 @@ signer_key_file = "state/ethereum.key"
 # successor to the creation block regardless of this value. Within intent
 # discovery, this value only adds padding to the rescan lookback. Each anchor
 # poll checks the required tip depth and exact anchor hash through one provider.
-# The inclusion block counts as confirmation one: 1 waits for no successor,
-# while 3 requires two successors. Minimum: 1; raising it also raises the
-# required timing budgets.
+# The inclusion block counts as confirmation one: 2 requires one canonical
+# successor, while 3 requires two successors. Minimum: 2, because the supported
+# reorganization model permits replacement of the current tip; raising it also
+# raises the required timing budgets.
 confirmations = 3
 
 # Gas limit placed on each bid transaction. It is also reserved in balance and

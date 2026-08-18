@@ -73,7 +73,8 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   receipt; a revert is acceptable only for consuming that otherwise-abandoned nonce.
 - Auction finality is bound to the exact number and hash of an auction-closed canonical block. Its
   configured confirmation depth and live award are rechecked immediately before Monero relay, so a
-  deep EVM reorganization fails before the irreversible payment.
+  replaceable current tip cannot authorize the irreversible payment under the supported one-block
+  reorganization model. Reorganizations replacing two or more blocks remain unsupported.
 - Integrity-critical Ethereum reads, simulations, canonical block hashes, and confirmed receipts
   must agree between the primary and every configured independent secondary provider. The same
   persisted raw transaction is offered to every provider; at least one must accept or already know
@@ -248,11 +249,11 @@ has become impossible.
 The code fixes Ethereum timing at 12-second mainnet slots and Monero timing at the 120-second target
 interval. The configurable minimum settlement window covers the common Monero/proof path, one
 safety margin, and one serialized EVM confirmation budget per configured concurrent slot.
-Configuration requires a nonzero Ethereum confirmation depth but permits one, which provides no
-successor-block reorganization buffer for receipts or post-auction/terminal anchors. It still cannot
-weaken the model below a 99.9% qualification probability or one Monero block of safety margin, or set
-a zero difficulty multiplier, remote-daemon skew above three blocks, a zero pre-payment deadline
-cutoff, or payment polling above 60 seconds.
+Configuration requires at least two Ethereum confirmations, which provides one successor-block
+buffer for receipts and post-auction/terminal anchors. It still cannot weaken the model below a
+99.9% qualification probability or one Monero block of safety margin, or set a zero difficulty
+multiplier, remote-daemon skew above three blocks, a zero pre-payment deadline cutoff, or payment
+polling above 60 seconds.
 The full award
 receipt timeout plus that cutoff must fit within the deployment's maximum settlement window. There
 is no solver-imposed upper bound on the

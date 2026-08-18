@@ -18,6 +18,9 @@ use crate::{ETHEREUM_BLOCK_SECONDS, ETHEREUM_CHAIN_ID, MONERO_BLOCK_SECONDS};
 
 const PICONERO_PER_XMR: u64 = 1_000_000_000_000;
 const MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS: u64 = 60;
+/// The operating model permits replacement of the current Ethereum tip, so an
+/// irreversible receipt or anchor must have at least one canonical successor.
+const MINIMUM_ETHEREUM_CONFIRMATIONS: u64 = 2;
 /// Containment limit for the currently serialized SP1 status/artifact client.
 const MAXIMUM_CONCURRENT_SWAPS: usize = 16;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -131,7 +134,7 @@ pub struct EthereumConfig {
     pub contract_code_keccak: String,
     pub signer_key_file: PathBuf,
     /// Canonical depth for EVM receipts and post-auction/terminal anchors.
-    /// One accepts the inclusion/anchor block without waiting for a successor.
+    /// The minimum includes the anchor plus one canonical successor.
     pub confirmations: u64,
     pub bid_gas_limit: u64,
     pub settle_gas_limit: u64,
@@ -437,8 +440,8 @@ impl Config {
             "contract code Keccak must be a 0x-prefixed bytes32 value"
         );
         ensure!(
-            self.ethereum.confirmations >= 1,
-            "Ethereum confirmation depth must be at least 1 block"
+            self.ethereum.confirmations >= MINIMUM_ETHEREUM_CONFIRMATIONS,
+            "Ethereum confirmation depth must be at least {MINIMUM_ETHEREUM_CONFIRMATIONS} blocks"
         );
         ensure!(
             self.ethereum.bid_gas_limit >= 150_000,
@@ -1194,12 +1197,15 @@ mod tests {
 
     #[test]
     fn rejects_optimistic_consensus_and_timing_assumptions() {
-        let mut config = valid_config();
-        config.ethereum.confirmations = 0;
-        assert!(config.validate().is_err());
+        for confirmations in [0, 1] {
+            let mut config = valid_config();
+            config.ethereum.confirmations = confirmations;
+            let error = config.validate().unwrap_err();
+            assert!(format!("{error:#}").contains("at least 2 blocks"));
+        }
 
         let mut config = valid_config();
-        config.ethereum.confirmations = 1;
+        config.ethereum.confirmations = 2;
         config.validate().unwrap();
 
         let mut config = valid_config();

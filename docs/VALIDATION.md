@@ -188,6 +188,18 @@ tests, 27 SP1 library tests, and four SP1 binary/integration tests (226 total). 
 workspace check and clippy with warnings denied, formatting, `git diff --check`, the example
 `check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
 
+On 2026-08-18, the minimum Ethereum confirmation depth was raised from one to two. Because the
+inclusion block counts as confirmation one, the former floor allowed a receipt or post-auction,
+deadline, or terminal anchor in the replaceable current tip to authorize irreversible state
+transitions. The new floor requires one canonical successor, matching the documented operating
+assumption; the example remains at three confirmations. The configuration boundary regression now
+rejects zero and one and accepts exactly two, while the existing anchor regression verifies that
+depth two returns only after the successor and exact anchor-hash check. The locked all-target
+workspace matrix remained 193 core library tests, two core integration tests, 27 SP1 library tests,
+and four SP1 binary/integration tests (226 total). Locked all-target workspace check and clippy with
+warnings denied, formatting, `git diff --check`, the example `check-config`, `forge fmt --check`,
+`forge lint`, and all seven Foundry tests passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero
@@ -280,7 +292,7 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
   wallet preparation and relay; regressions accept the exact 600-second example boundary, reject
   one second less before the first relay attempt, recover a durably ambiguous relay against only the
   actual deadline, and retain actual-deadline-only behavior after payment relay.
-  Configuration additionally enforces a nonzero Ethereum confirmation depth, hardcoded conservative
+  Configuration additionally enforces at least two Ethereum confirmations, hardcoded conservative
   12/120-second Ethereum/Monero timing, at most three blocks of remote-daemon tip skew,
   60-second payment polling, and a 99.9% qualification floor. Ethereum mocks also require
   secondary-provider agreement, canonical success/revert nonce-consumption recovery for terminal bids,

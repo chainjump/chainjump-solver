@@ -190,7 +190,9 @@ has no EIP-1898 selector: null is non-authoritative, other healthy endpoints are
 receipt must match the exact transaction and a canonical block at configured depth. Log scans use
 one provider and require their fixed end-block hash to remain unchanged around the request. An anchor
 confirmation poll checks required depth and anchor identity in one provider operation; the final
-live-state recheck before irreversible work requires the same depth again.
+live-state recheck before irreversible work requires the same depth again. Configuration requires
+at least two confirmations, so no receipt or post-auction, deadline, or terminal anchor is accepted
+while its block is still the replaceable current tip under the supported reorganization model.
 
 Read selection never changes transaction identity or propagation. Bid and settlement bytes are
 signed and persisted before their first send, and every initial or recovery broadcast offers those
@@ -310,7 +312,8 @@ bid and cannot create a fresh bid without discovery metadata.
 The award step records the number and hash of the canonical block first observed at or after the
 auction-end timestamp, waits until that exact block has the configured confirmation depth, and then
 checks the live winner and bid-time snapshot. Re-running it revalidates that anchor. The relay path
-does the same check immediately before sending the prepared Monero transaction.
+does the same check immediately before sending the prepared Monero transaction. The enforced
+two-block minimum observes at least one successor before either check may authorize relay.
 
 If the anchor hash is no longer canonical, stop. Do not edit the state file or relay wallet metadata.
 Reconcile the old and new chains operationally before changing providers. Durable block-hash anchors

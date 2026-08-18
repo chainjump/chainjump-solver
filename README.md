@@ -269,9 +269,10 @@ PROVE decimals per billion PGU. The other PROVE values accept all 18 token decim
 must be at least one maximum-cost request and is never allocated to new bid exposure. The solver
 performs checked conversion to SP1 base units only at the SDK boundary.
 
-The example selects an EVM confirmation depth of three blocks. Any nonzero depth is accepted:
-`confirmations = 1` accepts a receipt or anchor in its inclusion block without waiting for a
-successor, while larger values wait for that many blocks including the inclusion block.
+The example selects an EVM confirmation depth of three blocks. The minimum is two: the inclusion
+block counts as confirmation one, so two requires one canonical successor and three requires two.
+A depth of one is rejected because the supported reorganization model permits replacement of the
+current tip, which must not authorize XMR relay, settlement acceptance, or terminal cleanup.
 
 Validate local configuration without network access:
 
@@ -519,11 +520,13 @@ diagnostics.
 
 Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor
-is checked again immediately before the solver sends XMR. A deep EVM reorganization therefore fails
-closed before relay. The transaction was already signed and its inputs frozen before bidding; after
-the finalized award check the runner does not wait for any additional Monero blocks before relaying
-it. The configured `minimum_seconds_before_payment` cutoff is checked both when reserving the
-payment and immediately before initiating relay after the live award and anchor are revalidated.
+is checked again immediately before the solver sends XMR. The enforced two-block minimum prevents a
+replaceable current tip from authorizing relay under the supported one-block reorganization model;
+reorganizations replacing two or more blocks remain unsupported. The transaction was already signed
+and its inputs frozen before bidding; after the finalized award check the runner does not wait for
+any additional Monero blocks before relaying it. The configured `minimum_seconds_before_payment`
+cutoff is checked both when reserving the payment and immediately before initiating relay after the
+live award and anchor are revalidated.
 
 The solver accepts `minPaymentHeight` through the next block after the trusted Monero daemon's
 tip. Thus `tip + 1` is immediately relayable, while `tip + 2` is rejected rather than waited on.

@@ -299,10 +299,13 @@ maintained.
 
 Receipt and log methods are handled explicitly because they do not accept ordinary EIP-1898 state
 selectors. A null receipt is non-authoritative, so every healthy provider may be checked; the first
-positive receipt must match the transaction and a canonical block at configured depth. A bounded log
-scan rechecks its end-block hash around the request and restarts if it changes. Long block and receipt
-waits reprobe every endpoint on each polling iteration, so a stalled former leader cannot pin
-recovery.
+positive receipt must match the transaction and a canonical block at configured depth. If decoding
+that receipt or fetching its numbered block fails at the endpoint, the same polling iteration tries
+the next healthy provider. A parsed wrong transaction hash, insufficient depth, or noncanonical
+receipt block remains a completed safety observation and stops that failover rather than allowing an
+older view to hide it. A bounded log scan rechecks its end-block hash around the request and restarts
+if it changes. Long block and receipt waits reprobe every endpoint on each polling iteration, so a
+stalled former leader cannot pin recovery.
 Each anchor-confirmation iteration checks both the required tip depth and the exact anchor hash
 through the same provider, and the final live-state boundary requires that depth again.
 Before new bid exposure only, responsive providers must remain within

@@ -1958,38 +1958,9 @@ impl ChainjumpContract {
                         continue;
                     }
                 };
-                let validated = async {
-                    let status = parse_quantity_u64(&receipt.status)?;
-                    ensure!(status <= 1, "EVM receipt has an invalid status");
-                    let block_number = parse_quantity_u64(&receipt.block_number)?;
-                    let block_hash = B256::from_str(&receipt.block_hash)
-                        .context("parsing receipt block hash")?;
-                    let returned_hash = B256::from_str(&receipt.transaction_hash)
-                        .context("parsing receipt tx hash")?;
-                    ensure!(
-                        returned_hash == transaction_hash,
-                        "receipt has the wrong transaction hash"
-                    );
-                    let required = block_number
-                        .checked_add(self.confirmations - 1)
-                        .context("EVM confirmation height overflow")?;
-                    ensure!(
-                        operation.clock.number >= required,
-                        "receipt has not reached configured confirmation depth"
-                    );
-                    let canonical = operation.block_clock(block_number).await?;
-                    ensure!(
-                        canonical.hash == block_hash,
-                        "receipt block is no longer canonical"
-                    );
-                    Ok::<_, anyhow::Error>(ConfirmedReceipt {
-                        transaction_hash,
-                        block_number,
-                        block_hash,
-                        succeeded: status == 1,
-                    })
-                }
-                .await;
+                let validated = operation
+                    .validate_canonical_receipt(transaction_hash, receipt, self.confirmations)
+                    .await;
                 match validated {
                     Ok(receipt) => {
                         tracing::info!(
@@ -2006,15 +1977,31 @@ impl ChainjumpContract {
                         );
                         return Ok(receipt);
                     }
-                    Err(error) => {
+                    Err(ReadOperationError::Provider(error)) => {
+                        failure_count += 1;
+                        let rendered = crate::logging::render_error(&error);
+                        tracing::warn!(
+                            event = "ethereum_receipt_provider_validation_failed",
+                            transaction.hash = %transaction_hash,
+                            provider.index = index,
+                            provider.host = operation.rpc.url.host_str().unwrap_or("unknown"),
+                            provider.head = operation.clock.number,
+                            error = rendered,
+                            "provider failed while decoding or canonicalizing a positive receipt; checking the next healthy endpoint"
+                        );
+                        continue;
+                    }
+                    Err(
+                        ReadOperationError::Integrity(error) | ReadOperationError::Semantic(error),
+                    ) => {
                         let rendered = crate::logging::render_error(&error);
                         tracing::debug!(
-                            event = "ethereum_receipt_positive_not_ready",
+                            event = "ethereum_receipt_positive_observation_rejected",
                             transaction.hash = %transaction_hash,
                             provider.index = index,
                             provider.head = operation.clock.number,
                             error = rendered,
-                            "freshest positive receipt was not yet acceptable; refusing to validate it through an older provider"
+                            "positive receipt exposed pending or inconsistent chain state; refusing to let an older provider hide it"
                         );
                         // A successful positive response is state evidence, not
                         // an endpoint failure. An older provider could still
@@ -2099,6 +2086,57 @@ impl EthereumReadOperation {
             "validated numbered block through the operation's pinned provider"
         );
         Ok(clock)
+    }
+
+    async fn validate_canonical_receipt(
+        &self,
+        transaction_hash: B256,
+        receipt: RpcReceipt,
+        confirmations: u64,
+    ) -> ReadAttempt<ConfirmedReceipt> {
+        // Malformed field encodings are method-specific endpoint failures. A
+        // healthy provider may supply the same receipt and its canonical block.
+        let status = parse_quantity_u64(&receipt.status).provider_failure()?;
+        if status > 1 {
+            return Err(ReadOperationError::Provider(anyhow::anyhow!(
+                "EVM receipt has an invalid status"
+            )));
+        }
+        let block_number = parse_quantity_u64(&receipt.block_number).provider_failure()?;
+        let block_hash = B256::from_str(&receipt.block_hash)
+            .context("parsing receipt block hash")
+            .provider_failure()?;
+        let returned_hash = B256::from_str(&receipt.transaction_hash)
+            .context("parsing receipt tx hash")
+            .provider_failure()?;
+        if returned_hash != transaction_hash {
+            return Err(integrity_failure("receipt has the wrong transaction hash"));
+        }
+        let Some(confirmation_offset) = confirmations.checked_sub(1) else {
+            return Err(integrity_failure("EVM confirmation depth underflow"));
+        };
+        let required = block_number
+            .checked_add(confirmation_offset)
+            .context("EVM confirmation height overflow")
+            .provider_failure()?;
+        if self.clock.number < required {
+            return Err(integrity_failure(
+                "receipt has not reached configured confirmation depth",
+            ));
+        }
+        // A timeout, transport error, malformed result, or wrong numbered
+        // block is a failure of this provider's historical-block method. It
+        // must not suppress an independently healthy receipt provider.
+        let canonical = self.block_clock(block_number).await.provider_failure()?;
+        if canonical.hash != block_hash {
+            return Err(integrity_failure("receipt block is no longer canonical"));
+        }
+        Ok(ConfirmedReceipt {
+            transaction_hash,
+            block_number,
+            block_hash,
+            succeeded: status == 1,
+        })
     }
 
     async fn call_at(
@@ -2988,6 +3026,41 @@ mod tests {
         ]);
         let contract = test_contract(url, 2);
         assert!(contract.wait_confirmed(transaction_hash).await.is_err());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_canonical_hash_mismatch_is_an_integrity_failure() {
+        let transaction_hash = B256::repeat_byte(0x78);
+        let receipt_block_hash = B256::repeat_byte(0x79);
+        let canonical_block_hash = B256::repeat_byte(0x7a);
+        let (url, server) = serve_rpc(vec![RpcExpectation {
+            method: "eth_getBlockByNumber",
+            params: json!(["0xa", false]),
+            result: rpc_block(10, canonical_block_hash),
+        }]);
+        let operation = EthereumReadOperation {
+            rpc: EthereumRpc::new(url, 0, Duration::from_secs(2)).unwrap(),
+            clock: ChainClock {
+                number: 11,
+                timestamp: 0x6553_f100,
+                hash: B256::repeat_byte(0x7b),
+                base_fee_per_gas: 1,
+            },
+        };
+        let receipt = RpcReceipt {
+            transaction_hash: format!("{transaction_hash:#x}"),
+            block_number: "0xa".into(),
+            block_hash: format!("{receipt_block_hash:#x}"),
+            status: "0x1".into(),
+        };
+
+        let error = operation
+            .validate_canonical_receipt(transaction_hash, receipt, 2)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, ReadOperationError::Integrity(_)));
         server.join().unwrap();
     }
 
@@ -4063,6 +4136,64 @@ mod tests {
         assert_eq!(receipt.transaction_hash, transaction_hash);
         assert_eq!(receipt.block_hash, receipt_block_hash);
         assert!(receipt.succeeded);
+        primary.join().unwrap();
+        secondary.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn receipt_canonicalization_failure_uses_next_healthy_provider() {
+        let transaction_hash = B256::repeat_byte(0xd1);
+        let latest_hash = B256::repeat_byte(0xd2);
+        let receipt_block_hash = B256::repeat_byte(0xd3);
+        let receipt = json!({
+            "transactionHash": format!("{transaction_hash:#x}"),
+            "blockNumber": "0xa",
+            "blockHash": format!("{receipt_block_hash:#x}"),
+            "status": "0x1"
+        });
+        let (primary_url, primary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, latest_hash),
+            },
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: receipt.clone(),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                // This provider remains healthy for latest and receipt reads
+                // but its historical-block method returns a malformed result.
+                result: Value::Null,
+            },
+        ]);
+        let (secondary_url, secondary) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, latest_hash),
+            },
+            RpcExpectation {
+                method: "eth_getTransactionReceipt",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: receipt,
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["0xa", false]),
+                result: rpc_block(10, receipt_block_hash),
+            },
+        ]);
+        let contract = test_contract_with_urls(vec![primary_url, secondary_url], 2);
+
+        let confirmed = contract.wait_confirmed(transaction_hash).await.unwrap();
+
+        assert_eq!(confirmed.transaction_hash, transaction_hash);
+        assert_eq!(confirmed.block_hash, receipt_block_hash);
+        assert!(confirmed.succeeded);
         primary.join().unwrap();
         secondary.join().unwrap();
     }

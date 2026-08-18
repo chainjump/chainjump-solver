@@ -201,6 +201,19 @@ check and clippy with warnings denied, formatting, `git diff --check`, the examp
 `forge fmt --check`,
 `forge lint`, and all seven Foundry tests passed.
 
+Later on 2026-08-18, positive-receipt validation began distinguishing provider failures from
+completed chain observations. A receipt-field decode failure or a timeout, transport, malformed, or
+wrong-number result from the follow-up `eth_getBlockByNumber` now increments the provider-failure
+count and immediately tries the next healthy receipt provider in the same poll. A parsed wrong
+transaction hash, insufficient confirmation depth, or canonical block-hash mismatch still stops
+that failover so an older view cannot hide an integrity failure. Regressions verify successful
+canonicalization through a secondary after the preferred provider returns a malformed historical
+block and verify that a canonical-hash mismatch is classified as integrity rather than endpoint
+failure. The locked all-target workspace matrix passed 195 core library tests, two core integration
+tests, 27 SP1 library tests, and four SP1 binary/integration tests (228 total). Locked all-target
+workspace check and clippy with warnings denied, formatting, `git diff --check`, the example
+`check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
+
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that
 wait from provider disagreement. The other four were stale or invalid test fixtures: the Monero

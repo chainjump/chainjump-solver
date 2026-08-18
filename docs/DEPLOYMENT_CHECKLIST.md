@@ -82,10 +82,12 @@ Therefore the fresh-proof/measurement gate is open.
 - Use redundant honest Ethereum providers, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request. Rehearse one provider
   passing the freshness probe and then failing an `eth_call`, log, or receipt request: committed work
-  must discard the partial operation and restart through the next healthy provider. Verify an
-  unsupported EIP-1898 endpoint, host-time-stale/future head, and zero healthy providers stop reads.
-  Also let the selected provider remain responsive at a fixed tip while another advances; every
-  block and receipt poll must select the advancing provider without waiting for the action timeout.
+  must discard the partial operation and restart through the next healthy provider. Also have the
+  preferred provider return a positive receipt but fail its subsequent numbered-block lookup; the
+  same poll must canonicalize through the next provider. Verify an unsupported EIP-1898 endpoint,
+  host-time-stale/future head, and zero healthy providers stop reads. Also let the selected provider
+  remain responsive at a fixed tip while another advances; every block and receipt poll must select
+  the advancing provider without waiting for the action timeout.
 - Configure `[logging]` at `debug`/JSON for the preliminary deployment. Verify process start/failure,
   panic backtrace, provider-selection, durable-state, ambiguity-marker, transaction, payment,
   proof-attempt, deadline, and terminal events reach the monitored collector. Confirm the direct

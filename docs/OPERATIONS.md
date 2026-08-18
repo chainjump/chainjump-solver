@@ -187,12 +187,16 @@ unresponsive provider is unavailable, not a dissenting vote. Post-bid work does 
 Block-height and receipt waits probe all endpoints on every iteration, so a previously selected
 provider which stalls is replaced as soon as another advances. Receipts are special because the RPC
 has no EIP-1898 selector: null is non-authoritative, other healthy endpoints are tried, and a positive
-receipt must match the exact transaction and a canonical block at configured depth. Log scans use
-one provider and require their fixed end-block hash to remain unchanged around the request. An anchor
-confirmation poll checks required depth and anchor identity in one provider operation; the final
-live-state recheck before irreversible work requires the same depth again. Configuration requires
-at least two confirmations, so no receipt or post-auction, deadline, or terminal anchor is accepted
-while its block is still the replaceable current tip under the supported reorganization model.
+receipt must match the exact transaction and a canonical block at configured depth. A timeout,
+transport error, malformed result, or wrong numbered-block response while decoding or canonicalizing
+that positive receipt is provider-scoped, and the poll immediately tries the next candidate. A
+parsed transaction mismatch, insufficient depth, or canonical-hash mismatch remains fail-closed and
+cannot be hidden by an older provider. Log scans use one provider and require their fixed end-block
+hash to remain unchanged around the request. An anchor confirmation poll checks required depth and
+anchor identity in one provider operation; the final live-state recheck before irreversible work
+requires the same depth again. Configuration requires at least two confirmations, so no receipt or
+post-auction, deadline, or terminal anchor is accepted while its block is still the replaceable
+current tip under the supported reorganization model.
 
 Read selection never changes transaction identity or propagation. Bid and settlement bytes are
 signed and persisted before their first send, and every initial or recovery broadcast offers those

@@ -216,7 +216,7 @@ The example difficulty multiplier is `4`, but
 validation accepts any nonzero integer; the qualification-probability and usable-link checks remain
 independent admission limits.
 `minimum_qualification_probability_ppm` is also configurable from `999000` (99.9%) through
-`1000000`. The example gives each three-confirmation Ethereum receipt 120 seconds; a timeout enters
+`1000000`. The example gives each two-confirmation Ethereum receipt 120 seconds; a timeout enters
 recoverable exact-transaction rebroadcast rather than abandoning or replacing the transaction.
 `minimum_seconds_before_payment` is the hard runtime cutoff for starting XMR payment;
 the example uses 600 seconds. Pre-bid preparation and the first post-award relay boundary use the
@@ -269,10 +269,10 @@ PROVE decimals per billion PGU. The other PROVE values accept all 18 token decim
 must be at least one maximum-cost request and is never allocated to new bid exposure. The solver
 performs checked conversion to SP1 base units only at the SDK boundary.
 
-The example selects an EVM confirmation depth of three blocks. The minimum is two: the inclusion
-block counts as confirmation one, so two requires one canonical successor and three requires two.
-A depth of one is rejected because the supported reorganization model permits replacement of the
-current tip, which must not authorize XMR relay, settlement acceptance, or terminal cleanup.
+The example selects the minimum EVM confirmation depth of two blocks. The inclusion block counts as
+confirmation one, so two requires one canonical successor; three would require two. A depth of one
+is rejected because the supported reorganization model permits replacement of the current tip,
+which must not authorize XMR relay, settlement acceptance, or terminal cleanup.
 
 Validate local configuration without network access:
 

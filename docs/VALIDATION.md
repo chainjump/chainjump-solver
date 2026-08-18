@@ -192,12 +192,13 @@ On 2026-08-18, the minimum Ethereum confirmation depth was raised from one to tw
 inclusion block counts as confirmation one, the former floor allowed a receipt or post-auction,
 deadline, or terminal anchor in the replaceable current tip to authorize irreversible state
 transitions. The new floor requires one canonical successor, matching the documented operating
-assumption; the example remains at three confirmations. The configuration boundary regression now
-rejects zero and one and accepts exactly two, while the existing anchor regression verifies that
-depth two returns only after the successor and exact anchor-hash check. The locked all-target
-workspace matrix remained 193 core library tests, two core integration tests, 27 SP1 library tests,
-and four SP1 binary/integration tests (226 total). Locked all-target workspace check and clippy with
-warnings denied, formatting, `git diff --check`, the example `check-config`, `forge fmt --check`,
+assumption; the shipped example now selects that two-confirmation minimum. The configuration
+boundary regression rejects zero and one and accepts exactly two, while the existing anchor
+regression verifies that depth two returns only after the successor and exact anchor-hash check. The
+locked all-target workspace matrix remained 193 core library tests, two core integration tests, 27
+SP1 library tests, and four SP1 binary/integration tests (226 total). Locked all-target workspace
+check and clippy with warnings denied, formatting, `git diff --check`, the example `check-config`,
+`forge fmt --check`,
 `forge lint`, and all seven Foundry tests passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message

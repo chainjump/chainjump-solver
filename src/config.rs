@@ -1010,8 +1010,9 @@ fn is_prefixed_address(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, MAXIMUM_CONCURRENT_SWAPS, format_xmr, parse_eth_amount, parse_gwei_amount,
-        parse_prove_amount, parse_xmr_amount, read_secret_file,
+        Config, MAXIMUM_CONCURRENT_SWAPS, MINIMUM_ETHEREUM_CONFIRMATIONS, format_xmr,
+        parse_eth_amount, parse_gwei_amount, parse_prove_amount, parse_xmr_amount,
+        read_secret_file,
     };
     use crate::{ETHEREUM_BLOCK_SECONDS, MONERO_BLOCK_SECONDS};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
@@ -1024,6 +1025,10 @@ mod tests {
     fn checked_example_is_valid() {
         let config = valid_config();
         config.validate().unwrap();
+        assert_eq!(
+            config.ethereum.confirmations,
+            MINIMUM_ETHEREUM_CONFIRMATIONS
+        );
         assert!(!config.policy.enable_eth_profitability_check);
         assert_eq!(config.logging.level, super::LogLevel::Debug);
         assert_eq!(config.logging.format, super::LogFormat::Json);

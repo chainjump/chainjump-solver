@@ -194,7 +194,7 @@ Therefore the fresh-proof/measurement gate is open.
 - Review `maximum_xmr`, `maximum_bond_eth`, the independent derived economic check,
   aggregate worst-case requester funding and its extra one-request-or-larger PROVE cushion,
   fee/proof/EVM reserves, the three-block Monero propagation/inclusion budget, the enforced
-  two-block Ethereum confirmation minimum (the example selects three), the concurrency-derived
+  two-block Ethereum confirmation minimum selected by the example, the concurrency-derived
   settlement reserve and window, the configured difficulty multiplier, the enforced 99.9%
   qualification policy, confirmation depths, and all timeouts as explicit loss limits.
 - Review `minimum_seconds_before_payment` as an explicit bond-versus-XMR loss decision. Rehearse

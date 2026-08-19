@@ -67,24 +67,29 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
 - EVM transactions are locally signed and durably recorded before broadcast. A retry sends the
   identical raw envelope. State validation recovers the signer and rejects a wrong chain,
   contract, swap/payment calldata binding, hash, duplicate nonce, or nonce gap. A new state domain
-  initializes once from provider-agreed confirmed account state; later transactions use the
-  durable local nonce sequence without treating provider mempools as consensus. Before an
-  unconfirmed bid can become terminal, its exact persisted transaction must obtain a canonical
-  receipt; a revert is acceptable only for consuming that otherwise-abandoned nonce.
+  initializes once from the confirmed account nonce at the exact head selected by one freshly
+  attested provider; later transactions use the durable local nonce sequence without treating
+  provider mempools as consensus. Before an unconfirmed bid can become terminal, its exact
+  persisted transaction must obtain a canonical receipt; a revert is acceptable only for consuming
+  that otherwise-abandoned nonce.
 - Auction finality is bound to the exact number and hash of an auction-closed canonical block. Its
   configured confirmation depth and live award are rechecked immediately before Monero relay, so a
   replaceable current tip cannot authorize the irreversible payment under the supported one-block
   reorganization model. Reorganizations replacing two or more blocks remain unsupported.
-- Integrity-critical Ethereum reads, simulations, canonical block hashes, and confirmed receipts
-  must agree between the primary and every configured independent secondary provider. The same
-  persisted raw transaction is offered to every provider; at least one must accept or already know
-  its exact local hash. Every provider is therefore required to be a private, MEV-protected
-  submission service which withholds initial and repeated raw transactions from the public mempool
-  and from any unprotected delivery path until inclusion. One public endpoint would invalidate this
-  protection.
-  Confirmation depth uses the lowest agreed provider height, while deadline
-  and fee decisions use the greatest observed timestamp and base fee within the configured skew
-  bound. The dedicated EOA must not be used outside the solver; external nonce use is unsupported.
+- Every logical Ethereum read probes all configured endpoints, rejects ineligible endpoints, and
+  starts the complete operation through the freshest eligible provider at one exact block hash. A
+  retryable endpoint or method failure discards all partial results. A fallback may restart the
+  operation only after reproducing the originally selected block number, hash, timestamp, and base
+  fee; semantic EVM reverts and completed anchor or state-integrity failures do not fail over. No
+  response quorum or provider cohort exists, so every configured read provider is assumed honest.
+  Before new exposure only, responsive providers must remain within the configured head skew and
+  cannot report different hashes at the same height. Receipts and logs use their method-specific
+  canonical checks. The same persisted raw transaction is offered to every provider, and at least
+  one must accept or already know its exact local hash. Every provider is therefore required to be
+  a private, MEV-protected submission service which withholds initial and repeated raw transactions
+  from the public mempool and from any unprotected delivery path until inclusion. One public
+  endpoint would invalidate this protection. The dedicated EOA must not be used outside the solver;
+  external nonce use is unsupported.
 - Before an EVM bid, `do_not_relay = true` returns the payment, transaction keys, relay metadata,
   and selected key images. The solver validates and journals the complete transaction plus a
   logical reservation before setting wallet freezes. An interrupted uncommitted reservation is
@@ -102,12 +107,14 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   while a replacement response remains ambiguous; that tombstone still reserves the requester and
   pauses fresh bids while existing swaps continue, and survives terminal cleanup until resolution or
   expiry. Attempts are durable and capped at three.
-- Intent discovery requires exact `IntentCreated` log agreement across all configured Ethereum
-  providers. Its creation-block hash remains attached to a fresh candidate through speculative
-  payment preparation. Immediately before signing, the solver requires provider-agreed height
-  `N + 1`, the unchanged hash at `N`, and the complete live preparation snapshot; mismatch releases
-  the uncommitted inputs. This relies on the documented assumption that only the current tip may
-  reorganize—reorganizations replacing two or more blocks are unsupported. Bid calculation weights
+- Intent discovery performs a bounded `IntentCreated` log scan through one selected provider and
+  verifies that the scan's canonical end-block hash is unchanged before and after the request; it
+  does not vote log responses across endpoints. The creation-block hash remains attached to a fresh
+  candidate through speculative payment preparation. Immediately before signing, one coherent
+  exact-block operation requires a selected head at or above `N + 1`, the unchanged hash at `N`, and
+  the complete live preparation snapshot; mismatch releases the uncommitted inputs. This relies on
+  the documented assumption that only the current tip may reorganize—reorganizations replacing two
+  or more blocks are unsupported. Bid calculation weights
   KuCoin's provider-local ETH-USDT/XMR-USDT executable ratio at
   80% and Kraken's ETH-USD/XMR-USD ratio at 20%, using exact integer arithmetic. Both providers must
   return a complete 60-minute OHLC4 TWAP. Every used bid/ask must remain within 10% of its own TWAP,
@@ -190,7 +197,8 @@ files. They are not accepted as command-line arguments, URLs, or TOML values. Th
 authenticated and loopback-only. Plain HTTP is accepted only on loopback for other sensitive RPCs;
 every remote Ethereum, Monero daemon, rebroadcast, and prover endpoint must use HTTPS. HTTP Basic
 and Digest challenges are supported without placing credentials in URLs. Integrity providers must
-use distinct hosts; two paths or API keys on one provider host do not count as independence.
+use distinct hosts; two paths or API keys on one provider host do not count as failover diversity.
+This diversity does not create a response quorum.
 
 HTTPS alone does not provide transaction privacy after an RPC receives the bytes. The operator must
 separately approve every configured Ethereum provider's private, MEV-protected
@@ -241,10 +249,10 @@ threshold if the initial relay stalls and one more for inclusion after repropaga
 three-block delay before payment. EVM submission time must cover the configured confirmation depth
 and receipt timeout.
 
-Repropagation is permitted only while the provider-agreed EVM timestamp remains strictly before the
-immutable settlement deadline. The solver checks once before rebroadcast processing and again at
-each outbound Monero relay boundary, so an expired stalled payment is not made live after settlement
-has become impossible.
+Repropagation is permitted only while the freshest eligible provider's exact-block EVM timestamp
+remains strictly before the immutable settlement deadline. The solver reselects and checks that
+clock at each outbound Monero relay boundary, so an expired stalled payment is not made live after
+settlement has become impossible.
 
 The code fixes Ethereum timing at 12-second mainnet slots and Monero timing at the 120-second target
 interval. The configurable minimum settlement window covers the common Monero/proof path, one

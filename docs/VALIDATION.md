@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-17 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-20 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
@@ -213,6 +213,19 @@ failure. The locked all-target workspace matrix passed 195 core library tests, t
 tests, 27 SP1 library tests, and four SP1 binary/integration tests (228 total). Locked all-target
 workspace check and clippy with warnings denied, formatting, `git diff --check`, the example
 `check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
+
+On 2026-08-20, every newly signed Succinct request began carrying the explicit nonempty
+`[proof].prover_whitelist`; the example pins the reviewed ten-address pool. Durable request shape
+validation accepts those exact signed lists while retaining recovery compatibility for legacy open
+attempts. Network proof decoding now accepts a bounded trailing bincode suffix and numerically
+normalizes alternate decimal public-input spellings accepted by the pinned SP1 SDK. The 8 MiB
+transfer/decoder bound, version/mode/encoding checks, exact public-values binding, reviewed vkey,
+and local cryptographic verification remain unchanged. Regressions cover whitelist configuration
+and wire shape, legacy recovery, leading-zero/SDK-equivalent normalization, rejected overlong and
+nonnumeric inputs, and accepted bounded trailing data. The all-target workspace matrix passed 196
+core library tests, two core integration tests, 29 SP1 library tests, and four SP1 binary/integration
+tests (231 total). The matrix and workspace clippy used the lockfile; clippy enabled all features
+and denied warnings. Formatting, `git diff --check`, and the real example `check-config` passed.
 
 The earlier monolithic test execution found five failures. One exposed an inaccurate error message
 for a chain that had not yet reached the intent's canonical successor; the diagnostic now distinguishes that

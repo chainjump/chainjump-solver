@@ -1,6 +1,8 @@
 //! Minimal protobuf view used to validate durable proof requests without
 //! linking the SP1 SDK into the solver core.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use prost::Message as _;
 
@@ -101,11 +103,26 @@ pub(crate) fn validate_durable_signed_request(
                 .public_values_hash
                 .as_deref()
                 .is_some_and(|hash| hash.len() == 32)
-            && body.whitelist.is_empty()
+            && prover_whitelist_has_valid_shape(&body.whitelist)
             && !body.stdin_private,
         "durable signed SP1 request has malformed fixed-width fields"
     );
     Ok(())
+}
+
+/// Empty remains accepted for crash recovery of proof requests persisted by
+/// solver releases which predate the configured whitelist. Every new request
+/// is required to contain a nonempty list by the SP1 integration crate.
+fn prover_whitelist_has_valid_shape(whitelist: &[Vec<u8>]) -> bool {
+    whitelist
+        .iter()
+        .all(|address| address.len() == EVM_ADDRESS_BYTES)
+        && whitelist
+            .iter()
+            .map(Vec::as_slice)
+            .collect::<HashSet<_>>()
+            .len()
+            == whitelist.len()
 }
 
 #[cfg(test)]
@@ -128,7 +145,7 @@ pub(crate) fn signed_test_request(
             cycle_limit: 1,
             gas_limit: 1,
             min_auction_period: 1,
-            whitelist: Vec::new(),
+            whitelist: vec![vec![0x99; EVM_ADDRESS_BYTES]],
             domain: vec![0; domain_length],
             auctioneer: vec![0; EVM_ADDRESS_BYTES],
             executor: vec![0; EVM_ADDRESS_BYTES],

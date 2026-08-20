@@ -2200,6 +2200,7 @@ dependencies = [
  "chainjump-solver",
  "clap",
  "hex",
+ "num-bigint 0.4.8",
  "prost",
  "reqwest 0.13.3",
  "rustls",

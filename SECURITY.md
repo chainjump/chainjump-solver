@@ -155,15 +155,18 @@ corruption/trust-domain mismatch and worker panic are process-fatal because cont
 would make internal invariants unknowable. Ordinary dependency failure is not process-fatal after
 commitment: the runner retries it because stopping proof or settlement can lose XMR and bond.
 
-Fulfilled SP1 artifacts are untrusted input. The solver bypasses the SDK's unbounded download path:
+Fulfilled SP1 artifacts remain locally verified even though new requests are restricted to the
+configured, operator-trusted prover whitelist. The solver bypasses the SDK's unbounded download path:
 status lookup and streamed download have a ten-second deadline, while bounded decoding runs outside
 the client lock with its own ten-second deadline. Both input and bincode decoding are capped at 8
 MiB. Transient processing failures are durably backed off rather than treated as proof invalidity;
 this includes declared and streamed size violations, whose bodies are never buffered beyond the
-limit. Before SDK verification, fixed proof-shape checks bound every decimal public input to 78
-canonical digits, require the exact Groth16 encoding length and pinned SP1 version, and strip the
-unused development proof representation. An identical complete malformed body must be observed
-twice. Exact public-values mismatch or failed local Groth16 verification rejects immediately.
+limit. Before SDK verification, fixed proof-shape checks numerically parse and normalize every
+decimal public input within a 78-byte encoded bound, require the exact Groth16 encoding length and
+pinned SP1 version, and strip the unused development proof representation. Bounded trailing bincode
+data and numerically equivalent input spellings are accepted to match the pinned SDK. An identical
+complete malformed body must be observed twice. Exact public-values mismatch or failed local
+Groth16 verification rejects immediately.
 Artifact URIs, request domains, and persisted signed requests have fixed bounds, and production
 client startup rejects `SP1_CIRCUIT_MODE=dev`.
 
@@ -230,11 +233,12 @@ transaction, block, and difficulty data. Relay daemons are not consensus or inte
 Their heights are checked only before new bids; any unavailable or excessively skewed relay can
 deny new admission, but cannot change trusted data or interrupt committed recovery.
 
-The complete witness may be submitted as public stdin to the open Succinct prover network and may be
-retained by network participants. This disclosure is solver policy: the Chainjump protocol and
-settlement contract verify the proof and public values but cannot enforce how a solver transports or
-restricts its witness. A solver may instead select private stdin or restrict eligible provers without
-changing protocol validity. The witness contains the payment transaction representation, payment
+The complete witness is submitted as public stdin to Succinct and may be retained by network
+participants, while the signed request permits only the configured prover whitelist to bid. This
+disclosure and assignment policy belongs to the solver: the Chainjump protocol and settlement
+contract verify the proof and public values but cannot enforce how a solver transports or restricts
+its witness. The example whitelist is an explicit trust assumption, although local proof
+verification is still required. The witness contains the payment transaction representation, payment
 proof tuple, block paths/blobs, and RandomX key; it does not contain the Monero transaction secret
 key. Settlement publishes the txid and links the EVM swap to the Monero payment.
 

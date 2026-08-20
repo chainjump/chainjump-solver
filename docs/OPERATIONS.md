@@ -426,10 +426,11 @@ invocation marker, and immediately sends those bytes without releasing the clien
 queued therefore leaves a prepared, provably unsent attempt. The SP1 SDK 6.3.1 high-level request
 method is not used because it retries for 120 seconds and fetches a fresh nonce inside each retry.
 
-The witness may be uploaded as public stdin for the open Succinct prover network. This is an
-intentional solver disclosure policy, not a confidentiality property that the Chainjump protocol can
-enforce. A prover necessarily receives the witness to execute the guest; private stdin or prover
-eligibility restrictions are alternative solver policies and do not change protocol validity.
+The witness is uploaded as public stdin to Succinct, while each new signed request restricts bidding
+to `[proof].prover_whitelist`. The example list is the reviewed ten-prover pool and is an explicit
+operator trust boundary. This is not a confidentiality property that the Chainjump protocol can
+enforce; the whitelist controls auction eligibility, not access to a public artifact. Already-signed
+requests retain and recover their exact original whitelist.
 
 After a lost response, recovery filters requester history by the exact stdin URI, program vkey,
 Groth16 mode, creation window, fixed release cycle/PGU limits, auction period, and the transaction's
@@ -444,8 +445,10 @@ transport/stream failure, timeout, or decoder-task failure is retryable. A compl
 SHA-256-bound and rejected only on a second identical observation. Public-values mismatch, local
 Groth16 failure rejects immediately. Declared or streamed size violations are also retryable and the
 body is discarded at the 8 MiB boundary. Before local verification, the solver requires the pinned
-SP1 version, five canonical decimal public inputs of at most 78 digits each, and exactly 704
-hexadecimal encoded-proof characters, then strips the unused raw development proof. Durable retry
+SP1 version, numerically parses and normalizes five decimal public inputs of at most 78 encoded bytes
+each, and requires exactly 704 hexadecimal encoded-proof characters, then strips the unused raw
+development proof. It accepts a bounded trailing bincode suffix and alternate numeric spellings such
+as leading zeros, matching the pinned SDK. Durable retry
 delays are 2, 4, and 8 seconds, then 30 seconds until the immutable settlement deadline. After the
 quick budget, another paid attempt may proceed while the old candidate remains eligible for slow
 recovery. Production startup rejects `SP1_CIRCUIT_MODE=dev`.

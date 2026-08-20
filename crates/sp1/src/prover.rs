@@ -727,6 +727,7 @@ async fn request_new_proof_attempt(
         .context("proof stdin artifact URI is missing")?;
     let expected_public_values_hash =
         SP1PublicValues::from(&context.job.expected_public_values).hash();
+    let prover_whitelist = config.proof.prover_whitelist_addresses()?;
     let signed_request = one_shot
         .sign_proof_request(&OneShotProofRequest {
             nonce,
@@ -738,6 +739,7 @@ async fn request_new_proof_attempt(
             cycle_limit: CHAINJUMP_CYCLE_LIMIT,
             gas_limit: CHAINJUMP_PGU_LIMIT,
             minimum_auction_period: config.proof.minimum_auction_period_seconds,
+            whitelist: &prover_whitelist,
             auctioneer: quote.auctioneer,
             executor: quote.executor,
             verifier: quote.verifier,
@@ -3295,7 +3297,7 @@ mod tests {
                 cycle_limit: 1,
                 gas_limit: 1,
                 min_auction_period: 1,
-                whitelist: Vec::new(),
+                whitelist: vec![vec![0x99; 20]],
                 domain: vec![0; 32],
                 auctioneer: vec![0; 20],
                 executor: vec![0; 20],

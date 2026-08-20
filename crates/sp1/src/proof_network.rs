@@ -4,11 +4,16 @@
 //! requester nonce inside every retry. The solver instead uploads stdin first,
 //! durably records one exact signed request, and invokes only those same bytes.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    str::FromStr as _,
+    time::{Duration, Instant},
+};
 
 use alloy::primitives::{Address, B256};
 use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
+use num_bigint::BigUint;
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use sp1_sdk::{
@@ -90,6 +95,7 @@ pub(crate) struct OneShotProofRequest<'a> {
     pub cycle_limit: u64,
     pub gas_limit: u64,
     pub minimum_auction_period: u64,
+    pub whitelist: &'a [Address],
     pub auctioneer: Address,
     pub executor: Address,
     pub verifier: Address,
@@ -155,7 +161,6 @@ impl SignedProofRequest {
                 && body.cycle_limit == cycle_limit
                 && body.gas_limit == gas_limit
                 && body.min_auction_period == minimum_auction_period
-                && body.whitelist.is_empty()
                 && body.public_values_hash.as_deref() == Some(public_values_hash)
                 && body.base_fee == base_fee.to_string()
                 && body.max_price_per_pgu == maximum_price_per_pgu.to_string()
@@ -186,7 +191,7 @@ impl SignedProofRequest {
                     .public_values_hash
                     .as_deref()
                     .is_some_and(|hash| hash.len() == 32)
-                && body.whitelist.is_empty()
+                && prover_whitelist_has_valid_shape(&body.whitelist)
                 && !body.stdin_private,
             "durable signed SP1 request has malformed fixed-width fields"
         );
@@ -346,12 +351,19 @@ impl OneShotProofClient {
             request.cycle_limit = request.cycle_limit,
             request.gas_limit = request.gas_limit,
             request.minimum_auction_period_seconds = request.minimum_auction_period,
+            request.prover_whitelist_count = request.whitelist.len(),
             request.base_fee_wei = request.base_fee,
             request.maximum_price_per_pgu_wei = request.maximum_price_per_pgu,
             stdin.uri_bytes = request.stdin_uri.len(),
             "signing one nonce-bound SP1 request without logging stdin URI, stdin, or signature"
         );
         ensure_bounded_ascii_uri(request.stdin_uri, "SP1 stdin artifact URI")?;
+        ensure!(
+            !request.whitelist.is_empty()
+                && request.whitelist.iter().collect::<HashSet<_>>().len()
+                    == request.whitelist.len(),
+            "SP1 prover whitelist must be nonempty and duplicate-free"
+        );
         ensure!(
             request.domain.len() == PROOF_REQUEST_DOMAIN_BYTES,
             "SP1 request domain is not 32 bytes"
@@ -367,8 +379,11 @@ impl OneShotProofClient {
             cycle_limit: request.cycle_limit,
             gas_limit: request.gas_limit,
             min_auction_period: request.minimum_auction_period,
-            // The protocol defines an empty whitelist as open to every prover.
-            whitelist: Vec::new(),
+            whitelist: request
+                .whitelist
+                .iter()
+                .map(|address| address.to_vec())
+                .collect(),
             domain: request.domain.to_vec(),
             auctioneer: request.auctioneer.to_vec(),
             executor: request.executor.to_vec(),
@@ -396,6 +411,7 @@ impl OneShotProofClient {
             event = "sp1_proof_request_signed",
             requester_nonce = request.nonce,
             request.deadline = request.deadline,
+            request.prover_whitelist_count = request.whitelist.len(),
             request.encoded_bytes = signed_request.0.encoded_len(),
             elapsed_ms = started.elapsed().as_millis(),
             "signed exact SP1 request bytes for durable precommit"
@@ -684,7 +700,10 @@ fn deserialize_proof_artifact_bounded(artifact: &[u8]) -> Result<SP1ProofWithPub
     }
     let mut proof: ProofFromNetwork = bincode::DefaultOptions::new()
         .with_fixint_encoding()
-        .reject_trailing_bytes()
+        // Match the pinned SDK's fulfilled-proof decoder: any redundant suffix
+        // remains inside the 8 MiB transfer/decoder bound and is not part of
+        // the decoded proof which is subsequently verified.
+        .allow_trailing_bytes()
         .with_limit(MAX_PROOF_ARTIFACT_BYTES as u64)
         .deserialize(artifact)
         .map_err(|_| {
@@ -744,13 +763,13 @@ fn ensure_sp1_proof_shape_and_strip_raw(
             artifact,
         ));
     };
-    if !groth16.public_inputs.iter().all(|input| {
-        input.len() <= MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES && is_canonical_ascii_decimal(input)
-    }) {
-        return Err(DeterministicallyInvalidArtifact::malformed(
-            "Groth16 public input is not a bounded canonical decimal",
-            artifact,
-        ));
+    for input in &mut groth16.public_inputs {
+        if !normalize_bounded_decimal(input) {
+            return Err(DeterministicallyInvalidArtifact::malformed(
+                "Groth16 public input is not a bounded decimal",
+                artifact,
+            ));
+        }
     }
     if groth16.encoded_proof.len() != GROTH16_ENCODED_PROOF_HEX_BYTES
         || !groth16
@@ -771,10 +790,29 @@ fn ensure_sp1_proof_shape_and_strip_raw(
     Ok(())
 }
 
-fn is_canonical_ascii_decimal(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| byte.is_ascii_digit())
-        && (value == "0" || !value.starts_with('0'))
+fn normalize_bounded_decimal(value: &mut String) -> bool {
+    if value.is_empty() || value.len() > MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES {
+        return false;
+    }
+    let Ok(number) = BigUint::from_str(value) else {
+        return false;
+    };
+    *value = number.to_str_radix(10);
+    true
+}
+
+/// Empty remains valid only for recovery of requests signed by older solver
+/// versions. New requests are separately required to carry a nonempty list.
+fn prover_whitelist_has_valid_shape(whitelist: &[Vec<u8>]) -> bool {
+    whitelist
+        .iter()
+        .all(|address| address.len() == Address::len_bytes())
+        && whitelist
+            .iter()
+            .map(Vec::as_slice)
+            .collect::<HashSet<_>>()
+            .len()
+            == whitelist.len()
 }
 
 fn ensure_bounded_ascii_uri(value: &str, description: &str) -> Result<()> {
@@ -818,15 +856,17 @@ mod tests {
         GetProofRequestStatusResponse as AuctionProofRequestStatus, MessageFormat, ProofMode,
         RequestProofRequest, RequestProofRequestBody, TransactionVariant,
     };
+    use sp1_sdk::network::signer::NetworkSigner;
     use sp1_sdk::{ProofFromNetwork, SP1_CIRCUIT_VERSION, SP1Proof, SP1PublicValues};
 
     use super::{
         DeterministicallyInvalidArtifact, GROTH16_ENCODED_PROOF_HEX_BYTES,
-        MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES, MAX_PROOF_ARTIFACT_BYTES, RetryableArtifactError,
-        SignedProofRequest, append_artifact_chunk, artifact_initial_capacity,
-        deserialize_proof_artifact_bounded, deserialize_saved_sdk_proof_bounded,
-        ensure_bounded_ascii_uri, ensure_network_proof_shape_and_strip_raw, fulfilled_proof_uri,
-        is_canonical_ascii_decimal, validate_durable_signed_request,
+        MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES, MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient,
+        OneShotProofRequest, RetryableArtifactError, SignedProofRequest, append_artifact_chunk,
+        artifact_initial_capacity, deserialize_proof_artifact_bounded,
+        deserialize_saved_sdk_proof_bounded, ensure_bounded_ascii_uri,
+        ensure_network_proof_shape_and_strip_raw, fulfilled_proof_uri, normalize_bounded_decimal,
+        prover_whitelist_has_valid_shape, validate_durable_signed_request,
     };
     use crate::{
         MAX_PROOF_NETWORK_URI_BYTES, MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
@@ -849,7 +889,10 @@ mod tests {
                 cycle_limit: 300,
                 gas_limit: 400,
                 min_auction_period: 5,
-                whitelist: Vec::new(),
+                whitelist: vec![
+                    vec![0x90; Address::len_bytes()],
+                    vec![0x91; Address::len_bytes()],
+                ],
                 domain: vec![0x33; PROOF_REQUEST_DOMAIN_BYTES],
                 auctioneer: vec![0x44; Address::len_bytes()],
                 executor: vec![0x55; Address::len_bytes()],
@@ -877,6 +920,46 @@ mod tests {
             public_values: SP1PublicValues::new(),
             sp1_version: SP1_CIRCUIT_VERSION.to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn newly_signed_request_carries_the_exact_whitelist() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let signer = NetworkSigner::local(
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .unwrap();
+        let client = OneShotProofClient::new(signer, "https://rpc.example.invalid").unwrap();
+        let whitelist = [Address::repeat_byte(0x90), Address::repeat_byte(0x91)];
+        let signed = client
+            .sign_proof_request(&OneShotProofRequest {
+                nonce: 7,
+                version: SP1_CIRCUIT_VERSION,
+                vk_hash: B256::repeat_byte(0x22),
+                stdin_uri: STDIN_URI,
+                deadline: 200,
+                cycle_limit: 300,
+                gas_limit: 400,
+                minimum_auction_period: 5,
+                whitelist: &whitelist,
+                auctioneer: Address::repeat_byte(0x44),
+                executor: Address::repeat_byte(0x55),
+                verifier: Address::repeat_byte(0x66),
+                treasury: Address::repeat_byte(0x77),
+                public_values_hash: &[0x88; 32],
+                base_fee: 9,
+                maximum_price_per_pgu: 10,
+                domain: &[0x33; PROOF_REQUEST_DOMAIN_BYTES],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            signed.0.body.unwrap().whitelist,
+            whitelist
+                .iter()
+                .map(|address| address.to_vec())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -939,6 +1022,22 @@ mod tests {
         let mut request = request_with(STDIN_URI);
         request.signature.pop();
         assert!(validate_durable_signed_request(&request.encode_to_vec(), STDIN_URI).is_err());
+
+        let mut request = request_with(STDIN_URI);
+        request.body.as_mut().unwrap().whitelist[0].pop();
+        assert!(validate_durable_signed_request(&request.encode_to_vec(), STDIN_URI).is_err());
+
+        let mut request = request_with(STDIN_URI);
+        request.body.as_mut().unwrap().whitelist[1] = vec![0x90; Address::len_bytes()];
+        assert!(validate_durable_signed_request(&request.encode_to_vec(), STDIN_URI).is_err());
+    }
+
+    #[test]
+    fn legacy_empty_whitelist_remains_recoverable() {
+        let mut request = request_with(STDIN_URI);
+        request.body.as_mut().unwrap().whitelist.clear();
+        validate_durable_signed_request(&request.encode_to_vec(), STDIN_URI).unwrap();
+        assert!(prover_whitelist_has_valid_shape(&[]));
     }
 
     #[test]
@@ -1029,14 +1128,16 @@ mod tests {
         groth16.public_inputs[0] = "9".repeat(MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES + 1);
         assert!(ensure_network_proof_shape_and_strip_raw(&mut oversized_input, b"input").is_err());
 
-        let mut noncanonical_input = valid_network_proof();
-        let SP1Proof::Groth16(groth16) = &mut noncanonical_input.proof else {
+        let mut alternate_input = valid_network_proof();
+        let SP1Proof::Groth16(groth16) = &mut alternate_input.proof else {
             unreachable!("constructed Groth16 proof")
         };
         groth16.public_inputs[0] = "01".into();
-        assert!(
-            ensure_network_proof_shape_and_strip_raw(&mut noncanonical_input, b"input").is_err()
-        );
+        ensure_network_proof_shape_and_strip_raw(&mut alternate_input, b"input").unwrap();
+        let SP1Proof::Groth16(groth16) = alternate_input.proof else {
+            unreachable!("validated Groth16 proof")
+        };
+        assert_eq!(groth16.public_inputs[0], "1");
 
         let mut wrong_encoding = valid_network_proof();
         let SP1Proof::Groth16(groth16) = &mut wrong_encoding.proof else {
@@ -1051,10 +1152,11 @@ mod tests {
     #[test]
     fn bounded_bincode_accepts_only_shaped_groth16() {
         let proof = valid_network_proof();
-        let artifact = bincode::DefaultOptions::new()
+        let mut artifact = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .serialize(&proof)
             .unwrap();
+        artifact.extend_from_slice(b"bounded redundant suffix");
         let decoded = deserialize_proof_artifact_bounded(&artifact).unwrap();
         let SP1Proof::Groth16(groth16) = decoded.proof else {
             unreachable!("validated Groth16 proof")
@@ -1080,14 +1182,26 @@ mod tests {
     }
 
     #[test]
-    fn canonical_decimal_parser_rejects_cpu_amplification_shapes() {
-        assert!(is_canonical_ascii_decimal("0"));
-        assert!(is_canonical_ascii_decimal(
-            &"9".repeat(MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES)
-        ));
-        assert!(!is_canonical_ascii_decimal(""));
-        assert!(!is_canonical_ascii_decimal("00"));
-        assert!(!is_canonical_ascii_decimal("+1"));
-        assert!(!is_canonical_ascii_decimal("1e2"));
+    fn bounded_decimal_normalization_matches_the_sdk_numeric_parser() {
+        for (encoded, canonical) in [
+            ("0", "0"),
+            ("00", "0"),
+            ("01", "1"),
+            ("+01", "1"),
+            ("1_0", "10"),
+        ] {
+            let mut value = encoded.to_owned();
+            assert!(normalize_bounded_decimal(&mut value));
+            assert_eq!(value, canonical);
+        }
+
+        let mut maximum = "9".repeat(MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES);
+        assert!(normalize_bounded_decimal(&mut maximum));
+        for encoded in ["", "1e2", "_1"] {
+            let mut value = encoded.to_owned();
+            assert!(!normalize_bounded_decimal(&mut value));
+        }
+        let mut oversized = "9".repeat(MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES + 1);
+        assert!(!normalize_bounded_decimal(&mut oversized));
     }
 }

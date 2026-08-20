@@ -297,6 +297,8 @@ pub struct ProofConfig {
     pub elf_path: PathBuf,
     pub requester_key_file: PathBuf,
     pub network_rpc_url: Url,
+    /// Prover identities permitted to bid on every newly signed request.
+    pub prover_whitelist: Vec<String>,
     pub request_timeout_seconds: u64,
     pub auction_timeout_seconds: u64,
     pub minimum_auction_period_seconds: u64,
@@ -312,6 +314,29 @@ pub struct ProofConfig {
 }
 
 impl ProofConfig {
+    pub fn prover_whitelist_addresses(&self) -> Result<Vec<Address>> {
+        ensure!(
+            !self.prover_whitelist.is_empty(),
+            "SP1 prover whitelist must not be empty"
+        );
+        let mut addresses = Vec::with_capacity(self.prover_whitelist.len());
+        for value in &self.prover_whitelist {
+            ensure!(
+                is_prefixed_address(value),
+                "SP1 prover whitelist entry must be a nonzero 0x-prefixed address"
+            );
+            addresses.push(
+                Address::from_str(value)
+                    .with_context(|| format!("parsing SP1 prover whitelist address {value}"))?,
+            );
+        }
+        ensure!(
+            addresses.iter().collect::<HashSet<_>>().len() == addresses.len(),
+            "SP1 prover whitelist entries must be distinct"
+        );
+        Ok(addresses)
+    }
+
     pub fn maximum_price_per_pgu_wei(&self) -> Result<u64> {
         let amount = parse_prove_amount(
             &self.maximum_price_per_billion_pgu_prove,
@@ -629,6 +654,7 @@ impl Config {
         );
 
         validate_sensitive_rpc_url(&self.proof.network_rpc_url, "SP1 network RPC")?;
+        self.proof.prover_whitelist_addresses()?;
         ensure!(
             self.proof.request_timeout_seconds >= 60,
             "proof request timeout must be at least one minute"
@@ -1041,6 +1067,12 @@ mod tests {
         assert_eq!(config.policy.maximum_concurrent_swaps, 4);
         assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);
         assert_eq!(config.policy.minimum_seconds_before_payment, 600);
+        let prover_whitelist = config.proof.prover_whitelist_addresses().unwrap();
+        assert_eq!(prover_whitelist.len(), 10);
+        assert_eq!(
+            format!("{:#x}", prover_whitelist[0]),
+            "0x05ce8cb29375858c5c9010423c43007181453766"
+        );
         assert_eq!(config.storage.maximum_artifact_storage_mib, 1024);
         assert_eq!(
             config.storage.maximum_artifact_storage_bytes().unwrap(),
@@ -1602,6 +1634,30 @@ mod tests {
         let mut config = valid_config();
         config.proof.minimum_auction_period_seconds = config.proof.auction_timeout_seconds + 1;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn prover_whitelist_is_explicit_well_formed_and_distinct() {
+        let mut config = valid_config();
+        config.proof.prover_whitelist.clear();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config
+            .proof
+            .prover_whitelist
+            .push(config.proof.prover_whitelist[0].clone());
+        assert!(config.validate().is_err());
+
+        for malformed in [
+            "0x0000000000000000000000000000000000000000",
+            "0x1234",
+            "not-an-address",
+        ] {
+            let mut config = valid_config();
+            config.proof.prover_whitelist[0] = malformed.to_owned();
+            assert!(config.validate().is_err(), "accepted {malformed}");
+        }
     }
 
     #[test]

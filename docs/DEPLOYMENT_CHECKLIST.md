@@ -58,10 +58,10 @@ Therefore the fresh-proof/measurement gate is open.
   validates live bytecode/getters and requires the solver's configured minimum settlement window to
   fit both the deployment bounds and its derived concurrency/timing reserve.
 - Repeat the current proof's read-only gateway and production-settlement calls against the deployed
-  environment. Record and approve the solver's witness-disclosure policy. The current solver may
-  submit the complete witness as public stdin to the open Succinct prover network. Chainjump verifies
-  the resulting proof and public values but does not enforce witness confidentiality; private stdin
-  or prover restrictions are optional solver policy, not a protocol guarantee.
+  environment. Record and approve the solver's witness-disclosure policy and every address in
+  `[proof].prover_whitelist`. The example submits public stdin while limiting bids to the reviewed
+  ten-prover pool. Chainjump verifies the resulting proof and public values but does not enforce
+  witness confidentiality or the solver's bidder policy.
 
 ## 4. Approve operational custody
 
@@ -152,8 +152,9 @@ Therefore the fresh-proof/measurement gate is open.
   and 8 MiB bounds, durable 2/4/8/30-second backoff, two identical malformed-body observations before
   rejection, retry rather than rejection for declared and streamed oversized responses, immediate
   cryptographic-invalidity rejection, replacement after quick exhaustion, and slow recovery of every
-  candidate only until the immutable settlement deadline. Include 79-digit/noncanonical public
-  inputs, wrong SP1 versions, wrong encoded-proof lengths, oversized raw development proofs, 4 KiB
+  candidate only until the immutable settlement deadline. Include accepted leading-zero and trailing-
+  bincode representations, rejected 79-byte or nonnumeric public inputs, wrong SP1 versions, wrong
+  encoded-proof lengths, oversized raw development proofs, 4 KiB
   URI boundaries, non-32-byte domains, and 8 KiB signed-request boundaries. Verify the process exits
   at startup with `SP1_CIRCUIT_MODE=dev`.
 - Queue a new paid request behind the maximum serialized SP1 status/history load and hard-kill while

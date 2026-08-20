@@ -16,6 +16,7 @@ chainjump-protocol = { path = "../../../chainjump/crates/protocol" }
 chainjump-solver = { path = "../.." }
 clap = { version = "=4.5.50", features = ["derive"] }
 hex = "=0.4.3"
+num-bigint = "=0.4.8"
 prost = "=0.13.5"
 reqwest = { version = "=0.13.3", default-features = false, features = ["rustls"] }
 rustls = { version = "=0.23.35", features = ["ring"] }

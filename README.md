@@ -552,9 +552,12 @@ settlement deadline is reached, the solver sends the stalled payment to no addit
 
 Proof recovery is automatic too. Stdin is uploaded before the paid boundary, then every attempt
 durably records its exact signed `RequestProof` bytes, fixed requester nonce, start, deadline, base
-fee, and price cap before invocation. The SP1 SDK's retrying high-level request method is deliberately
-not used. A crash before invocation leaves a provably prepared request which recovery sends; once
-invocation begins, the attempt remains ambiguous until a direct response or exact history match.
+fee, price cap, and configured prover whitelist before invocation. New requests use the explicit
+nonempty whitelist in `[proof]`; an older persisted request is recovered with its originally signed
+list, including a legacy open list, rather than being rewritten. The SP1 SDK's retrying high-level
+request method is deliberately not used. A crash before invocation leaves a provably prepared
+request which recovery sends; once invocation begins, the attempt remains ambiguous until a direct
+response or exact history match.
 Recovery may retransmit only the identical signed bytes and never allocates a fresh nonce for that
 attempt. The shared SP1 client is acquired before the request start/deadline are chosen and remains
 owned across signing, both durable markers, and the RPC. Expiry while queued therefore leaves the
@@ -570,20 +573,24 @@ bounded decoding runs outside the client lock with a separate ten-second timeout
 streamed and decoded under a fixed 8 MiB ceiling; the SDK's unbounded artifact download path is not
 used. Missing URIs, transport/stream errors, timeouts, decoder-task failures, and declared or streamed
 size violations are retryable; an oversized response is discarded without buffering more than 8
-MiB. Before the SDK verifier runs, the solver requires the pinned SP1 version, five canonical decimal
-public inputs of at most 78 digits each, and an exact 704-character hexadecimal Groth16 encoding; it
-removes the unused development proof representation. A complete malformed body, including a shape
+MiB. Before the SDK verifier runs, the solver requires the pinned SP1 version, numerically parses and
+canonicalizes five decimal public inputs of at most 78 encoded bytes each, and requires an exact
+704-character hexadecimal Groth16 encoding; leading-zero and other numerically equivalent forms
+accepted by the pinned SDK are therefore accepted locally. Bounded trailing bincode data in a
+network artifact is ignored, matching the SDK decoder. The solver removes the unused development
+proof representation. A complete malformed body, including a shape
 failure, is hashed and rejected only after the identical digest is observed twice. Exact
 public-values mismatch or failed local Groth16 verification rejects immediately. Retry count and next
 time are durable: three quick backoffs are followed by 30-second polling until the immutable
 settlement deadline, and exhaustion of the quick budget no longer prevents a replacement paid
 attempt. Production client startup rejects `SP1_CIRCUIT_MODE=dev`.
 
-The complete witness may be made available as public stdin to the open Succinct prover network so a
-network prover can execute the guest and produce the proof. Witness confidentiality is not enforced
-by the Chainjump protocol or settlement contract; it is solely a solver submission policy. Using
-private stdin or restricting eligible provers would change that disclosure policy without changing
-which proof or public values the protocol accepts.
+The complete witness is made available as public stdin to Succinct, but only the configured prover
+addresses may bid on the solver's proof requests. The example pins the reviewed ten-prover pool and
+assumes those identities are not malicious. The whitelist is assignment policy, not witness
+confidentiality: the Chainjump protocol and settlement contract do not enforce who can retrieve a
+public artifact. Local exact-public-values and cryptographic verification remain mandatory even for
+the trusted pool.
 
 The solver waits while any known request is assigned, any auction is still inside
 `auction_timeout_seconds`, or an accepted-but-not-yet-visible attempt remains inside its deadline.

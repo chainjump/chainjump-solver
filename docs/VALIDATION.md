@@ -215,7 +215,8 @@ workspace check and clippy with warnings denied, formatting, `git diff --check`,
 `check-config`, `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
 
 On 2026-08-20, every newly signed Succinct request began carrying the explicit nonempty
-`[proof].prover_whitelist`; the example pins the reviewed ten-address pool. Durable request shape
+`[proof].prover_whitelist`; the example pins the six addresses with accepted proofs in the preceding
+seven-day mainnet review. Durable request shape
 validation accepts those exact signed lists while retaining recovery compatibility for legacy open
 attempts. Network proof decoding now accepts a bounded trailing bincode suffix and numerically
 normalizes alternate decimal public-input spellings accepted by the pinned SP1 SDK. The 8 MiB

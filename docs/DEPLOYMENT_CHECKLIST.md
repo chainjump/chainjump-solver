@@ -60,7 +60,7 @@ Therefore the fresh-proof/measurement gate is open.
 - Repeat the current proof's read-only gateway and production-settlement calls against the deployed
   environment. Record and approve the solver's witness-disclosure policy and every address in
   `[proof].prover_whitelist`. The example submits public stdin while limiting bids to the reviewed
-  ten-prover pool. Chainjump verifies the resulting proof and public values but does not enforce
+  six-prover active pool. Chainjump verifies the resulting proof and public values but does not enforce
   witness confidentiality or the solver's bidder policy.
 
 ## 4. Approve operational custody

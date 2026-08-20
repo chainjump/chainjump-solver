@@ -586,8 +586,8 @@ settlement deadline, and exhaustion of the quick budget no longer prevents a rep
 attempt. Production client startup rejects `SP1_CIRCUIT_MODE=dev`.
 
 The complete witness is made available as public stdin to Succinct, but only the configured prover
-addresses may bid on the solver's proof requests. The example pins the reviewed ten-prover pool and
-assumes those identities are not malicious. The whitelist is assignment policy, not witness
+addresses may bid on the solver's proof requests. The example pins the reviewed six-prover active
+pool and assumes those identities are not malicious. The whitelist is assignment policy, not witness
 confidentiality: the Chainjump protocol and settlement contract do not enforce who can retrieve a
 public artifact. Local exact-public-values and cryptographic verification remain mandatory even for
 the trusted pool.

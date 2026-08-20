@@ -427,7 +427,7 @@ queued therefore leaves a prepared, provably unsent attempt. The SP1 SDK 6.3.1 h
 method is not used because it retries for 120 seconds and fetches a fresh nonce inside each retry.
 
 The witness is uploaded as public stdin to Succinct, while each new signed request restricts bidding
-to `[proof].prover_whitelist`. The example list is the reviewed ten-prover pool and is an explicit
+to `[proof].prover_whitelist`. The example list is the reviewed six-prover active pool and is an explicit
 operator trust boundary. This is not a confidentiality property that the Chainjump protocol can
 enforce; the whitelist controls auction eligibility, not access to a public artifact. Already-signed
 requests retain and recover their exact original whitelist.

@@ -375,22 +375,19 @@ network_rpc_url = "https://rpc.mainnet.succinct.xyz"
 # Exact SP1 prover identities allowed to bid on newly signed proof requests.
 # An empty protocol whitelist would open the auction to every prover, so the
 # solver requires a nonempty, duplicate-free list of full nonzero addresses.
-# These ten addresses are the commonly selected high-availability mainnet pool
-# reviewed for this deployment. They are an explicit trust boundary: monitor
-# their continued operation and review any membership change before editing
-# this list. An already-persisted request retains the whitelist in its signed
-# bytes and is recovered unchanged even if this configuration later changes.
+# These six addresses produced accepted mainnet proofs during the seven-day
+# operator review ending 2026-08-20. They are an explicit trust boundary and a
+# point-in-time availability choice: monitor their continued operation and
+# review any membership change before editing this list. An already-persisted
+# request retains the whitelist in its signed bytes and is recovered unchanged
+# even if this configuration later changes.
 prover_whitelist = [
   "0x05ce8cb29375858c5c9010423c43007181453766",
   "0x22f87c35b900b117c19cc4c9ca6a9f59fb38fa4d",
-  "0x3d008bdb990e69c40afb6aa7161c91e82f0fa125",
-  "0x4eac32f0a25ea9d7f22d1aa40735cb761c672bd6",
   "0x5380d2bd50fd183b0d5d24888e05dfd4dd7d7e4d",
   "0x5a00604bf1832e79713aba108622c18a1f1a4349",
-  "0x6f7f48e0a79b607061acb09fa2c0893973a988d5",
   "0xb3780a2bbbc20a36c86da1bf4fa0b0d3c4b60dcf",
   "0xd4fcfce0dee91a9895c3ad71a6248d57c287a4f5",
-  "0xe6b2b50b3eba1eff48b360d636d673459ff5b5e3",
 ]
 
 # Lifetime in seconds encoded into each signed paid proof request. It is a

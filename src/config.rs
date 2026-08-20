@@ -1068,10 +1068,19 @@ mod tests {
         assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);
         assert_eq!(config.policy.minimum_seconds_before_payment, 600);
         let prover_whitelist = config.proof.prover_whitelist_addresses().unwrap();
-        assert_eq!(prover_whitelist.len(), 10);
         assert_eq!(
-            format!("{:#x}", prover_whitelist[0]),
-            "0x05ce8cb29375858c5c9010423c43007181453766"
+            prover_whitelist
+                .iter()
+                .map(|address| format!("{address:#x}"))
+                .collect::<Vec<_>>(),
+            [
+                "0x05ce8cb29375858c5c9010423c43007181453766",
+                "0x22f87c35b900b117c19cc4c9ca6a9f59fb38fa4d",
+                "0x5380d2bd50fd183b0d5d24888e05dfd4dd7d7e4d",
+                "0x5a00604bf1832e79713aba108622c18a1f1a4349",
+                "0xb3780a2bbbc20a36c86da1bf4fa0b0d3c4b60dcf",
+                "0xd4fcfce0dee91a9895c3ad71a6248d57c287a4f5",
+            ]
         );
         assert_eq!(config.storage.maximum_artifact_storage_mib, 1024);
         assert_eq!(

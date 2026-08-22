@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-20 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-22 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
@@ -253,7 +253,16 @@ one-base-unit boundaries, overflow, noncanonical syntax, per-PGU integral-base-u
 round-trip preservation of every previous example value. The real `check-config` CLI accepts the
 revised example.
 
-The 74 regression tests added across the recent fixes now provide executed offline coverage for:
+On 2026-08-22, canonical external settlement was made terminal even when its proof-bearing Monero
+txid differs from the solver's prepared payment. Regressions bind and persist the two identities,
+retain a may-have-relayed local payment across restart without consuming fresh-exposure capacity,
+exercise crash-safe thaw of an unrelayed payment, and verify exact stored-metadata relay recovery.
+The locked serial all-target workspace matrix passed 199 core library tests, two core integration
+tests, 29 SP1 library tests, and four SP1 binary/integration tests (234 total). Locked workspace check
+and clippy with denied warnings, formatting, `git diff --check`, the real example `check-config`,
+`forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
+
+The regression tests added across the recent fixes now provide executed offline coverage for:
 
 - fresh-intent `N + 1` anchoring, changed creation hashes, complete live-snapshot changes, manual
   fresh-bid prohibition, and speculative-reservation cleanup;
@@ -279,8 +288,9 @@ The 74 regression tests added across the recent fixes now provide executed offli
   visible-fork rejection, post-bid phase routing and full broadcast fanout, remote-relay height
   admission boundaries, the exact two-block Monero rebroadcast threshold,
   permissionless settlement before proof download/signing and after local signing, distinct local
-  and external origins, consumed local nonce retention, restart persistence, exact txid matching,
-  and canonical event refetch/reorg rejection.
+  and external origins, consumed local nonce retention, alternate-txid terminal adoption, restart
+  persistence, independent local-payment reservation cleanup, fresh-exposure liveness, and canonical
+  event refetch/reorg rejection.
 
 This establishes readiness for a no-real-funds preliminary deployment. It does not replace the
 process-level fault-injection rehearsals that hard-kill the solver/wallet at each durable state,

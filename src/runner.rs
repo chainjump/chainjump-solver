@@ -28,7 +28,8 @@ use crate::{
         AuctionNotAwarded, AuctionPending, build_witness, confirm_award, confirm_payment,
         discard_uncommitted_payment_reservation, ensure_live_matches_snapshot,
         expire_swap_with_bond_loss, expire_swap_with_payment_release, parse_bytes32, place_bid,
-        place_bid_with_quote, reconcile_wallet_payment_reservations, relay_payment, settle, status,
+        place_bid_with_quote, reconcile_alternate_settlement_payment,
+        reconcile_wallet_payment_reservations, relay_payment, settle, status,
     },
 };
 
@@ -169,10 +170,8 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                 }
             }
         }
-        let available = config
-            .policy
-            .maximum_concurrent_swaps
-            .saturating_sub(running.len());
+        let available =
+            available_fresh_swap_slots(&state, &running, config.policy.maximum_concurrent_swaps)?;
         if available != 0 {
             match discover_intents(config, &clients, &state, available).await {
                 Ok(candidates) => {
@@ -997,15 +996,12 @@ fn mark_settled_from_event(
     let key = format_swap_id(swap_id);
     let record = store.state.record_mut(&key)?;
     let payment_txid = format_swap_id(txid);
-    if record.payment_txid.as_deref() != Some(payment_txid.as_str()) {
-        return Ok(false);
-    }
     let settlement_transaction_hash = format!("{:#x}", event.transaction_hash);
     let evidence = ExternalSettlementEvidence {
         transaction_hash: settlement_transaction_hash.clone(),
         block_number: event.block_number,
         block_hash: format!("{:#x}", event.block_hash),
-        payment_txid,
+        payment_txid: payment_txid.clone(),
     };
 
     if record.phase == PaymentPhase::Settled {
@@ -1015,6 +1011,7 @@ fn mark_settled_from_event(
                 record.settlement_nonce_consumed
                     && record.settlement_transaction_hash.as_deref()
                         == Some(settlement_transaction_hash.as_str())
+                    && record.payment_txid.as_deref() == Some(payment_txid.as_str())
             }
         });
     }
@@ -1022,6 +1019,10 @@ fn mark_settled_from_event(
     if record.settlement_transaction_hash.as_deref() == Some(settlement_transaction_hash.as_str()) {
         // This exact locally signed transaction produced the event. Its
         // canonical receipt must already have consumed the solver's nonce.
+        ensure!(
+            record.payment_txid.as_deref() == Some(payment_txid.as_str()),
+            "locally signed settlement event used a different payment txid"
+        );
         if record.phase != PaymentPhase::SettlementBroadcast || !record.settlement_nonce_consumed {
             return Ok(false);
         }
@@ -1035,15 +1036,20 @@ fn mark_settled_from_event(
         );
     } else {
         // `settle` is permissionless. A different caller's canonical event is
-        // authoritative once its txid matches our durable payment and this
-        // solver was independently confirmed as the final winner. Never copy
-        // that caller's transaction into the local nonce fields.
+        // authoritative once this solver was independently confirmed as the
+        // final winner. Its proof-bearing txid is kept separate from the local
+        // payment, and the caller's transaction never enters local nonce state.
+        let alternate_payment = record.payment_txid.as_deref() != Some(payment_txid.as_str());
+        let durable_payment_txid = record.payment_txid.clone();
         record.advance_external_settlement(evidence)?;
         tracing::warn!(
             event = "external_settlement_event_reconciled",
             swap_id = %format_swap_id(swap_id),
             transaction_hash = settlement_transaction_hash,
             block_number = event.block_number,
+            settlement.payment_txid = payment_txid,
+            payment.txid = durable_payment_txid.as_deref().unwrap_or("none"),
+            alternate_payment,
             "reconciled permissionless settlement submitted by another caller"
         );
     }
@@ -1103,6 +1109,27 @@ fn active_swap_ids(state: &StateStore) -> Result<Vec<[u8; 32]>> {
     prioritized_active_swap_ids(&store.state)
 }
 
+fn available_fresh_swap_slots(
+    state: &StateStore,
+    running: &HashSet<[u8; 32]>,
+    maximum: usize,
+) -> Result<usize> {
+    let store = open_state(state)?;
+    let occupied = running
+        .iter()
+        .filter(|swap_id| {
+            !store
+                .state
+                .swaps
+                .get(&format_swap_id(**swap_id))
+                .is_some_and(|record| {
+                    record.payment_inputs_reserved && record.has_alternate_external_settlement()
+                })
+        })
+        .count();
+    Ok(maximum.saturating_sub(occupied))
+}
+
 fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<[u8; 32]>> {
     let mut active = state
         .swaps
@@ -1110,6 +1137,7 @@ fn prioritized_active_swap_ids(state: &crate::state::SolverState) -> Result<Vec<
         .filter(|(_, record)| {
             !matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
                 || record.proof_submission_pending
+                || (record.payment_inputs_reserved && record.has_alternate_external_settlement())
                 || (!record.bid_nonce_consumed && record.bid_raw_transaction.is_some())
                 || (!record.settlement_nonce_consumed
                     && record.settlement_raw_transaction.is_some())
@@ -1231,11 +1259,30 @@ async fn finalize_terminal_swap(
         }
         sleep(Duration::from_secs(2)).await;
     }
-    if open_state(state)?
-        .state
-        .record(&format_swap_id(swap_id))?
-        .is_some_and(|record| record.payment_inputs_reserved)
-    {
+    loop {
+        let record = open_state(state)?
+            .state
+            .record(&format_swap_id(swap_id))?
+            .cloned()
+            .context("terminal swap disappeared during payment cleanup")?;
+        if !record.payment_inputs_reserved {
+            break;
+        }
+        if record.has_alternate_external_settlement() {
+            if reconcile_alternate_settlement_payment(config, clients, state, swap_id).await? {
+                continue;
+            }
+            tracing::debug!(
+                event = "alternate_settlement_payment_pending",
+                swap_id = %format_swap_id(swap_id),
+                payment.txid = record.payment_txid.as_deref().unwrap_or("none"),
+                retry_seconds = config.monero.payment_poll_seconds,
+                new_bidding_halted = false,
+                "alternate settlement is terminal while the solver's relayed payment awaits confirmation"
+            );
+            sleep(Duration::from_secs(config.monero.payment_poll_seconds)).await;
+            continue;
+        }
         tracing::error!(
             event = "terminal_payment_reservation_retained",
             swap_id = %format_swap_id(swap_id),
@@ -1437,7 +1484,7 @@ fn parse_state_swap_id(value: &str) -> Result<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{collections::HashSet, fs, path::PathBuf};
 
     use alloy::{
         consensus::{SignableTransaction as _, TxEip1559},
@@ -1449,9 +1496,9 @@ mod tests {
 
     use super::{
         ArtifactPaths, NextAction, active_swap_ids, arm_recovery_after_restart,
-        cleanup_finished_swaps, ensure_terminal_event_confirmed, forget_terminal_swap,
-        format_swap_id, intent_scan_range, mark_settled_from_event, next_action,
-        prioritized_active_swap_ids, should_arm_recovery_after_restart,
+        available_fresh_swap_slots, cleanup_finished_swaps, ensure_terminal_event_confirmed,
+        forget_terminal_swap, format_swap_id, intent_scan_range, mark_settled_from_event,
+        next_action, prioritized_active_swap_ids, should_arm_recovery_after_restart,
     };
     use crate::{
         Config, ETHEREUM_CHAIN_ID, SP1_GROTH16_SELECTOR,
@@ -1585,9 +1632,9 @@ mod tests {
         record.payment_tx_blob = Some("ccdd".into());
         record.payment_out_proof = Some(format!("OutProofV2{}", "1".repeat(132)));
         record.payment_input_key_images = vec!["51".repeat(32)];
-        record.payment_inputs_reserved = false;
+        record.payment_inputs_reserved = phase < PaymentPhase::PaymentConfirmed;
         record.payment_relay_tip = Some(20);
-        record.payment_height = Some(21);
+        record.payment_height = (phase >= PaymentPhase::PaymentConfirmed).then_some(21);
         record.witness_path = Some("external-settlement.witness".into());
         record.witness_sha256 = Some("61".repeat(32));
         record.proof_stdin_uri = Some("stdins/external-settlement".into());
@@ -2141,7 +2188,7 @@ mod tests {
     }
 
     #[test]
-    fn settlement_event_with_a_different_payment_txid_is_not_adopted() {
+    fn settlement_event_with_a_different_payment_txid_is_terminal() {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
@@ -2154,15 +2201,78 @@ mod tests {
         let other_txid = [0xa1; 32];
         let event = settlement_event(other_txid, 0x96);
 
-        assert!(!mark_settled_from_event(&state, TEST_SWAP, other_txid, &event).unwrap());
+        assert!(mark_settled_from_event(&state, TEST_SWAP, other_txid, &event).unwrap());
         let session = state.session().unwrap();
         let record = session
             .state
             .record(&format_swap_id(TEST_SWAP))
             .unwrap()
             .unwrap();
-        assert_eq!(record.phase, PaymentPhase::ProofReady);
-        assert!(record.external_settlement_evidence.is_none());
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(!record.recovery_required);
+        assert_eq!(
+            record.payment_txid.as_deref(),
+            Some(format_swap_id(TEST_PAYMENT).as_str())
+        );
+        assert_eq!(
+            record
+                .external_settlement_evidence
+                .as_ref()
+                .unwrap()
+                .payment_txid,
+            format_swap_id(other_txid)
+        );
+        assert!(record.has_alternate_external_settlement());
+    }
+
+    #[test]
+    fn alternate_settlement_retains_relayed_payment_without_blocking_fresh_exposure() {
+        let config = config();
+        let signer = test_signer();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let domain = config.state_domain_for_signer(signer.address());
+        let state = StateStore::open(&path, &domain).unwrap();
+        install_committed_record(&state, &config, &signer, PaymentPhase::PaymentRelayed);
+        let other_txid = [0xa2; 32];
+        let event = settlement_event(other_txid, 0x98);
+
+        assert!(mark_settled_from_event(&state, TEST_SWAP, other_txid, &event).unwrap());
+        let running = HashSet::from([TEST_SWAP]);
+        assert_eq!(available_fresh_swap_slots(&state, &running, 1).unwrap(), 1);
+        assert_eq!(active_swap_ids(&state).unwrap(), vec![TEST_SWAP]);
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(record.payment_inputs_reserved);
+        assert!(record.payment_height.is_none());
+        assert!(!record.recovery_required);
+        assert!(session.state.ensure_new_bid_allowed().is_ok());
+        drop(session);
+        drop(state);
+
+        let reopened = StateStore::open(&path, &domain).unwrap();
+        arm_recovery_after_restart(&reopened).unwrap();
+        let running = HashSet::from([TEST_SWAP]);
+        assert_eq!(
+            available_fresh_swap_slots(&reopened, &running, 1).unwrap(),
+            1
+        );
+        assert_eq!(active_swap_ids(&reopened).unwrap(), vec![TEST_SWAP]);
+        let session = reopened.session().unwrap();
+        let record = session
+            .state
+            .record(&format_swap_id(TEST_SWAP))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(record.payment_inputs_reserved);
+        assert!(!record.recovery_required);
+        assert!(session.state.ensure_new_bid_allowed().is_ok());
     }
 
     #[test]

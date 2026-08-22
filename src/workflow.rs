@@ -1144,6 +1144,265 @@ async fn expire_swap_with_payment_release_inner(
     Ok(true)
 }
 
+/// Finish the solver's own Monero payment accounting after a canonical
+/// settlement used a different proof-bearing transaction. An unrelayed local
+/// payment is thawed and released. A payment whose relay ambiguity marker is
+/// already durable is relayed if necessary and retained until its exact
+/// inclusion is independently confirmed.
+pub(crate) async fn reconcile_alternate_settlement_payment(
+    config: &Config,
+    clients: &ProcessClients,
+    state: &StateStore,
+    swap_id: [u8; 32],
+) -> Result<bool> {
+    reconcile_alternate_settlement_payment_with_clients(
+        config,
+        &clients.monero,
+        &clients.wallet,
+        state,
+        swap_id,
+    )
+    .await
+}
+
+async fn reconcile_alternate_settlement_payment_with_clients(
+    config: &Config,
+    daemon: &MoneroDaemon,
+    wallet: &MoneroWallet,
+    state: &StateStore,
+    swap_id: [u8; 32],
+) -> Result<bool> {
+    let key = format_bytes32(swap_id);
+    let record = {
+        let store = open_state(state)?;
+        store
+            .state
+            .record(&key)?
+            .cloned()
+            .context("alternate settlement payment cleanup has no local state")?
+    };
+    ensure!(
+        record.phase == PaymentPhase::Settled && record.has_alternate_external_settlement(),
+        "alternate settlement payment cleanup requires a terminal txid mismatch"
+    );
+    if !record.payment_inputs_reserved {
+        return Ok(true);
+    }
+
+    let _wallet_operation = acquire_monero_operation().await;
+    open_state(state)?
+        .state
+        .ensure_monero_maintenance_turn(Some(&key))?;
+    if record.payment_relay_tip.is_none() {
+        thaw_payment_inputs_locked(wallet, &record.payment_input_key_images).await?;
+        let mut store = open_state(state)?;
+        let current = store.state.record_mut(&key)?;
+        ensure!(
+            current.phase == PaymentPhase::Settled
+                && current.has_alternate_external_settlement()
+                && current.external_settlement_evidence == record.external_settlement_evidence
+                && current.payment_txid == record.payment_txid
+                && current.payment_inputs_reserved
+                && current.payment_input_key_images == record.payment_input_key_images
+                && current.payment_relay_tip.is_none()
+                && current.payment_height.is_none(),
+            "unrelayed payment state changed during alternate settlement cleanup"
+        );
+        current.payment_inputs_reserved = false;
+        store.save()?;
+        tracing::info!(
+            event = "alternate_settlement_unrelayed_payment_released",
+            swap_id = key,
+            input_count = record.payment_input_key_images.len(),
+            "released the solver's unrelayed payment after alternate settlement"
+        );
+        return Ok(true);
+    }
+
+    let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    ensure_wallet_ready(wallet, trusted_tip).await?;
+    let expected = record
+        .payment_txid
+        .as_deref()
+        .context("alternate settlement state omitted local payment txid")?;
+    let txid = expected.trim_start_matches("0x").to_owned();
+    let tx_blob = record
+        .payment_tx_blob
+        .as_deref()
+        .context("alternate settlement state omitted local payment bytes")?;
+    ensure!(
+        transaction_blob_id(tx_blob)? == parse_bytes32(expected, "local payment txid")?,
+        "alternate settlement local payment bytes have a different txid"
+    );
+    ensure!(
+        transaction_blob_fee(tx_blob)? <= config.monero.fee_reserve_atomic()?,
+        "alternate settlement local payment fee exceeds the configured reserve"
+    );
+    let transaction_key_images = transaction_blob_key_images(tx_blob)?;
+    ensure!(
+        transaction_key_images == record.payment_input_key_images,
+        "alternate settlement local payment inputs differ from its reservation"
+    );
+    let recipient = record
+        .intent_recipient_address
+        .as_deref()
+        .context("alternate settlement state omitted recipient")?;
+    let amount = record
+        .bid_xmr_amount
+        .context("alternate settlement state omitted awarded amount")?;
+    let proof = record
+        .payment_out_proof
+        .as_deref()
+        .context("alternate settlement state omitted OutProofV2")?;
+    let checked = match wallet
+        .check_transaction_proof(&txid, recipient, &payment_proof_message(swap_id), proof)
+        .await
+    {
+        Ok(checked) => checked,
+        Err(proof_error) => {
+            relay_alternate_settlement_payment(wallet, daemon, &record, expected, &txid)
+                .await
+                .with_context(|| {
+                    format!(
+                        "local payment proof was unavailable ({proof_error:#}) and its relay ambiguity could not be resolved"
+                    )
+                })?;
+            tracing::info!(
+                event = "alternate_settlement_payment_relayed",
+                swap_id = key,
+                payment.txid = expected,
+                "propagated the solver's exact payment after its proof was initially unavailable"
+            );
+            return Ok(false);
+        }
+    };
+    tracing::debug!(
+        event = "alternate_settlement_payment_poll_completed",
+        swap_id = key,
+        payment.txid = expected,
+        payment.received_atomic = checked.received,
+        payment.in_pool = checked.in_pool,
+        payment.confirmations = checked.confirmations,
+        "checked the solver's exact payment after alternate settlement"
+    );
+
+    if checked.confirmations == 0 {
+        if checked.in_pool {
+            ensure!(
+                checked.received == amount,
+                "pooled local payment authenticates an amount different from the award"
+            );
+            return Ok(false);
+        }
+        relay_alternate_settlement_payment(wallet, daemon, &record, expected, &txid).await?;
+        tracing::info!(
+            event = "alternate_settlement_payment_relayed",
+            swap_id = key,
+            payment.txid = expected,
+            "ensured the solver's ambiguously relayed payment remains propagated"
+        );
+        return Ok(false);
+    }
+
+    ensure!(
+        !checked.in_pool && checked.received == amount,
+        "included local payment proof differs from the awarded payment"
+    );
+    let daemon_tx = daemon
+        .transactions(std::slice::from_ref(&txid), true)
+        .await?
+        .into_iter()
+        .next()
+        .context("trusted daemon omitted the included terminal local payment")?;
+    ensure!(
+        daemon_tx.tx_hash.is_empty() || daemon_tx.tx_hash.eq_ignore_ascii_case(&txid),
+        "trusted daemon returned the wrong terminal local payment"
+    );
+    ensure!(
+        !daemon_tx.in_pool && !daemon_tx.double_spend_seen && daemon_tx.block_height != 0,
+        "trusted daemon did not confirm the terminal local payment"
+    );
+    ensure!(
+        daemon_tx.block_height
+            >= record
+                .intent_min_payment_height
+                .context("alternate settlement state omitted payment height floor")?,
+        "terminal local payment inclusion is below the intent height floor"
+    );
+
+    let mut store = open_state(state)?;
+    let current = store.state.record_mut(&key)?;
+    ensure!(
+        current.phase == PaymentPhase::Settled
+            && current.has_alternate_external_settlement()
+            && current.external_settlement_evidence == record.external_settlement_evidence
+            && current.payment_txid == record.payment_txid
+            && current.payment_inputs_reserved
+            && current.payment_input_key_images == transaction_key_images
+            && current.payment_relay_tip == record.payment_relay_tip
+            && current.payment_height.is_none(),
+        "local payment state changed during alternate settlement confirmation"
+    );
+    current.payment_height = Some(daemon_tx.block_height);
+    current.payment_inputs_reserved = false;
+    store.save()?;
+    tracing::info!(
+        event = "alternate_settlement_payment_confirmed",
+        swap_id = key,
+        payment.txid = expected,
+        payment.height = daemon_tx.block_height,
+        payment.confirmations = checked.confirmations,
+        input_count = transaction_key_images.len(),
+        "confirmed the solver's exact payment independently of alternate settlement"
+    );
+    Ok(true)
+}
+
+async fn relay_alternate_settlement_payment(
+    wallet: &MoneroWallet,
+    daemon: &MoneroDaemon,
+    record: &crate::state::SwapRecord,
+    expected: &str,
+    txid: &str,
+) -> Result<()> {
+    let metadata = record
+        .payment_tx_metadata
+        .as_deref()
+        .context("alternate settlement state omitted relay metadata")?;
+    match wallet.relay_transfer(metadata).await {
+        Ok(relayed) => ensure!(
+            format!("0x{}", relayed.to_ascii_lowercase()) == expected,
+            "wallet relayed a different payment after alternate settlement"
+        ),
+        Err(relay_error) => {
+            let observed = daemon
+                .transactions(&[txid.to_owned()], true)
+                .await
+                .with_context(|| {
+                    format!(
+                        "terminal payment relay failed ({relay_error:#}); exact txid is not visible to the trusted daemon"
+                    )
+                })?
+                .into_iter()
+                .next()
+                .context("trusted daemon omitted the terminal local payment")?;
+            ensure!(
+                observed.tx_hash.is_empty() || observed.tx_hash.eq_ignore_ascii_case(txid),
+                "trusted daemon returned a different terminal local payment"
+            );
+            ensure!(
+                observed.in_pool || observed.block_height != 0,
+                "terminal local payment is neither in the pool nor included"
+            );
+            ensure!(
+                !observed.double_spend_seen,
+                "trusted daemon marks the terminal local payment double-spent"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Wait for the auction result itself to become final under configured EVM
 /// depth and verify this signer is still the awarded solver.
 pub async fn confirm_award(
@@ -2630,14 +2889,22 @@ mod tests {
         ensure_before_settlement_deadline, ensure_fresh_bid_has_creation_anchor,
         ensure_non_monero_capacity, ensure_payment_deadline_reserve, ensure_payment_relay_deadline,
         parse_bytes32, payment_rebroadcast_due, read_hex_file,
-        reconcile_wallet_payment_reservations_locked, resume_bidding,
+        reconcile_alternate_settlement_payment_with_clients,
+        reconcile_wallet_payment_reservations_locked, relay_alternate_settlement_payment,
+        resume_bidding,
     };
     use crate::{
-        Config,
-        rpc::MoneroWallet,
-        state::{PaymentPhase, StateStore, SwapRecord},
+        Config, ETHEREUM_CHAIN_ID,
+        rpc::{MoneroDaemon, MoneroWallet},
+        state::{ExternalSettlementEvidence, PaymentPhase, StateStore, SwapRecord},
     };
-    use alloy::primitives::{Address, U256};
+    use alloy::{
+        consensus::{SignableTransaction as _, TxEip1559},
+        eips::eip2718::Encodable2718 as _,
+        primitives::{Address, Bytes, TxKind, U256, keccak256},
+        rpc::types::AccessList,
+        signers::{SignerSync as _, local::PrivateKeySigner},
+    };
     use serde_json::{Value, json};
 
     const TEST_BOND_BPS: u32 = 1_000;
@@ -2683,6 +2950,39 @@ mod tests {
         session.save().unwrap();
         drop(session);
         (directory, state, key)
+    }
+
+    fn signed_bid(
+        config: &Config,
+        signer: &PrivateKeySigner,
+        swap_id: [u8; 32],
+        amount: u64,
+    ) -> (String, String) {
+        let mut input = keccak256("placeBid(bytes32,uint64)").as_slice()[..4].to_vec();
+        input.extend_from_slice(&swap_id);
+        input.extend_from_slice(&[0; 24]);
+        input.extend_from_slice(&amount.to_be_bytes());
+        let transaction = TxEip1559 {
+            chain_id: ETHEREUM_CHAIN_ID,
+            nonce: 0,
+            gas_limit: 500_000,
+            max_fee_per_gas: 2,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(config.ethereum.contract_address.parse().unwrap()),
+            value: U256::from(1),
+            access_list: AccessList::default(),
+            input: Bytes::from(input),
+        };
+        let signature = signer
+            .sign_hash_sync(&transaction.signature_hash())
+            .unwrap();
+        let signed = transaction.into_signed(signature);
+        let mut raw = Vec::new();
+        signed.encode_2718(&mut raw);
+        (
+            format!("{:#x}", keccak256(&raw)),
+            format!("0x{}", hex::encode(raw)),
+        )
     }
 
     enum WalletReply {
@@ -2951,6 +3251,89 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn alternate_settlement_thaws_an_unrelayed_local_payment() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let signer: PrivateKeySigner = format!("0x{}", "01".repeat(32)).parse().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(signer.address()),
+        )
+        .unwrap();
+        let swap_id = [0x44; 32];
+        let key = format!("0x{}", hex::encode(swap_id));
+        let (bid_hash, bid_raw) = signed_bid(&config, &signer, swap_id, 42);
+        {
+            let mut session = state.session().unwrap();
+            let record = session.state.record_mut(&key).unwrap();
+            populate_payment_reservation(record);
+            record.phase = PaymentPhase::BidBroadcast;
+            record.intent_created_block_number = Some(1);
+            record.bid_transaction_hash = Some(bid_hash);
+            record.bid_raw_transaction = Some(bid_raw);
+            record.bid_nonce_consumed = true;
+            record
+                .advance_external_settlement(ExternalSettlementEvidence {
+                    transaction_hash: format!("0x{}", "66".repeat(32)),
+                    block_number: 50,
+                    block_hash: format!("0x{}", "77".repeat(32)),
+                    payment_txid: format!("0x{}", "55".repeat(32)),
+                })
+                .unwrap();
+            session.save().unwrap();
+        }
+
+        let (url, server) = serve_wallet_rpc(vec![
+            wallet_result("thaw", Some(RESERVED_KEY_IMAGE), json!({})),
+            wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": false})),
+            wallet_result("store", None, json!({})),
+        ]);
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let daemon = MoneroDaemon::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
+        assert!(
+            reconcile_alternate_settlement_payment_with_clients(
+                &config, &daemon, &wallet, &state, swap_id,
+            )
+            .await
+            .unwrap()
+        );
+        server.join().unwrap();
+
+        let session = state.session().unwrap();
+        let record = session.state.record(&key).unwrap().unwrap();
+        assert_eq!(record.phase, PaymentPhase::Settled);
+        assert!(!record.payment_inputs_reserved);
+        assert!(record.has_alternate_external_settlement());
+    }
+
+    #[tokio::test]
+    async fn alternate_settlement_relay_recovery_uses_the_exact_stored_payment() {
+        let expected = format!("0x{}", "33".repeat(32));
+        let (url, server) = serve_wallet_rpc(vec![wallet_result(
+            "relay_tx",
+            None,
+            json!({"tx_hash": "33".repeat(32)}),
+        )]);
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let daemon = MoneroDaemon::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
+        let record = SwapRecord {
+            payment_tx_metadata: Some("aabb".into()),
+            ..SwapRecord::default()
+        };
+
+        relay_alternate_settlement_payment(
+            &wallet,
+            &daemon,
+            &record,
+            &expected,
+            expected.trim_start_matches("0x"),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
     }
 
     #[tokio::test]

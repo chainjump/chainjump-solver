@@ -223,9 +223,10 @@ pub const fn proof_candidate_timing_is_valid(created_at: u64, deadline: u64) -> 
 /// Canonical on-chain evidence that a permissionless caller settled a swap
 /// before this solver's own signed settlement transaction was confirmed.
 ///
-/// The event's Monero txid is duplicated here and must equal the record's
-/// existing `payment_txid`, making the terminal binding self-validating after
-/// restart.
+/// The event's proof-bearing Monero txid is duplicated here. It may differ
+/// from the solver's existing `payment_txid`; keeping both identities makes an
+/// alternate-payment settlement self-validating without rewriting the local
+/// transaction or treating the event as evidence that local inputs were spent.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalSettlementEvidence {
@@ -430,10 +431,6 @@ impl SwapRecord {
             "external settlement cannot retain an outstanding bid nonce"
         );
         ensure!(
-            self.payment_txid.as_deref() == Some(evidence.payment_txid.as_str()),
-            "external settlement txid differs from the durable payment"
-        );
-        ensure!(
             self.settlement_raw_transaction.is_none() || self.settlement_nonce_consumed,
             "external settlement cannot retain an outstanding local settlement nonce"
         );
@@ -442,12 +439,25 @@ impl SwapRecord {
             "the canonical settlement transaction is locally signed, not external"
         );
         evidence.validate()?;
+        let settles_durable_payment =
+            self.payment_txid.as_deref() == Some(evidence.payment_txid.as_str());
         self.external_settlement_evidence = Some(evidence);
-        // A successful contract verification proves the recorded Monero
-        // transaction was included. Frozen bits on its spent inputs cannot
-        // reserve spendable wallet capacity.
-        self.payment_inputs_reserved = false;
+        if settles_durable_payment {
+            // Only an exact txid match proves the solver's recorded Monero
+            // transaction was included. Frozen bits on those spent inputs can
+            // no longer reserve spendable wallet capacity.
+            self.payment_inputs_reserved = false;
+        }
         self.advance(PaymentPhase::Settled)
+    }
+
+    /// Whether canonical settlement used a proof-bearing Monero transaction
+    /// other than the solver's durable outgoing payment.
+    pub(crate) fn has_alternate_external_settlement(&self) -> bool {
+        self.external_settlement_evidence
+            .as_ref()
+            .zip(self.payment_txid.as_deref())
+            .is_some_and(|(evidence, payment_txid)| evidence.payment_txid != payment_txid)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -462,14 +472,17 @@ impl SwapRecord {
                 self.phase == PaymentPhase::Settled,
                 "external settlement evidence is allowed only on a settled swap"
             );
-            ensure!(
-                self.payment_txid.as_deref() == Some(evidence.payment_txid.as_str()),
-                "external settlement evidence differs from the durable payment txid"
-            );
-            ensure!(
-                !self.payment_inputs_reserved,
-                "externally settled payment still retains input reservations"
-            );
+            if self.payment_txid.as_deref() == Some(evidence.payment_txid.as_str()) {
+                ensure!(
+                    !self.payment_inputs_reserved,
+                    "externally settled durable payment still retains input reservations"
+                );
+            } else if self.payment_inputs_reserved {
+                ensure!(
+                    self.payment_height.is_none(),
+                    "alternate settlement retains inputs for an already confirmed local payment"
+                );
+            }
             ensure!(
                 self.settlement_transaction_hash.as_deref()
                     != Some(evidence.transaction_hash.as_str()),
@@ -919,7 +932,7 @@ impl SwapRecord {
                 "unconfirmed payment inputs are not durably reserved"
             );
         }
-        if self.phase >= PaymentPhase::PaymentConfirmed {
+        if self.phase >= PaymentPhase::PaymentConfirmed && !externally_settled {
             ensure!(
                 !self.payment_inputs_reserved,
                 "confirmed payment still retains input reservations"
@@ -1438,6 +1451,7 @@ impl SolverState {
                 excluded_swap != Some(swap_id.as_str())
                     && record.payment_inputs_reserved
                     && matches!(record.phase, PaymentPhase::Settled | PaymentPhase::Expired)
+                    && !record.has_alternate_external_settlement()
             }),
             "new bids are disabled while terminal Monero inputs remain reserved"
         );
@@ -2138,10 +2152,10 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BondLoss, BondLossReason, MAX_STATE_FILE_BYTES, PaymentPhase, ProofRequestCandidate,
-        ProofSubmissionAttempt, ProofSubmissionStatus, STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage,
-        SharedStagePending, SolverState, StatePersistence, SwapRecord, parent_directory,
-        prepare_state_directory_with,
+        BondLoss, BondLossReason, ExternalSettlementEvidence, MAX_STATE_FILE_BYTES, PaymentPhase,
+        ProofRequestCandidate, ProofSubmissionAttempt, ProofSubmissionStatus,
+        STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage, SharedStagePending, SolverState,
+        StatePersistence, SwapRecord, parent_directory, prepare_state_directory_with,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -2506,6 +2520,24 @@ mod tests {
         assert!(state.ensure_new_bid_allowed().is_err());
         state.swaps.get_mut(SWAP).unwrap().recovery_required = false;
         assert!(state.ensure_new_bid_allowed().is_ok());
+
+        let record = state.swaps.get_mut(SWAP).unwrap();
+        record.phase = PaymentPhase::Settled;
+        record.payment_txid = Some(TX.into());
+        record.payment_inputs_reserved = true;
+        record.external_settlement_evidence = Some(ExternalSettlementEvidence {
+            transaction_hash: SWAP.into(),
+            block_number: 1,
+            block_hash: TX.into(),
+            payment_txid: OTHER_SWAP.into(),
+        });
+        assert!(state.ensure_new_bid_allowed().is_ok());
+        state
+            .swaps
+            .get_mut(SWAP)
+            .unwrap()
+            .external_settlement_evidence = None;
+        assert!(state.ensure_new_bid_allowed().is_err());
     }
 
     #[test]

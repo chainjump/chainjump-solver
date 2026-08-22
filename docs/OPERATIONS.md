@@ -343,12 +343,16 @@ Pricing health is therefore deliberately absent after a bid becomes durable.
 
 `settled` has two durable origins. For a local origin, the stored raw transaction and its consumed
 solver nonce remain authoritative. For an external origin, the runner first confirms and refetches
-the exact canonical `SwapSettled` event, confirms that this solver was the final winner, and requires
-the event txid to equal the stored Monero payment. It then stores the external transaction hash,
-block number, block hash, and txid separately. It never copies external bytes into the local nonce
-fields. A previously signed local settlement is broadcast and confirmed to consume its nonce before
-the external terminal transition. An unresolved proof-request tombstone continues recovery after
-either origin; spent Monero inputs do not retain a logical reservation.
+the exact canonical `SwapSettled` event and confirms that this solver was the final winner. It stores
+the external transaction hash, block number, block hash, and proof-bearing txid without overwriting
+the solver's prepared Monero txid or copying external bytes into local nonce fields. A matching event
+txid proves the prepared payment was included and releases its spent-input reservation. If the txids
+differ, settlement is still terminal: an unrelayed prepared payment is thawed, while a durable
+may-have-relayed payment remains reserved and is independently propagated and confirmed by its exact
+local txid. That terminal reservation has a cleanup worker but does not consume a fresh-exposure slot
+or activate the global recovery hold. A previously signed local settlement is broadcast and confirmed
+to consume its nonce before the external terminal transition. An unresolved proof-request tombstone
+continues recovery after either origin.
 
 Integrity failures after a commitment still fail closed against unsafe new actions—for example, the
 solver will not relay under a divergent award or submit an invalid proof. Those are not safe pause

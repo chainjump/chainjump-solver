@@ -166,10 +166,13 @@ Therefore the fresh-proof/measurement gate is open.
   settlement.
 - Have the assigned prover submit a permissionless settlement before local proof download, before
   local signing, and after a different local settlement has been signed. Verify only a confirmed,
-  exactly refetched event with this solver as final winner and the durable Monero txid is accepted;
-  mismatched txids and disappeared/reorged events must remain nonterminal. Restart after persisting
-  external evidence. Confirm no external transaction bytes enter local nonce state, any signed
-  local settlement consumes its nonce before cleanup, and an ambiguous proof tombstone survives.
+  exactly refetched event with this solver as final winner is accepted; disappeared or reorged events
+  must remain nonterminal. Exercise both matching and alternate proof txids. After an alternate txid,
+  restart with the prepared payment unrelayed and may-have-relayed: confirm the two txids remain
+  distinct, the former is thawed, the latter is propagated and independently confirmed, and neither
+  payment-cleanup path blocks fresh exposure. Confirm no external transaction bytes enter local nonce
+  state, any signed local settlement consumes its nonce before cleanup, and an ambiguous proof
+  tombstone survives.
 - Rehearse an exact raw bid which was durably signed but rejected by every provider. After the
   auction becomes canonical and terminal, verify the runner rebroadcasts those bytes, accepts a
   finalized revert only to consume the nonce, and processes that lower durable nonce before any

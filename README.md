@@ -620,13 +620,17 @@ therefore mandatory.
 The settlement call is permissionless, but the contract always pays the recorded winner. The
 assigned prover can derive and submit the settlement from the public witness even before the solver
 downloads the completed proof. The runner therefore treats a canonically confirmed `SwapSettled`
-event as terminal when the final winner is this solver and the event txid exactly equals its durable
-Monero payment. An externally submitted transaction is stored as separate block/event evidence,
-never as a solver-signed transaction. If the solver had already signed its own settlement, that
-local transaction is confirmed (normally reverting) to consume its nonce before cleanup. Any
-ambiguous paid-request tombstone remains recoverable after either settlement origin. Private,
-MEV-protected submission endpoints still keep the solver's own proof calldata out of the public
-mempool until inclusion; ordinary public-mempool copying is outside the operating model.
+event as terminal when the final winner is this solver, including when the proof-bearing txid differs
+from the solver's prepared payment. The event txid and canonical block evidence are stored separately
+from both the durable local payment and solver-signed EVM transaction. An exact txid match releases
+the spent-input reservation immediately. For a different txid, an unrelayed local payment is thawed;
+a payment whose relay attempt was already durable is propagated if necessary and retained until its
+exact inclusion is independently confirmed. This payment reconciliation does not halt unrelated new
+bids. If the solver had already signed its own settlement, that local transaction is confirmed
+(normally reverting) to consume its nonce before cleanup. Any ambiguous paid-request tombstone
+remains recoverable after either settlement origin. Private, MEV-protected submission endpoints still
+keep the solver's own proof calldata out of the public mempool until inclusion; ordinary
+public-mempool copying is outside the operating model.
 
 ## Preflight policy
 

@@ -186,12 +186,17 @@ transaction hash and requires an audited recovery.
 
 Settlement is permissionless, and public proof input lets the assigned prover submit before the
 solver downloads the proof. A canonical `SwapSettled` event is accepted without local proof files
-only after provider confirmation and exact event refetch, final-winner verification, and equality
-with the durable Monero txid. External event evidence has separate state fields and can never be
-mistaken for a transaction signed with the solver EOA. If such a local settlement already exists,
-its nonce must first be canonically consumed even though the transaction will revert. Terminal
-proof-submission ambiguity remains durable, so external settlement cannot release the dedicated
-requester nonce prematurely.
+only after provider confirmation, exact event refetch, and final-winner verification. The event's
+proof-bearing Monero txid is stored separately from the solver's durable payment txid and may differ
+from it because the contract always pays the recorded winner. An exact match proves the durable
+payment was included and releases its spent-input reservation immediately. After a mismatch, an
+unrelayed prepared payment is thawed; a payment whose relay may have started remains reserved and its
+exact transaction is independently propagated and confirmed. That terminal payment cleanup neither
+activates the global recovery hold nor consumes fresh-exposure capacity. External event evidence can
+never be mistaken for a transaction signed with the solver EOA. If such a local settlement already
+exists, its nonce must first be canonically consumed even though the transaction will revert.
+Terminal proof-submission ambiguity remains durable, so external settlement cannot release the
+dedicated requester nonce prematurely.
 
 ## Secrets and RPC isolation
 

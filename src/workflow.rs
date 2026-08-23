@@ -3845,6 +3845,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_payment_recovery_retains_trusted_mempool_payment() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
+        let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_daemon_expectations(
+            daemon_transaction_found(&payment_txid, true, u64::MAX),
+        ));
+        let daemon = MoneroDaemon::new(daemon_url).unwrap();
+        let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
+
+        let report = recover_terminal_payment_with_clients(
+            &config,
+            &daemon,
+            &[],
+            &wallet,
+            &state,
+            swap_id,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome, TerminalPaymentRecoveryOutcome::InMempool);
+        assert!(!report.payment_inputs_released);
+        assert!(!report.new_bidding_allowed);
+        assert!(
+            state
+                .session()
+                .unwrap()
+                .state
+                .record(&format!("0x{}", hex::encode(swap_id)))
+                .unwrap()
+                .unwrap()
+                .payment_inputs_reserved
+        );
+        daemon_server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn terminal_payment_recovery_retains_unanimously_absent_payment_by_default() {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
@@ -3897,7 +3936,7 @@ mod tests {
             daemon_transaction_absent(&payment_txid),
         ));
         let relay_observations = [
-            daemon_transaction_found(&payment_txid, true, 0),
+            daemon_transaction_found(&payment_txid, true, u64::MAX),
             daemon_transaction_absent(&payment_txid),
         ];
         let mut relay_servers = Vec::new();

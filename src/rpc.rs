@@ -490,9 +490,11 @@ impl MoneroDaemon {
                     transaction.in_pool || transaction.block_height != 0,
                     "daemon returned an observed transaction that is neither pooled nor included"
                 );
+                // `monerod` uses the maximum uint64 value when an inclusion
+                // height does not apply to a transaction still in its pool.
                 ensure!(
-                    !transaction.in_pool || transaction.block_height == 0,
-                    "daemon returned a pooled transaction with an inclusion height"
+                    !transaction.in_pool || transaction.block_height == u64::MAX,
+                    "daemon returned a pooled transaction without the Monero mempool height sentinel"
                 );
                 Some(transaction.clone())
             }
@@ -1414,7 +1416,36 @@ mod tests {
         assert_eq!(observed.block_height, 123);
         server.join().unwrap();
 
-        let missing_txid = "22".repeat(32);
+        let pooled_txid = "22".repeat(32);
+        let expected_pooled = pooled_txid.clone();
+        let (url, server) = serve_once(move |request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["txs_hashes"], json!([expected_pooled]));
+            json!({
+                "status": "OK",
+                "untrusted": false,
+                "missed_tx": [],
+                "txs": [{
+                    "tx_hash": pooled_txid,
+                    "block_height": u64::MAX,
+                    "in_pool": true,
+                    "double_spend_seen": false
+                }]
+            })
+            .to_string()
+        });
+        let observed = MoneroDaemon::new(url)
+            .unwrap()
+            .transaction_observation(&"22".repeat(32), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(observed.in_pool);
+        assert_eq!(observed.block_height, u64::MAX);
+        server.join().unwrap();
+
+        let missing_txid = "33".repeat(32);
         let expected_missing = missing_txid.clone();
         let (url, server) = serve_once(move |request| {
             let body: Value =
@@ -1431,7 +1462,7 @@ mod tests {
         assert!(
             MoneroDaemon::new(url)
                 .unwrap()
-                .transaction_observation(&"22".repeat(32), true)
+                .transaction_observation(&"33".repeat(32), true)
                 .await
                 .unwrap()
                 .is_none()

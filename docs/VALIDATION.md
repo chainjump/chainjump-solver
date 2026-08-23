@@ -272,11 +272,12 @@ requires the exact durable txid plus an explicit delayed-rebroadcast risk acknow
 configured relay responsive/at-or-after-marker/near-tip/absent, every key image unspent at the
 trusted daemon, and a final trusted txid lookup; verified wallet thaw and `store` precede logical
 state release.
-Regressions cover exact txid authorization, trusted confirmation, unanimous-absence default
+Regressions cover exact txid authorization, trusted confirmation, trusted and relay mempool
+observations using monerod's `uint64` maximum block-height sentinel, unanimous-absence default
 retention, relay-sighting retention, wallet-first abandonment, strict daemon observation/key-image
 responses, and the CLI's two-part acknowledgement. The locked all-feature workspace matrix passed
-206 core library tests, two core integration tests, 29 SP1 library tests, and five SP1
-binary/integration tests (242 total). Locked all-target/all-feature workspace check and clippy with
+207 core library tests, two core integration tests, 29 SP1 library tests, and five SP1
+binary/integration tests (243 total). Locked all-target/all-feature workspace check and clippy with
 denied warnings, both solver help surfaces, and the real example `check-config` passed.
 
 The regression tests added across the recent fixes now provide executed offline coverage for:

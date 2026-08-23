@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `3f32ebc2cb946c0d6ebef1dc587a6c88ad3769d1`, and the pinned `randomx-sp1` revision.
+  `01220ca5d1312429779bf44a2ea7d16cd21d840e`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -24,9 +24,9 @@ a gate that calls for independent evidence.
   `../chainjump/SPECIFICATION.md`, and `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography,
   RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
   privacy disclosures, and operations.
-- Reproduce the exact 418,976-byte ELF and confirm SHA-256
-  `83454156e181d5d7d220657a25208b1dbba8cdb82d272dbc2921aab5592cc164` and vkey
-  `0x00185582261b3ea230df6abf45ea8465a99af45f6b20be2b8a6e93409f56df66`.
+- Reproduce the exact 417,128-byte ELF and confirm SHA-256
+  `1003ca12cad72aea5c0b6410de525f9daad75f8ba8c9822aa524a4e9f2d3c5ff` and vkey
+  `0x00ec7c95c56976d79bd183eadc35318d7f22eab92a28f7f5333e484958d8d809`.
 - Generate a fresh Groth16 proof for that exact current ELF/vkey, verify it locally with SP1 6.3.1,
   and perform a read-only Ethereum-mainnet gateway call through the pinned gateway/route. The proof
   under the protocol's historical evidence directory is for a different identity and is invalid

@@ -63,9 +63,9 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 3f32ebc2cb946c0d6ebef1dc587a6c88ad3769d1
-guest ELF SHA-256:  83454156e181d5d7d220657a25208b1dbba8cdb82d272dbc2921aab5592cc164
-program vkey:       0x00185582261b3ea230df6abf45ea8465a99af45f6b20be2b8a6e93409f56df66
+chainjump revision: 01220ca5d1312429779bf44a2ea7d16cd21d840e
+guest ELF SHA-256:  1003ca12cad72aea5c0b6410de525f9daad75f8ba8c9822aa524a4e9f2d3c5ff
+program vkey:       0x00ec7c95c56976d79bd183eadc35318d7f22eab92a28f7f5333e484958d8d809
 ```
 
 The sibling layout is deliberate: the solver compiles the predicate's own `Witness` and

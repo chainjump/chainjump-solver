@@ -273,7 +273,7 @@ configured relay responsive/at-or-after-marker/near-tip/absent, every key image 
 trusted daemon, and a final trusted txid lookup; verified wallet thaw and `store` precede logical
 state release.
 Regressions cover exact txid authorization, trusted confirmation, trusted and relay mempool
-observations using monerod's `uint64` maximum block-height sentinel, unanimous-absence default
+observations using monerod's field-omitting JSON-RPC representation, unanimous-absence default
 retention, relay-sighting retention, wallet-first abandonment, strict daemon observation/key-image
 responses, and the CLI's two-part acknowledgement. The locked all-feature workspace matrix passed
 207 core library tests, two core integration tests, 29 SP1 library tests, and five SP1

@@ -490,11 +490,12 @@ impl MoneroDaemon {
                     transaction.in_pool || transaction.block_height != 0,
                     "daemon returned an observed transaction that is neither pooled nor included"
                 );
-                // `monerod` uses the maximum uint64 value when an inclusion
-                // height does not apply to a transaction still in its pool.
+                // `monerod` omits `block_height` from an in-pool transaction's
+                // JSON representation, so serde's field default represents the
+                // missing inclusion height as zero.
                 ensure!(
-                    !transaction.in_pool || transaction.block_height == u64::MAX,
-                    "daemon returned a pooled transaction without the Monero mempool height sentinel"
+                    !transaction.in_pool || transaction.block_height == 0,
+                    "daemon returned a pooled transaction with an inclusion height"
                 );
                 Some(transaction.clone())
             }
@@ -1428,7 +1429,6 @@ mod tests {
                 "missed_tx": [],
                 "txs": [{
                     "tx_hash": pooled_txid,
-                    "block_height": u64::MAX,
                     "in_pool": true,
                     "double_spend_seen": false
                 }]
@@ -1442,7 +1442,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(observed.in_pool);
-        assert_eq!(observed.block_height, u64::MAX);
+        assert_eq!(observed.block_height, 0);
         server.join().unwrap();
 
         let missing_txid = "33".repeat(32);

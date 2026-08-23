@@ -3742,7 +3742,7 @@ mod tests {
         })
     }
 
-    fn daemon_transaction_found(payment_txid: &str, in_pool: bool, height: u64) -> Value {
+    fn daemon_transaction_confirmed(payment_txid: &str, height: u64) -> Value {
         json!({
             "status": "OK",
             "untrusted": false,
@@ -3750,7 +3750,20 @@ mod tests {
             "txs": [{
                 "tx_hash": payment_txid.trim_start_matches("0x"),
                 "block_height": height,
-                "in_pool": in_pool,
+                "in_pool": false,
+                "double_spend_seen": false,
+            }],
+        })
+    }
+
+    fn daemon_transaction_in_pool(payment_txid: &str) -> Value {
+        json!({
+            "status": "OK",
+            "untrusted": false,
+            "missed_tx": [],
+            "txs": [{
+                "tx_hash": payment_txid.trim_start_matches("0x"),
+                "in_pool": true,
                 "double_spend_seen": false,
             }],
         })
@@ -3810,7 +3823,7 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
         let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_daemon_expectations(
-            daemon_transaction_found(&payment_txid, false, 99),
+            daemon_transaction_confirmed(&payment_txid, 99),
         ));
         let daemon = MoneroDaemon::new(daemon_url).unwrap();
         let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
@@ -3849,7 +3862,7 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
         let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_daemon_expectations(
-            daemon_transaction_found(&payment_txid, true, u64::MAX),
+            daemon_transaction_in_pool(&payment_txid),
         ));
         let daemon = MoneroDaemon::new(daemon_url).unwrap();
         let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
@@ -3936,7 +3949,7 @@ mod tests {
             daemon_transaction_absent(&payment_txid),
         ));
         let relay_observations = [
-            daemon_transaction_found(&payment_txid, true, u64::MAX),
+            daemon_transaction_in_pool(&payment_txid),
             daemon_transaction_absent(&payment_txid),
         ];
         let mut relay_servers = Vec::new();

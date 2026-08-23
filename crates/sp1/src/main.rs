@@ -12,7 +12,7 @@ use chainjump_solver::{
     state::StateStore,
     workflow::{
         build_witness, check_preflight, confirm_award, confirm_payment, parse_bytes32, place_bid,
-        prepare_payment, relay_payment, resume_bidding, settle, status,
+        prepare_payment, recover_terminal_payment, relay_payment, resume_bidding, settle, status,
     },
 };
 use chainjump_solver_sp1::{Sp1ProofService, prover::ensure_release_circuit_mode};
@@ -42,6 +42,20 @@ enum Command {
     ResumeBidding {
         #[arg(long, value_name = "SWAP_ID")]
         acknowledge_loss: String,
+    },
+    /// Inspect or explicitly abandon an expired, relay-ambiguous Monero payment.
+    RecoverTerminalPayment {
+        swap_id: String,
+        /// Exact durable payment txid whose delayed-rebroadcast risk the operator accepts.
+        #[arg(
+            long,
+            value_name = "PAYMENT_TXID",
+            requires = "acknowledge_delayed_rebroadcast_risk"
+        )]
+        abandon: Option<String>,
+        /// Accept that an absent signed transaction may later be rebroadcast by an unqueried peer.
+        #[arg(long, requires = "abandon")]
+        acknowledge_delayed_rebroadcast_risk: bool,
     },
     /// Run all mandatory checks without bidding.
     Preflight {
@@ -115,6 +129,31 @@ async fn main() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&resume_bidding(&state, swap_id)?)?
+                );
+            }
+            Command::RecoverTerminalPayment {
+                swap_id,
+                abandon,
+                acknowledge_delayed_rebroadcast_risk,
+            } => {
+                let state = open_state(&config)?;
+                let swap_id = parse_bytes32(&swap_id, "swap ID")?;
+                let abandon = abandon
+                    .as_deref()
+                    .map(|txid| parse_bytes32(txid, "abandoned terminal payment txid"))
+                    .transpose()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &recover_terminal_payment(
+                            &config,
+                            &state,
+                            swap_id,
+                            abandon,
+                            acknowledge_delayed_rebroadcast_risk,
+                        )
+                        .await?
+                    )?
                 );
             }
             Command::Preflight { swap_id, bid_xmr } => {
@@ -223,6 +262,7 @@ impl Command {
             Self::CheckConfig => "check-config",
             Self::Status { .. } => "status",
             Self::ResumeBidding { .. } => "resume-bidding",
+            Self::RecoverTerminalPayment { .. } => "recover-terminal-payment",
             Self::Preflight { .. } => "preflight",
             Self::Bid { .. } => "bid",
             Self::ConfirmAward { .. } => "confirm-award",
@@ -267,6 +307,59 @@ mod tests {
             cli.command,
             Command::ResumeBidding { acknowledge_loss } if acknowledge_loss == swap_id
         ));
+    }
+
+    #[test]
+    fn terminal_payment_abandonment_requires_exact_two_part_acknowledgement() {
+        let swap_id = format!("0x{}", "ab".repeat(32));
+        let txid = format!("0x{}", "cd".repeat(32));
+        let inspect =
+            Cli::try_parse_from(["chainjump-solver", "recover-terminal-payment", &swap_id])
+                .unwrap();
+        assert!(matches!(
+            inspect.command,
+            Command::RecoverTerminalPayment {
+                swap_id: parsed_swap,
+                abandon: None,
+                acknowledge_delayed_rebroadcast_risk: false,
+            } if parsed_swap == swap_id
+        ));
+        let cli = Cli::try_parse_from([
+            "chainjump-solver",
+            "recover-terminal-payment",
+            &swap_id,
+            "--abandon",
+            &txid,
+            "--acknowledge-delayed-rebroadcast-risk",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::RecoverTerminalPayment {
+                swap_id: parsed_swap,
+                abandon: Some(parsed_txid),
+                acknowledge_delayed_rebroadcast_risk: true,
+            } if parsed_swap == swap_id && parsed_txid == txid
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "chainjump-solver",
+                "recover-terminal-payment",
+                &swap_id,
+                "--abandon",
+                &txid,
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "chainjump-solver",
+                "recover-terminal-payment",
+                &swap_id,
+                "--acknowledge-delayed-rebroadcast-risk",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

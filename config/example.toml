@@ -197,7 +197,10 @@ daemon_url = "https://monero-trusted.example.invalid"
 # blocks, it sends the same stored raw transaction to every URL below and
 # requires at least one clear acceptance. URLs must use HTTPS and all daemon
 # hosts, including daemon_url, must be distinct. Use independently hosted nodes
-# rather than different DNS aliases for one service.
+# rather than different DNS aliases for one service. The stopped-service
+# recover-terminal-payment command also queries every URL for one exact txid;
+# any sighting prevents manual thaw, while absence never supplies trusted
+# confirmation or automatically releases inputs.
 rebroadcast_daemon_urls = [
   "https://monero-relay-a.example.invalid",
   "https://monero-relay-b.example.invalid",

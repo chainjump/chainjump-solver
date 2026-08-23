@@ -453,6 +453,127 @@ impl MoneroDaemon {
         Ok(result.txs)
     }
 
+    /// Observe one exact transaction without treating a well-formed `missed_tx`
+    /// response as an RPC failure. This is used only for stopped-service
+    /// terminal-payment recovery, where absence must remain distinguishable
+    /// from an unavailable or malformed daemon response.
+    pub(crate) async fn transaction_observation(
+        &self,
+        hash: &str,
+        prune: bool,
+    ) -> Result<Option<DaemonTransaction>> {
+        ensure!(
+            is_hash(hash) && hash == hash.to_ascii_lowercase(),
+            "observed Monero transaction ID must be canonical lowercase hex"
+        );
+        let result: GetTransactionsResult = self
+            .http
+            .endpoint(
+                "get_transactions",
+                &json!({
+                    "txs_hashes": [hash],
+                    "decode_as_json": false,
+                    "prune": prune,
+                    "split": prune,
+                }),
+            )
+            .await?;
+        validate_status(&result.status, result.untrusted)?;
+
+        let transaction = match (result.txs.as_slice(), result.missed_tx.as_slice()) {
+            ([transaction], []) => {
+                ensure!(
+                    transaction.tx_hash == hash,
+                    "daemon returned a different observed transaction"
+                );
+                ensure!(
+                    transaction.in_pool || transaction.block_height != 0,
+                    "daemon returned an observed transaction that is neither pooled nor included"
+                );
+                ensure!(
+                    !transaction.in_pool || transaction.block_height == 0,
+                    "daemon returned a pooled transaction with an inclusion height"
+                );
+                Some(transaction.clone())
+            }
+            ([], [missed]) => {
+                ensure!(
+                    missed == hash,
+                    "daemon reported a different missing transaction"
+                );
+                None
+            }
+            _ => bail!("daemon returned inconsistent exact-transaction observation counts"),
+        };
+        tracing::debug!(
+            event = "monero_transaction_observation_validated",
+            payment.txid = hash,
+            payment.found = transaction.is_some(),
+            payment.in_pool = transaction.as_ref().is_some_and(|tx| tx.in_pool),
+            payment.block_height = transaction.as_ref().map(|tx| tx.block_height),
+            "validated one exact Monero transaction observation"
+        );
+        Ok(transaction)
+    }
+
+    /// Return the trusted daemon's status for every exact payment input key
+    /// image. An operator-authorized abandonment may proceed only when every
+    /// image is currently unspent; pooled or included conflicts remain fatal.
+    pub(crate) async fn key_image_spent_statuses(
+        &self,
+        key_images: &[String],
+    ) -> Result<Vec<KeyImageSpentStatus>> {
+        ensure!(
+            !key_images.is_empty(),
+            "key-image request must not be empty"
+        );
+        let mut unique = std::collections::HashSet::new();
+        for key_image in key_images {
+            ensure_key_image(key_image)?;
+            ensure!(
+                unique.insert(key_image),
+                "key-image request contains a duplicate"
+            );
+        }
+        let result: IsKeyImageSpentResult = self
+            .http
+            .endpoint("is_key_image_spent", &json!({"key_images": key_images}))
+            .await?;
+        validate_status(&result.status, result.untrusted)?;
+        ensure!(
+            result.spent_status.len() == key_images.len(),
+            "daemon returned the wrong key-image status count"
+        );
+        let statuses = result
+            .spent_status
+            .into_iter()
+            .map(|status| match status {
+                0 => Ok(KeyImageSpentStatus::Unspent),
+                1 => Ok(KeyImageSpentStatus::SpentInBlockchain),
+                2 => Ok(KeyImageSpentStatus::SpentInPool),
+                _ => bail!("daemon returned an unknown key-image spent status"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tracing::debug!(
+            event = "monero_key_image_statuses_validated",
+            input.count = statuses.len(),
+            input.unspent_count = statuses
+                .iter()
+                .filter(|status| **status == KeyImageSpentStatus::Unspent)
+                .count(),
+            input.pool_spent_count = statuses
+                .iter()
+                .filter(|status| **status == KeyImageSpentStatus::SpentInPool)
+                .count(),
+            input.chain_spent_count = statuses
+                .iter()
+                .filter(|status| **status == KeyImageSpentStatus::SpentInBlockchain)
+                .count(),
+            "validated exact Monero key-image spent statuses"
+        );
+        Ok(statuses)
+    }
+
     /// Ask this daemon to propagate an already-signed transaction. The daemon
     /// performs its normal transaction and sanity checks; it never contributes
     /// trusted chain data merely because it accepted these bytes.
@@ -888,6 +1009,13 @@ pub struct DaemonTransaction {
     pub double_spend_seen: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyImageSpentStatus {
+    Unspent,
+    SpentInBlockchain,
+    SpentInPool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct WalletAddressValidation {
     pub valid: bool,
@@ -988,6 +1116,14 @@ struct GetTransactionsResult {
     missed_tx: Vec<String>,
     #[serde(default)]
     txs: Vec<DaemonTransaction>,
+    status: String,
+    #[serde(default)]
+    untrusted: bool,
+}
+
+#[derive(Deserialize)]
+struct IsKeyImageSpentResult {
+    spent_status: Vec<u8>,
     status: String,
     #[serde(default)]
     untrusted: bool,
@@ -1106,7 +1242,10 @@ fn is_hex_blob(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{HttpJsonClient, MoneroDaemon, MoneroWallet, TransferRequest, endpoint, is_hash};
+    use super::{
+        HttpJsonClient, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, TransferRequest, endpoint,
+        is_hash,
+    };
     use serde_json::{Value, json};
     use std::{
         io::{Read as _, Write as _},
@@ -1241,6 +1380,93 @@ mod tests {
             .to_string()
         });
         assert!(MoneroDaemon::new(url).unwrap().info().await.is_err());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_transaction_observation_distinguishes_presence_from_absence() {
+        let txid = "11".repeat(32);
+        let found_txid = txid.clone();
+        let (url, server) = serve_once(move |request| {
+            assert!(request.starts_with("POST /proxy/get_transactions HTTP/1.1\r\n"));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["txs_hashes"], json!([found_txid]));
+            json!({
+                "status": "OK",
+                "untrusted": false,
+                "missed_tx": [],
+                "txs": [{
+                    "tx_hash": txid,
+                    "block_height": 123,
+                    "in_pool": false,
+                    "double_spend_seen": false
+                }]
+            })
+            .to_string()
+        });
+        let observed = MoneroDaemon::new(url)
+            .unwrap()
+            .transaction_observation(&"11".repeat(32), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.block_height, 123);
+        server.join().unwrap();
+
+        let missing_txid = "22".repeat(32);
+        let expected_missing = missing_txid.clone();
+        let (url, server) = serve_once(move |request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["txs_hashes"], json!([expected_missing]));
+            json!({
+                "status": "OK",
+                "untrusted": false,
+                "missed_tx": [missing_txid],
+                "txs": []
+            })
+            .to_string()
+        });
+        assert!(
+            MoneroDaemon::new(url)
+                .unwrap()
+                .transaction_observation(&"22".repeat(32), true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_key_image_statuses_are_exact_and_bounded() {
+        let key_images = vec!["33".repeat(32), "44".repeat(32), "55".repeat(32)];
+        let expected = key_images.clone();
+        let (url, server) = serve_once(move |request| {
+            assert!(request.starts_with("POST /proxy/is_key_image_spent HTTP/1.1\r\n"));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["key_images"], json!(expected));
+            json!({
+                "status": "OK",
+                "untrusted": false,
+                "spent_status": [0, 1, 2]
+            })
+            .to_string()
+        });
+        assert_eq!(
+            MoneroDaemon::new(url)
+                .unwrap()
+                .key_image_spent_statuses(&key_images)
+                .await
+                .unwrap(),
+            vec![
+                KeyImageSpentStatus::Unspent,
+                KeyImageSpentStatus::SpentInBlockchain,
+                KeyImageSpentStatus::SpentInPool,
+            ]
+        );
         server.join().unwrap();
     }
 

@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-22 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-23 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
@@ -261,6 +261,23 @@ The locked serial all-target workspace matrix passed 199 core library tests, two
 tests, 29 SP1 library tests, and four SP1 binary/integration tests (234 total). Locked workspace check
 and clippy with denied warnings, formatting, `git diff --check`, the real example `check-config`,
 `forge fmt --check`, `forge lint`, and all seven Foundry tests passed.
+
+On 2026-08-23, a stopped-service `recover-terminal-payment` command was added for an `expired`
+swap whose exact Monero payment may have been relayed but remains unconfirmed and reserved. The
+autonomous runner and its scheduling policy are unchanged: they never infer nonrelay from absence
+or thaw these inputs. The default command validates the durable raw transaction, adopts only a
+trusted-daemon confirmation, treats a trusted mempool or remote-relay sighting as a retention veto,
+and retains the reservation even after unanimous current absence. Operator-authorized abandonment
+requires the exact durable txid plus an explicit delayed-rebroadcast risk acknowledgement, every
+configured relay responsive/at-or-after-marker/near-tip/absent, every key image unspent at the
+trusted daemon, and a final trusted txid lookup; verified wallet thaw and `store` precede logical
+state release.
+Regressions cover exact txid authorization, trusted confirmation, unanimous-absence default
+retention, relay-sighting retention, wallet-first abandonment, strict daemon observation/key-image
+responses, and the CLI's two-part acknowledgement. The locked all-feature workspace matrix passed
+206 core library tests, two core integration tests, 29 SP1 library tests, and five SP1
+binary/integration tests (242 total). Locked all-target/all-feature workspace check and clippy with
+denied warnings, both solver help surfaces, and the real example `check-config` passed.
 
 The regression tests added across the recent fixes now provide executed offline coverage for:
 

@@ -8,11 +8,14 @@ use std::{
 };
 
 use alloy::primitives::{B256, U256};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use chainjump_protocol::Statement;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use tokio::time::{Duration, sleep};
+use tokio::{
+    task::JoinSet,
+    time::{Duration, sleep},
+};
 
 use crate::{
     Config,
@@ -34,9 +37,13 @@ use crate::{
     },
     pricing::FiatQuote,
     proof::ProofService,
-    rpc::{MoneroDaemon, MoneroWallet, TransferRequest},
+    rpc::{
+        DaemonTransaction, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, RpcCredentials,
+        TransferRequest,
+    },
     state::{
         BondLoss, ExternalSettlementEvidence, PaymentPhase, SharedStage, StateSession, StateStore,
+        SwapRecord,
     },
 };
 
@@ -91,11 +98,45 @@ pub struct ResumeBiddingReport {
     pub new_bidding_allowed: bool,
 }
 
+/// Outcome of a stopped-service terminal payment recovery attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalPaymentRecoveryOutcome {
+    Confirmed,
+    InMempool,
+    SeenByRelay,
+    AbsentReservationRetained,
+    Abandoned,
+}
+
+/// Non-secret audit output for one operator-authorized terminal payment
+/// recovery. Bond-loss acknowledgement remains a separate command.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalPaymentRecoveryReport {
+    pub swap_id: String,
+    pub payment_txid: String,
+    pub outcome: TerminalPaymentRecoveryOutcome,
+    pub payment_height: Option<u64>,
+    pub payment_inputs_released: bool,
+    pub relay_daemon_count_checked: usize,
+    pub delayed_rebroadcast_risk_acknowledged: bool,
+    pub bond_loss_halt_active: bool,
+    pub new_bidding_allowed: bool,
+}
+
 struct PaymentRebroadcast<'a> {
     state_key: &'a str,
     txid: &'a str,
     tx_blob: &'a str,
     relay_tip: u64,
+}
+
+#[derive(Clone, Copy)]
+enum TerminalTransactionStatus {
+    Absent,
+    InMempool,
+    Confirmed(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -2325,6 +2366,448 @@ pub async fn settle(
     Ok(receipt)
 }
 
+/// Inspect or explicitly abandon a possibly relayed payment retained by an
+/// expired swap. This command is deliberately outside the autonomous runner:
+/// absence from the configured daemons cannot prove that no peer can later
+/// rebroadcast the signed transaction.
+pub async fn recover_terminal_payment(
+    config: &Config,
+    state: &StateStore,
+    swap_id: [u8; 32],
+    abandon_payment_txid: Option<[u8; 32]>,
+    delayed_rebroadcast_risk_acknowledged: bool,
+) -> Result<TerminalPaymentRecoveryReport> {
+    let daemon = MoneroDaemon::new(config.monero.daemon_url.clone())?;
+    let relay_daemons = config
+        .monero
+        .rebroadcast_daemon_urls
+        .iter()
+        .cloned()
+        .map(MoneroDaemon::new)
+        .collect::<Result<Vec<_>>>()?;
+    let credentials = match (
+        config.monero.wallet_rpc_username.clone(),
+        config.wallet_password()?,
+    ) {
+        (Some(username), Some(password)) => Some(RpcCredentials::new(username, password)),
+        (None, None) => None,
+        _ => unreachable!("configuration validation requires both wallet credentials"),
+    };
+    let wallet = MoneroWallet::new(config.monero.wallet_rpc_url.clone(), credentials)?;
+    recover_terminal_payment_with_clients(
+        config,
+        &daemon,
+        &relay_daemons,
+        &wallet,
+        state,
+        swap_id,
+        abandon_payment_txid,
+        delayed_rebroadcast_risk_acknowledged,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_terminal_payment_with_clients(
+    config: &Config,
+    daemon: &MoneroDaemon,
+    relay_daemons: &[MoneroDaemon],
+    wallet: &MoneroWallet,
+    state: &StateStore,
+    swap_id: [u8; 32],
+    abandon_payment_txid: Option<[u8; 32]>,
+    delayed_rebroadcast_risk_acknowledged: bool,
+) -> Result<TerminalPaymentRecoveryReport> {
+    ensure!(
+        abandon_payment_txid.is_some() == delayed_rebroadcast_risk_acknowledged,
+        "terminal payment abandonment requires both the exact payment txid and explicit delayed-rebroadcast risk acknowledgement"
+    );
+    let key = format_bytes32(swap_id);
+    let _wallet_operation = acquire_monero_operation().await;
+    open_state(state)?
+        .state
+        .ensure_monero_maintenance_turn(Some(&key))?;
+    let record = {
+        let store = open_state(state)?;
+        store
+            .state
+            .record(&key)?
+            .cloned()
+            .context("terminal payment recovery has no local swap state")?
+    };
+    let (payment_txid, unprefixed_txid) =
+        validate_terminal_payment_recovery_record(config, &record)?;
+    if let Some(acknowledged_txid) = abandon_payment_txid {
+        ensure!(
+            format_bytes32(acknowledged_txid) == payment_txid,
+            "operator-authorized abandonment txid differs from the durable payment"
+        );
+    }
+    tracing::warn!(
+        event = "terminal_payment_recovery_started",
+        swap_id = key,
+        payment.txid = payment_txid,
+        abandonment_authorized = abandon_payment_txid.is_some(),
+        "operator started stopped-service terminal payment recovery"
+    );
+
+    let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    let recorded_relay_tip = record
+        .payment_relay_tip
+        .context("terminal payment state omitted its relay marker")?;
+    ensure!(
+        trusted_tip >= recorded_relay_tip,
+        "trusted Monero tip predates the terminal payment relay marker"
+    );
+    let observed = daemon
+        .transaction_observation(&unprefixed_txid, true)
+        .await?;
+    match classify_terminal_transaction(observed.as_ref(), trusted_tip)? {
+        TerminalTransactionStatus::Confirmed(height) => {
+            persist_terminal_payment_release(state, &key, &record, Some(height))?;
+            tracing::info!(
+                event = "terminal_payment_confirmed_manually",
+                swap_id = key,
+                payment.txid = payment_txid,
+                payment.height = height,
+                "operator recovery observed canonical inclusion and released spent inputs"
+            );
+            return terminal_payment_recovery_report(
+                state,
+                &key,
+                &payment_txid,
+                TerminalPaymentRecoveryOutcome::Confirmed,
+                Some(height),
+                true,
+                0,
+                delayed_rebroadcast_risk_acknowledged,
+            );
+        }
+        TerminalTransactionStatus::InMempool => {
+            ensure!(
+                abandon_payment_txid.is_none(),
+                "refusing to abandon a terminal payment present in the trusted daemon mempool"
+            );
+            tracing::warn!(
+                event = "terminal_payment_recovery_retained",
+                swap_id = key,
+                payment.txid = payment_txid,
+                payment.in_pool = true,
+                "terminal payment remains reserved because the trusted daemon sees it in the mempool"
+            );
+            return terminal_payment_recovery_report(
+                state,
+                &key,
+                &payment_txid,
+                TerminalPaymentRecoveryOutcome::InMempool,
+                None,
+                false,
+                0,
+                false,
+            );
+        }
+        TerminalTransactionStatus::Absent => {}
+    }
+
+    let (relay_daemon_count_checked, relay_sighting_count) = observe_terminal_payment_relays(
+        config,
+        relay_daemons,
+        &unprefixed_txid,
+        trusted_tip,
+        recorded_relay_tip,
+    )
+    .await?;
+    if relay_sighting_count != 0 {
+        ensure!(
+            abandon_payment_txid.is_none(),
+            "refusing to abandon a terminal payment still observed by a propagation daemon"
+        );
+        tracing::warn!(
+            event = "terminal_payment_recovery_retained",
+            swap_id = key,
+            payment.txid = payment_txid,
+            relay_daemon_count_checked,
+            relay_sighting_count,
+            "terminal payment remains reserved because a propagation daemon still reports it"
+        );
+        return terminal_payment_recovery_report(
+            state,
+            &key,
+            &payment_txid,
+            TerminalPaymentRecoveryOutcome::SeenByRelay,
+            None,
+            false,
+            relay_daemon_count_checked,
+            false,
+        );
+    }
+
+    if abandon_payment_txid.is_none() {
+        tracing::warn!(
+            event = "terminal_payment_recovery_retained",
+            swap_id = key,
+            payment.txid = payment_txid,
+            relay_daemon_count_checked,
+            "configured daemons report the terminal payment absent; explicit risk acknowledgement is required to thaw its inputs"
+        );
+        return terminal_payment_recovery_report(
+            state,
+            &key,
+            &payment_txid,
+            TerminalPaymentRecoveryOutcome::AbsentReservationRetained,
+            None,
+            false,
+            relay_daemon_count_checked,
+            false,
+        );
+    }
+
+    let spent_statuses = daemon
+        .key_image_spent_statuses(&record.payment_input_key_images)
+        .await?;
+    ensure!(
+        spent_statuses
+            .iter()
+            .all(|status| *status == KeyImageSpentStatus::Unspent),
+        "refusing to abandon a terminal payment whose key images are pooled or included"
+    );
+    // Close the longest observation gap before the irreversible wallet thaw.
+    let final_observation = daemon
+        .transaction_observation(&unprefixed_txid, true)
+        .await?;
+    match classify_terminal_transaction(final_observation.as_ref(), trusted_tip)? {
+        TerminalTransactionStatus::Confirmed(height) => {
+            persist_terminal_payment_release(state, &key, &record, Some(height))?;
+            tracing::info!(
+                event = "terminal_payment_confirmed_manually",
+                swap_id = key,
+                payment.txid = payment_txid,
+                payment.height = height,
+                "operator recovery observed canonical inclusion on its final check and released spent inputs"
+            );
+            return terminal_payment_recovery_report(
+                state,
+                &key,
+                &payment_txid,
+                TerminalPaymentRecoveryOutcome::Confirmed,
+                Some(height),
+                true,
+                relay_daemon_count_checked,
+                delayed_rebroadcast_risk_acknowledged,
+            );
+        }
+        TerminalTransactionStatus::InMempool => {
+            bail!("refusing to abandon a terminal payment that appeared in the trusted mempool")
+        }
+        TerminalTransactionStatus::Absent => {}
+    }
+
+    tracing::warn!(
+        event = "terminal_payment_abandonment_authorized",
+        swap_id = key,
+        payment.txid = payment_txid,
+        input_count = record.payment_input_key_images.len(),
+        relay_daemon_count_checked,
+        delayed_rebroadcast_risk_acknowledged = true,
+        "operator authorized thaw despite the residual risk of delayed transaction rebroadcast"
+    );
+    thaw_payment_inputs_locked(wallet, &record.payment_input_key_images).await?;
+    persist_terminal_payment_release(state, &key, &record, None)?;
+    tracing::warn!(
+        event = "terminal_payment_abandoned_manually",
+        swap_id = key,
+        payment.txid = payment_txid,
+        input_count = record.payment_input_key_images.len(),
+        delayed_rebroadcast_risk_acknowledged = true,
+        "operator-authorized abandonment released the terminal payment inputs"
+    );
+    terminal_payment_recovery_report(
+        state,
+        &key,
+        &payment_txid,
+        TerminalPaymentRecoveryOutcome::Abandoned,
+        None,
+        true,
+        relay_daemon_count_checked,
+        true,
+    )
+}
+
+fn validate_terminal_payment_recovery_record(
+    config: &Config,
+    record: &SwapRecord,
+) -> Result<(String, String)> {
+    ensure!(
+        record.phase == PaymentPhase::Expired,
+        "terminal payment recovery requires an expired swap"
+    );
+    ensure!(
+        record.payment_inputs_reserved,
+        "expired swap has no retained payment-input reservation"
+    );
+    ensure!(
+        record.payment_relay_tip.is_some() && record.payment_height.is_none(),
+        "expired swap does not contain unresolved relay ambiguity"
+    );
+    let payment_txid = record
+        .payment_txid
+        .clone()
+        .context("terminal payment state omitted its txid")?;
+    let expected_txid = parse_bytes32(&payment_txid, "terminal payment txid")?;
+    let transaction_blob = record
+        .payment_tx_blob
+        .as_deref()
+        .context("terminal payment state omitted its signed transaction")?;
+    ensure!(
+        transaction_blob_id(transaction_blob)? == expected_txid,
+        "terminal payment bytes have a different txid"
+    );
+    ensure!(
+        transaction_blob_fee(transaction_blob)? <= config.monero.fee_reserve_atomic()?,
+        "terminal payment fee exceeds the configured reserve"
+    );
+    ensure!(
+        transaction_blob_key_images(transaction_blob)? == record.payment_input_key_images,
+        "terminal payment bytes differ from the reserved input key images"
+    );
+    let unprefixed_txid = payment_txid
+        .strip_prefix("0x")
+        .context("terminal payment txid omitted its prefix")?
+        .to_owned();
+    Ok((payment_txid, unprefixed_txid))
+}
+
+fn classify_terminal_transaction(
+    transaction: Option<&DaemonTransaction>,
+    trusted_tip: u64,
+) -> Result<TerminalTransactionStatus> {
+    let Some(transaction) = transaction else {
+        return Ok(TerminalTransactionStatus::Absent);
+    };
+    ensure!(
+        !transaction.double_spend_seen,
+        "trusted daemon marks the terminal payment double-spent"
+    );
+    if transaction.in_pool {
+        Ok(TerminalTransactionStatus::InMempool)
+    } else {
+        ensure!(
+            transaction.block_height != 0,
+            "trusted daemon returned a terminal payment without an inclusion height"
+        );
+        ensure!(
+            transaction.block_height <= trusted_tip,
+            "trusted daemon returned a terminal payment above its validated tip"
+        );
+        Ok(TerminalTransactionStatus::Confirmed(
+            transaction.block_height,
+        ))
+    }
+}
+
+async fn observe_terminal_payment_relays(
+    config: &Config,
+    relay_daemons: &[MoneroDaemon],
+    txid: &str,
+    trusted_tip: u64,
+    recorded_relay_tip: u64,
+) -> Result<(usize, usize)> {
+    ensure!(
+        relay_daemons.len() == config.monero.rebroadcast_daemon_urls.len(),
+        "terminal recovery relay client count differs from configuration"
+    );
+    let mut observations = JoinSet::new();
+    for (index, daemon) in relay_daemons.iter().cloned().enumerate() {
+        let txid = txid.to_owned();
+        observations.spawn(async move {
+            let info = daemon
+                .info()
+                .await
+                .with_context(|| format!("checking terminal payment relay daemon {index}"))?;
+            let observation = daemon
+                .transaction_observation(&txid, true)
+                .await
+                .with_context(|| format!("observing terminal payment at relay daemon {index}"))?;
+            Ok::<_, anyhow::Error>((index, info.height - 1, observation.is_some()))
+        });
+    }
+    let mut checked = 0usize;
+    let mut sightings = 0usize;
+    while let Some(observation) = observations.join_next().await {
+        let (index, relay_tip, found) =
+            observation.context("terminal payment relay observation task failed")??;
+        ensure!(
+            relay_tip >= recorded_relay_tip,
+            "terminal payment relay daemon {index} has not reached the recorded relay tip"
+        );
+        ensure!(
+            trusted_tip.abs_diff(relay_tip) <= config.monero.maximum_tip_skew_blocks,
+            "terminal payment relay daemon {index} tip differs from the trusted tip beyond the configured bound"
+        );
+        checked += 1;
+        sightings += usize::from(found);
+    }
+    ensure!(
+        checked == relay_daemons.len(),
+        "terminal recovery did not observe every configured relay daemon"
+    );
+    Ok((checked, sightings))
+}
+
+fn persist_terminal_payment_release(
+    state: &StateStore,
+    key: &str,
+    snapshot: &SwapRecord,
+    payment_height: Option<u64>,
+) -> Result<()> {
+    ensure!(
+        payment_height != Some(0),
+        "terminal payment inclusion height cannot be zero"
+    );
+    let mut store = open_state(state)?;
+    let current = store.state.record_mut(key)?;
+    ensure!(
+        current.phase == PaymentPhase::Expired
+            && current.payment_txid == snapshot.payment_txid
+            && current.payment_tx_blob == snapshot.payment_tx_blob
+            && current.payment_input_key_images == snapshot.payment_input_key_images
+            && current.payment_inputs_reserved
+            && current.payment_relay_tip == snapshot.payment_relay_tip
+            && current.payment_height.is_none(),
+        "terminal payment state changed during operator recovery"
+    );
+    current.payment_height = payment_height;
+    current.payment_inputs_reserved = false;
+    store.save()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminal_payment_recovery_report(
+    state: &StateStore,
+    swap_id: &str,
+    payment_txid: &str,
+    outcome: TerminalPaymentRecoveryOutcome,
+    payment_height: Option<u64>,
+    payment_inputs_released: bool,
+    relay_daemon_count_checked: usize,
+    delayed_rebroadcast_risk_acknowledged: bool,
+) -> Result<TerminalPaymentRecoveryReport> {
+    let store = open_state(state)?;
+    let bond_loss_halt_active = store.state.unacknowledged_bond_loss_count() != 0;
+    let new_bidding_allowed = store.state.ensure_new_bid_allowed().is_ok();
+    Ok(TerminalPaymentRecoveryReport {
+        swap_id: swap_id.to_owned(),
+        payment_txid: payment_txid.to_owned(),
+        outcome,
+        payment_height,
+        payment_inputs_released,
+        relay_daemon_count_checked,
+        delayed_rebroadcast_risk_acknowledged,
+        bond_loss_halt_active,
+        new_bidding_allowed,
+    })
+}
+
 pub fn status(state: &StateStore, swap_id: [u8; 32]) -> Result<SwapStatus> {
     let store = open_state(state)?;
     let key = format_bytes32(swap_id);
@@ -2884,17 +3367,18 @@ mod tests {
     };
 
     use super::{
-        BidCapacity, apply_verified_payment_inclusion,
+        BidCapacity, TerminalPaymentRecoveryOutcome, apply_verified_payment_inclusion,
         discard_uncommitted_payment_reservation_with_wallet, durable_confirmed_payment_height,
         ensure_before_settlement_deadline, ensure_fresh_bid_has_creation_anchor,
         ensure_non_monero_capacity, ensure_payment_deadline_reserve, ensure_payment_relay_deadline,
         parse_bytes32, payment_rebroadcast_due, read_hex_file,
         reconcile_alternate_settlement_payment_with_clients,
-        reconcile_wallet_payment_reservations_locked, relay_alternate_settlement_payment,
-        resume_bidding,
+        reconcile_wallet_payment_reservations_locked, recover_terminal_payment_with_clients,
+        relay_alternate_settlement_payment, resume_bidding,
     };
     use crate::{
         Config, ETHEREUM_CHAIN_ID,
+        monero::{transaction_blob_id, transaction_blob_key_images},
         rpc::{MoneroDaemon, MoneroWallet},
         state::{ExternalSettlementEvidence, PaymentPhase, StateStore, SwapRecord},
     };
@@ -2937,6 +3421,52 @@ mod tests {
         record.payment_out_proof = Some(out_proof());
         record.payment_input_key_images = vec![RESERVED_KEY_IMAGE.into()];
         record.payment_inputs_reserved = true;
+    }
+
+    fn valid_payment_blob() -> String {
+        const PREFIX: &str = concat!(
+            "0200010200100102030405060708090a0b0c0d0e0f105373b920e949c96b150788a24c",
+            "caf02e1a207d1354b218aaf41ec4d8fcaadbbe03000352663c562d51bb25e2e5e4931",
+            "689a372d090d4b0abb914c4fe5b54208ef358220000039dca9c06dd993da5bd9b83bb9",
+            "0187e0980511ea4d0cce411469c1d1e4702b256c10003fd1fb9b7b6b16e7540c52472",
+            "e4a0d060ca0ddcdfaa812d2ceccdf2a33fab659202830101801f40eaaee1ef8723279a2",
+            "8b2cf4037b889dad222604678748b53ed0db0db9204039e286d335160c6ff6ea5d8c7c",
+            "5d506ae35ccf8f4dde523f3e55a97b716d12866245f97b8446a5aa8e5ce5d536665ce",
+            "cdb3d2e0523fc04a7c4296de2c47c9bf06eec0332b78793d66ab6993a41f7b270405",
+            "e546fc239af64d9ab7579c550c24a3"
+        );
+        const BASE: &str = concat!(
+            "060000000000000000009eae483c00f083b500000000000000007e9fc9714d532b1eae",
+            "9faa2911ab062325b1dca325b0a73a2dba1e9e2385d850c8b58a27b24c4382e9accaa",
+            "df42388495af7d93928d6ad80f22d5d4d7426efd51b3b55d4a7abc04ffa4f68b07f2",
+            "5130564c217e5876f8d032c805e991846ebb6"
+        );
+        format!("{PREFIX}{BASE}00")
+    }
+
+    fn terminal_payment_state(
+        config: &Config,
+    ) -> (tempfile::TempDir, StateStore, [u8; 32], String) {
+        let directory = tempfile::tempdir().unwrap();
+        let state =
+            StateStore::open(&directory.path().join("state.json"), &state_domain(config)).unwrap();
+        let swap_id = [0x44; 32];
+        let key = format!("0x{}", hex::encode(swap_id));
+        let blob = valid_payment_blob();
+        let txid = transaction_blob_id(&blob).unwrap();
+        let payment_txid = format!("0x{}", hex::encode(txid));
+        let key_images = transaction_blob_key_images(&blob).unwrap();
+        let mut session = state.session().unwrap();
+        let record = session.state.record_mut(&key).unwrap();
+        populate_payment_reservation(record);
+        record.phase = PaymentPhase::Expired;
+        record.payment_txid = Some(payment_txid.clone());
+        record.payment_tx_blob = Some(blob);
+        record.payment_input_key_images = key_images;
+        record.payment_relay_tip = Some(100);
+        session.save().unwrap();
+        drop(session);
+        (directory, state, swap_id, payment_txid)
     }
 
     fn reservation_state() -> (tempfile::TempDir, StateStore, String) {
@@ -3078,6 +3608,403 @@ mod tests {
             }
         });
         (format!("http://{address}").parse().unwrap(), server)
+    }
+
+    enum DaemonExpectation {
+        Endpoint { path: &'static str, response: Value },
+        JsonRpc { method: &'static str, result: Value },
+    }
+
+    fn daemon_endpoint(path: &'static str, response: Value) -> DaemonExpectation {
+        DaemonExpectation::Endpoint { path, response }
+    }
+
+    fn daemon_json_rpc(method: &'static str, result: Value) -> DaemonExpectation {
+        DaemonExpectation::JsonRpc { method, result }
+    }
+
+    fn serve_daemon_rpc(
+        expectations: Vec<DaemonExpectation>,
+    ) -> (url::Url, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for expectation in expectations {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "daemon client closed before headers");
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(position) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                };
+                let headers = std::str::from_utf8(&request[..header_end])
+                    .unwrap()
+                    .to_owned();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(str::trim)
+                            .map(str::parse::<usize>)
+                    })
+                    .unwrap()
+                    .unwrap();
+                while request.len() < header_end + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert_ne!(read, 0, "daemon client closed before request body");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&request[header_end..header_end + content_length])
+                        .unwrap();
+                let response = match expectation {
+                    DaemonExpectation::Endpoint { path, response } => {
+                        assert_eq!(
+                            headers.lines().next().unwrap(),
+                            format!("POST /{path} HTTP/1.1")
+                        );
+                        response
+                    }
+                    DaemonExpectation::JsonRpc { method, result } => {
+                        assert_eq!(headers.lines().next().unwrap(), "POST /json_rpc HTTP/1.1");
+                        assert_eq!(body["method"], method);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": body["id"],
+                            "result": result,
+                        })
+                    }
+                }
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{address}").parse().unwrap(), server)
+    }
+
+    fn daemon_info() -> Value {
+        json!({
+            "height": 101,
+            "target_height": 101,
+            "top_block_hash": "77".repeat(32),
+            "busy_syncing": false,
+            "synchronized": true,
+            "mainnet": true,
+            "status": "OK",
+            "untrusted": false,
+        })
+    }
+
+    fn daemon_header() -> Value {
+        json!({
+            "status": "OK",
+            "untrusted": false,
+            "block_header": {
+                "hash": "77".repeat(32),
+                "height": 100,
+                "major_version": 16,
+                "minor_version": 16,
+                "timestamp": 1,
+                "prev_hash": "66".repeat(32),
+                "nonce": 0,
+                "miner_tx_hash": "55".repeat(32),
+                "num_txes": 0,
+                "orphan_status": false,
+                "pow_hash": "",
+                "wide_difficulty": "1",
+            },
+        })
+    }
+
+    fn daemon_transaction_absent(payment_txid: &str) -> Value {
+        json!({
+            "status": "OK",
+            "untrusted": false,
+            "missed_tx": [payment_txid.trim_start_matches("0x")],
+            "txs": [],
+        })
+    }
+
+    fn daemon_transaction_found(payment_txid: &str, in_pool: bool, height: u64) -> Value {
+        json!({
+            "status": "OK",
+            "untrusted": false,
+            "missed_tx": [],
+            "txs": [{
+                "tx_hash": payment_txid.trim_start_matches("0x"),
+                "block_height": height,
+                "in_pool": in_pool,
+                "double_spend_seen": false,
+            }],
+        })
+    }
+
+    fn trusted_daemon_expectations(payment_observation: Value) -> Vec<DaemonExpectation> {
+        vec![
+            daemon_endpoint("get_info", daemon_info()),
+            daemon_json_rpc("get_block_header_by_height", daemon_header()),
+            daemon_endpoint("get_transactions", payment_observation),
+        ]
+    }
+
+    fn relay_daemon_expectations(payment_observation: Value) -> Vec<DaemonExpectation> {
+        vec![
+            daemon_endpoint("get_info", daemon_info()),
+            daemon_endpoint("get_transactions", payment_observation),
+        ]
+    }
+
+    #[tokio::test]
+    async fn terminal_payment_abandonment_requires_the_exact_durable_txid() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let (_directory, state, swap_id, _payment_txid) = terminal_payment_state(&config);
+        let daemon = MoneroDaemon::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
+        let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
+
+        let error = recover_terminal_payment_with_clients(
+            &config,
+            &daemon,
+            &[],
+            &wallet,
+            &state,
+            swap_id,
+            Some([0x99; 32]),
+            true,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the durable payment")
+        );
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format!("0x{}", hex::encode(swap_id)))
+            .unwrap()
+            .unwrap();
+        assert!(record.payment_inputs_reserved);
+    }
+
+    #[tokio::test]
+    async fn terminal_payment_recovery_records_trusted_confirmation() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
+        let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_daemon_expectations(
+            daemon_transaction_found(&payment_txid, false, 99),
+        ));
+        let daemon = MoneroDaemon::new(daemon_url).unwrap();
+        let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
+
+        let report = recover_terminal_payment_with_clients(
+            &config,
+            &daemon,
+            &[],
+            &wallet,
+            &state,
+            swap_id,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome, TerminalPaymentRecoveryOutcome::Confirmed);
+        assert_eq!(report.payment_height, Some(99));
+        assert!(report.payment_inputs_released);
+        assert!(report.new_bidding_allowed);
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format!("0x{}", hex::encode(swap_id)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.phase, PaymentPhase::Expired);
+        assert_eq!(record.payment_height, Some(99));
+        assert!(!record.payment_inputs_reserved);
+        daemon_server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_payment_recovery_retains_unanimously_absent_payment_by_default() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
+        let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_daemon_expectations(
+            daemon_transaction_absent(&payment_txid),
+        ));
+        let mut relay_servers = Vec::new();
+        let mut relays = Vec::new();
+        for _ in &config.monero.rebroadcast_daemon_urls {
+            let (url, server) = serve_daemon_rpc(relay_daemon_expectations(
+                daemon_transaction_absent(&payment_txid),
+            ));
+            relays.push(MoneroDaemon::new(url).unwrap());
+            relay_servers.push(server);
+        }
+        let daemon = MoneroDaemon::new(daemon_url).unwrap();
+        let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
+
+        let report = recover_terminal_payment_with_clients(
+            &config, &daemon, &relays, &wallet, &state, swap_id, None, false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            report.outcome,
+            TerminalPaymentRecoveryOutcome::AbsentReservationRetained
+        );
+        assert_eq!(report.relay_daemon_count_checked, relays.len());
+        assert!(!report.payment_inputs_released);
+        assert!(!report.new_bidding_allowed);
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format!("0x{}", hex::encode(swap_id)))
+            .unwrap()
+            .unwrap();
+        assert!(record.payment_inputs_reserved);
+        daemon_server.join().unwrap();
+        for server in relay_servers {
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_payment_recovery_treats_a_relay_sighting_as_a_retention_veto() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
+        let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_daemon_expectations(
+            daemon_transaction_absent(&payment_txid),
+        ));
+        let relay_observations = [
+            daemon_transaction_found(&payment_txid, true, 0),
+            daemon_transaction_absent(&payment_txid),
+        ];
+        let mut relay_servers = Vec::new();
+        let mut relays = Vec::new();
+        for observation in relay_observations {
+            let (url, server) = serve_daemon_rpc(relay_daemon_expectations(observation));
+            relays.push(MoneroDaemon::new(url).unwrap());
+            relay_servers.push(server);
+        }
+        let daemon = MoneroDaemon::new(daemon_url).unwrap();
+        let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
+
+        let report = recover_terminal_payment_with_clients(
+            &config, &daemon, &relays, &wallet, &state, swap_id, None, false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome, TerminalPaymentRecoveryOutcome::SeenByRelay);
+        assert_eq!(report.relay_daemon_count_checked, relays.len());
+        assert!(!report.payment_inputs_released);
+        assert!(!report.new_bidding_allowed);
+        assert!(
+            state
+                .session()
+                .unwrap()
+                .state
+                .record(&format!("0x{}", hex::encode(swap_id)))
+                .unwrap()
+                .unwrap()
+                .payment_inputs_reserved
+        );
+        daemon_server.join().unwrap();
+        for server in relay_servers {
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_authorized_terminal_payment_abandonment_is_wallet_first() {
+        let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let (_directory, state, swap_id, payment_txid) = terminal_payment_state(&config);
+        let key_image = transaction_blob_key_images(&valid_payment_blob())
+            .unwrap()
+            .remove(0);
+        let mut trusted_expectations =
+            trusted_daemon_expectations(daemon_transaction_absent(&payment_txid));
+        trusted_expectations.push(daemon_endpoint(
+            "is_key_image_spent",
+            json!({
+                "status": "OK",
+                "untrusted": false,
+                "spent_status": [0],
+            }),
+        ));
+        trusted_expectations.push(daemon_endpoint(
+            "get_transactions",
+            daemon_transaction_absent(&payment_txid),
+        ));
+        let (daemon_url, daemon_server) = serve_daemon_rpc(trusted_expectations);
+        let mut relay_servers = Vec::new();
+        let mut relays = Vec::new();
+        for _ in &config.monero.rebroadcast_daemon_urls {
+            let (url, server) = serve_daemon_rpc(relay_daemon_expectations(
+                daemon_transaction_absent(&payment_txid),
+            ));
+            relays.push(MoneroDaemon::new(url).unwrap());
+            relay_servers.push(server);
+        }
+        let (wallet_url, wallet_server) = serve_wallet_rpc(vec![
+            wallet_result("thaw", Some(&key_image), json!({})),
+            wallet_result("frozen", Some(&key_image), json!({"frozen": false})),
+            wallet_result("store", None, json!({})),
+        ]);
+        let daemon = MoneroDaemon::new(daemon_url).unwrap();
+        let wallet = MoneroWallet::new(wallet_url, None).unwrap();
+
+        let report = recover_terminal_payment_with_clients(
+            &config,
+            &daemon,
+            &relays,
+            &wallet,
+            &state,
+            swap_id,
+            Some(parse_bytes32(&payment_txid, "payment txid").unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome, TerminalPaymentRecoveryOutcome::Abandoned);
+        assert!(report.payment_inputs_released);
+        assert!(report.delayed_rebroadcast_risk_acknowledged);
+        assert!(report.new_bidding_allowed);
+        let session = state.session().unwrap();
+        let record = session
+            .state
+            .record(&format!("0x{}", hex::encode(swap_id)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.payment_height, None);
+        assert!(!record.payment_inputs_reserved);
+        daemon_server.join().unwrap();
+        wallet_server.join().unwrap();
+        for server in relay_servers {
+            server.join().unwrap();
+        }
     }
 
     #[test]

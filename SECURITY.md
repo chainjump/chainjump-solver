@@ -97,8 +97,14 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   Input reservations remain until confirmed spend, verified auction loss, or clear bid revert. A
   confirmed spend is released in solver state without waiting for irrelevant wallet-cache cleanup;
   subsequent recovery bypasses wallet synchronization entirely. An unspent release requires
-  verified thaw and `store`. A possibly relayed unconfirmed terminal
-  payment remains frozen and halts new bidding.
+  verified thaw and `store`. A possibly relayed unconfirmed terminal payment remains frozen and
+  halts new bidding. The runner never releases it from transaction absence. With `run` stopped, the
+  operator may use `recover-terminal-payment` to adopt a trusted confirmation or, only by supplying
+  the exact durable txid plus `--acknowledge-delayed-rebroadcast-risk`, authorize abandonment after
+  the trusted daemon and every configured relay report absence and the trusted daemon reports every
+  key image unspent. Relay sightings are conservative vetoes, not trusted confirmations. Wallet
+  thaw is verified and stored before state release. This cannot eliminate the acknowledged risk
+  that an unqueried peer later rebroadcasts the signed transaction.
 - Every prover attempt records its fixed requester nonce, start, deadline, and fee limits before a
   single paid RPC. If the response is lost, the runner recovers every matching request by exact
   stdin URI and transaction nonce. It polls all candidates and accepts only the first proof whose
@@ -316,6 +322,15 @@ Preflight accepts a height floor through `trusted_tip + 1`, the earliest possibl
 payment, and rejects anything higher. Payment preparation and relay repeat the same rejection and
 never wait for a later floor. Wallet history must later report exactly the awarded single
 destination and amount.
+
+Terminal relay ambiguity is not resolved automatically. The stopped-service
+`recover-terminal-payment` command validates the durable raw transaction and can safely record a
+trusted-daemon confirmation. Its default absence result retains every input. Explicit abandonment
+requires the exact durable txid, all configured daemons to be responsive and currently absent,
+relay heights at or beyond the recorded relay tip and near the trusted tip, unspent key images at
+the trusted daemon, and a second trusted tx lookup. These checks reduce operator error; they do not
+prove that no other Monero peer holds the signed transaction. The acknowledgement flag makes that
+residual delayed-rebroadcast risk an explicit operator decision.
 
 ## Dependency advisories
 

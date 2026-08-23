@@ -222,7 +222,8 @@ depend on thaw, wallet `store`, or later wallet synchronization. On restart, `co
 returns the durable inclusion height before any daemon or wallet RPC; witness construction then
 reads only the trusted daemon data it actually needs. A stale frozen bit on that spent input cannot
 reduce usable capacity. A possibly relayed but unconfirmed terminal transaction stays frozen and
-preserved in state; new bids halt rather than risk reusing it.
+preserved in state; new bids halt rather than risk reusing it. The runner does not infer nonrelay
+from later absence and never thaws those inputs automatically.
 
 ## Operating modes
 
@@ -339,7 +340,7 @@ Pricing health is therefore deliberately absent after a bid becomes durable.
 | `payment_relayed` through `witness_built` | No | Confirm the payment and build the witness; XMR has already left or is irrevocably committed. |
 | `proof_submitting`, `proof_requested`, and `proof_ready` | No | Recover/finish the paid proof and proceed to settlement; stopping can lose both XMR and bond. |
 | `settlement_broadcast` | No | Rebroadcast and confirm the exact signed settlement until terminal state. |
-| `settled` or `expired` | Yes | No further capital action is required. The terminal record remains automated recovery work until nonce/prover/reservation handling and crash-durable artifact cleanup finish. An unacknowledged `expired` winning swap retains the global bond-loss halt. |
+| `settled` or `expired` | Usually | No further contract action is possible. The terminal record remains automated recovery work until nonce/prover/reservation handling and crash-durable artifact cleanup finish. A possibly relayed payment remains reserved because absence cannot prove it will never be rebroadcast; exceptional release is a stopped-service operator decision described below. An unacknowledged `expired` winning swap retains the separate global bond-loss halt. |
 
 `settled` has two durable origins. For a local origin, the stored raw transaction and its consumed
 solver nonce remain authoritative. For an external origin, the runner first confirms and refetches
@@ -410,8 +411,9 @@ It never constructs, signs, fee-bumps, or sends a different transaction. Once ac
 recorded, the attempt is not repeated; a crash or lost response before that record may resend the
 same immutable bytes safely.
 These propagation-only nodes report heights during new-bid admission, but never supply trusted
-blocks, transaction contents, hashes, or difficulty. Their health is not checked by committed-swap
-recovery.
+blocks, transaction contents, hashes, or difficulty. Their health is not checked by autonomous
+committed-swap recovery. The manual terminal-payment command can query one exact txid at every relay,
+but treats a sighting only as a veto against thaw and never treats relay absence as trusted evidence.
 
 ## Minimum payment height
 
@@ -540,6 +542,55 @@ waits for the terminal block's confirmation depth, and compares the final bidder
 signer. Either form of evidence is written atomically with the swap's terminal state. The resulting
 bid halt is separate from `recoveryRequired`, is reported by `status`, survives restart, and cannot
 be cleared by later successful recovery.
+
+## Terminal payment relay ambiguity
+
+If the first wallet relay RPC was interrupted after its durable may-have-relayed marker, the exact
+signed transaction may have escaped even though the solver never learned its height. Once that swap
+is `expired`, the contract cannot be settled and the autonomous runner deliberately retains the
+payment inputs. It does not turn later daemon absence into an automatic thaw: an unqueried Monero
+peer may keep and rebroadcast the transaction after those inputs have been reused.
+
+Stop the runner under the one-process operating rule. Inspect the exact terminal payment first:
+
+```bash
+chainjump-solver --config config/solver.toml \
+  recover-terminal-payment 0xSWAP_ID
+```
+
+The command accepts only an `expired` record with reserved inputs, a relay-attempt marker, no
+payment height, and raw bytes whose txid, fee, and input key images match durable state. It validates
+the trusted daemon's current tip and looks up that exact txid. A trusted canonical inclusion records
+the height and clears the now-spent logical reservation without wallet thaw. A trusted mempool
+sighting retains the reservation. If the trusted daemon reports absence, the command requires every
+configured relay to have reached the durable relay marker, answer from within
+`maximum_tip_skew_blocks` of the trusted tip, and report on that same txid; any sighting retains the
+reservation. Unavailability, malformed data, a pre-marker height, or excessive skew fails closed.
+Even unanimous absence returns `absent_reservation_retained` and changes nothing.
+
+After investigating the relay incident, waiting an operator-chosen quarantine period, and accepting
+that configured-daemon absence cannot cover an unqueried peer, the operator may authorize release:
+
+```bash
+chainjump-solver --config config/solver.toml \
+  recover-terminal-payment 0xSWAP_ID \
+  --abandon 0xEXACT_DURABLE_PAYMENT_TXID \
+  --acknowledge-delayed-rebroadcast-risk
+```
+
+Both options are mandatory and the supplied txid must equal the durable payment. In addition to the
+checks above, every exact input key image must currently be unspent at the trusted daemon. The
+command repeats the trusted exact-transaction lookup immediately before release. It then thaws and
+verifies every input and persists the wallet cache before atomically clearing the logical
+reservation. A wallet error retains solver ownership and attempts to restore the freezes; a crash
+after wallet persistence but before state persistence is repaired by normal reservation
+reconciliation on restart.
+
+This command is intentionally operator-authorized and is never scheduled by `run`. Its JSON report
+records the txid, outcome, checked relay count, whether inputs were released, whether delayed
+rebroadcast risk was acknowledged, and whether other state still blocks bidding. Preserve that
+report with the incident record. Payment release is separate from bond-loss acknowledgement: if the
+swap also recorded a bond loss, fix that cause and use `resume-bidding` separately.
 
 ## Resuming bidding after an investigated loss
 

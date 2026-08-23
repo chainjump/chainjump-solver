@@ -141,6 +141,18 @@ Therefore the fresh-proof/measurement gate is open.
   Rehearse a larger payment combining several free outputs and verify all are reserved. Also verify
   multiple proof candidates and different swaps can be polled while only one paid-response ambiguity
   holds the requester nonce gate.
+- Rehearse an interrupted first Monero relay which reaches `expired` without a confirmed payment
+  height. Verify the autonomous runner and every restart retain the exact transaction, freezes, and
+  fresh-bid halt. With the runner stopped, run `recover-terminal-payment` without abandonment:
+  trusted inclusion must record its exact height and clear only the spent-input reservation, while a
+  trusted mempool entry, any relay sighting, unanimous absence, relay outage, or excessive relay-tip
+  skew must retain it. A relay still below the recorded relay marker must also fail closed. Verify
+  `--abandon` alone and the risk acknowledgement alone are rejected, a wrong txid is rejected, and
+  a pooled/included key image prevents thaw. In a no-funds fixture, use
+  the exact txid plus `--acknowledge-delayed-rebroadcast-risk`; confirm the command repeats its
+  trusted lookup, stores wallet thaw before state release, survives interruption between those
+  writes by reapplying the logical freeze, and reports any independent bond-loss halt. Record formal
+  acceptance that an unqueried peer may still rebroadcast the signed transaction after abandonment.
 - Rehearse a lost SP1 submit response and multiple matching history entries. Confirm exact signed
   fixed-nonce bytes are durable before invocation, ambiguity replays only those same bytes, all
   matches remain recoverable, the first locally valid proof settles, no replacement is created while

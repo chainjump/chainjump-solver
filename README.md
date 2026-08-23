@@ -326,8 +326,10 @@ use distinct hostnames—not merely distinct URL paths or API keys on one host.
 `monero.rebroadcast_daemon_urls` contains untrusted propagation-only nodes. During fresh-bid
 preflight, every relay must report a synchronized mainnet height within
 `maximum_tip_skew_blocks` of the trusted daemon; an unavailable or divergent relay blocks new bids
-and produces an error, but no committed recovery phase uses that admission check. Relay responses
-never supply trusted blocks, transactions, hashes, or difficulty.
+and produces an error, but no autonomous committed recovery phase uses that admission check. The
+stopped-service terminal-payment command also queries every relay for one exact txid, but a relay
+observation is only a conservative reason to retain inputs. Relay responses never establish trusted
+confirmation or authorize release and never supply trusted blocks, hashes, or difficulty.
 
 There are no duplicated expected-address settings. The Ethereum signer and SP1 requester addresses
 are derived from their configured private-key files; the official wallet's account-zero primary
@@ -439,7 +441,8 @@ The state schema is strict and atomically replaced. It includes each payment's s
 relay metadata and selected key images. Terminal swap records are removed after any persisted EVM
 nonce is canonically consumed and all input reservations are released; bond-loss evidence remains
 durable separately. A possibly relayed but still unconfirmed payment retains its terminal record
-and freezes, halting new bids rather than risking reuse. A save
+and freezes, halting new bids rather than risking reuse. The autonomous runner never thaws that
+reservation based on transaction absence. A save
 is refused before replacing the last recoverable file if JSON would exceed 16 MiB. The durable EVM
 nonce high-water mark survives terminal-record removal. Each save opens the parent directory before
 renaming, syncs the temporary file, atomically replaces the state path, and retries the parent
@@ -510,16 +513,51 @@ loss before restarting:
 ```
 
 The one-process operating rule requires the autonomous runner to be stopped before this command. It
-preserves all loss evidence and records an acknowledgement timestamp. Every recorded loss must be acknowledged individually; bidding
-remains halted while any loss is unacknowledged, and any later loss halts it again.
+preserves all loss evidence and records an acknowledgement timestamp. Every recorded loss must be
+acknowledged individually; bidding remains halted while any loss is unacknowledged, and any later
+loss halts it again.
+
+An expired swap whose first Monero relay result was ambiguous can retain its exact payment inputs
+indefinitely. With the autonomous runner stopped, inspect that payment using only its swap ID:
+
+```bash
+./target/release/chainjump-solver --config config/solver.toml \
+  recover-terminal-payment 0xSWAP_ID
+```
+
+The command validates the durable signed transaction and cross-checks the trusted daemon. A trusted
+confirmation records the payment height and safely releases the spent-input reservation. A trusted
+mempool entry retains it. When the trusted daemon reports absence, the command queries every
+configured relay; any relay sighting, unavailable/divergent daemon, or unanimous absence retains the
+reservation. Absence is not proof that another peer cannot later rebroadcast the signed transaction.
+
+Only after separate incident investigation may the operator explicitly accept that residual risk
+and release the still-unspent inputs:
+
+```bash
+./target/release/chainjump-solver --config config/solver.toml \
+  recover-terminal-payment 0xSWAP_ID \
+  --abandon 0xEXACT_DURABLE_PAYMENT_TXID \
+  --acknowledge-delayed-rebroadcast-risk
+```
+
+Abandonment requires the exact durable txid, unanimous current absence from the trusted daemon and
+all configured relays, relay responses at or beyond the recorded relay tip and near the trusted tip,
+and every recorded key image to be unspent at the trusted daemon. It rechecks the trusted daemon
+immediately before thaw, then verifies and stores the wallet thaw before clearing the logical
+reservation. This is a manual loss-risk decision, not an
+automated recovery policy: an unqueried peer may still rebroadcast the transaction later. Clearing
+the input reservation does not acknowledge a recorded bond loss; use `resume-bidding` separately
+after its root cause is fixed.
+
 Unreadable/inconsistent state or a worker panic terminates the process for supervisor alerting
 instead of being hidden by an internal restart.
 
 You do not run `prepare-payment`, `relay-payment`, or `settle` yourself during normal operation.
-`resume-bidding` is only for explicit post-incident acknowledgement. Artifact paths are derived
-from the state directory and swap ID; artifact-producing commands do not accept an output path.
-`status`, `preflight`, and the individual phase commands are retained for inspection and controlled
-diagnostics.
+`resume-bidding` and `recover-terminal-payment --abandon` are only for explicit post-incident
+operator decisions. Artifact paths are derived from the state directory and swap ID;
+artifact-producing commands do not accept an output path. `status`, `preflight`, and the individual
+phase commands are retained for inspection and controlled diagnostics.
 
 Award confirmation persists the exact auction-closed block number and hash, waits for configured
 canonical depth, and verifies the live winner against the bid-time intent snapshot. The same anchor

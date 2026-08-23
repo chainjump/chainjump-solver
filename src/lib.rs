@@ -63,13 +63,13 @@ pub const CHAINJUMP_CYCLE_LIMIT: u64 = 8_000_000_000;
 /// Fixed prover-gas ceiling for this guest release.
 pub const CHAINJUMP_PGU_LIMIT: u64 = 10_000_000_000;
 /// Reviewed Chainjump protocol source consumed by this solver.
-pub const CHAINJUMP_PROTOCOL_REVISION: &str = "01220ca5d1312429779bf44a2ea7d16cd21d840e";
+pub const CHAINJUMP_PROTOCOL_REVISION: &str = "322107a501e9ea93942a436eca26fb450fa342e4";
 /// SHA-256 of the reviewed release guest ELF.
 pub const CHAINJUMP_ELF_SHA256: &str =
-    "1003ca12cad72aea5c0b6410de525f9daad75f8ba8c9822aa524a4e9f2d3c5ff";
+    "f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f";
 /// Parent program verification key derived from the reviewed release guest.
 pub const CHAINJUMP_PROGRAM_VKEY: &str =
-    "0x00ec7c95c56976d79bd183eadc35318d7f22eab92a28f7f5333e484958d8d809";
+    "0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f";
 /// SP1 v6.1.0 Groth16 route selector pinned by the settlement contract.
 pub const SP1_GROTH16_SELECTOR: [u8; 4] = [0x43, 0x88, 0xa2, 0x1c];
 /// Ethereum mainnet SP1 verifier gateway pinned by the deployment script.

@@ -408,11 +408,23 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 
 ## Pinned protocol
 
-- `cargo test --workspace --locked`: 30 passed, 0 failed, 1 documented fixture-printer ignored.
+- On 2026-08-23 the solver was repinned to Chainjump revision
+  `322107a501e9ea93942a436eca26fb450fa342e4`. Its shared canonical witness
+  encoder/decoder rejects a complete witness above 100,000,000 bytes before
+  proof upload while retaining no smaller transaction-component cap.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 245
+  solver and SP1-adapter tests passed against that clean sibling revision.
+- `cargo check --locked --workspace --all-targets`, `cargo fmt --all -- --check`,
+  `git diff --check`, and
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- The pinned protocol's `cargo test --workspace --locked`: 34 passed, 0 failed,
+  1 documented fixture-printer ignored.
 - `cargo fmt --all -- --check` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
 - `forge fmt --check`, `forge lint`, and `forge test --force`: 38 passed, 0 failed; the two optional
   read-only Ethereum fork tests skipped because no RPC URL was supplied.
+- Solver-owned `forge fmt --check`, `forge lint`, and `forge test --force`: all
+  7 integration tests passed against the actual pinned sibling contract.
 - Stateful invariants completed 512 runs and 65,536 calls per invariant with zero handler reverts.
 
 ## Dependency audit

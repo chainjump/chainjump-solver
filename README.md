@@ -63,14 +63,17 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 01220ca5d1312429779bf44a2ea7d16cd21d840e
-guest ELF SHA-256:  1003ca12cad72aea5c0b6410de525f9daad75f8ba8c9822aa524a4e9f2d3c5ff
-program vkey:       0x00ec7c95c56976d79bd183eadc35318d7f22eab92a28f7f5333e484958d8d809
+chainjump revision: 322107a501e9ea93942a436eca26fb450fa342e4
+guest ELF SHA-256:  f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f
+program vkey:       0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f
 ```
 
 The sibling layout is deliberate: the solver compiles the predicate's own `Witness` and
 `PublicValues` types instead of maintaining a second wire-format implementation. Do not build a
-release against an uncommitted or different protocol checkout.
+release against an uncommitted or different protocol checkout. The shared canonical encoder and
+decoder enforce the release's inclusive 100,000,000-byte limit on the complete witness, including
+all transaction bytes. Witness construction rejects an oversized encoding, and proof-job reload
+decodes it again before any SP1 stdin upload.
 
 ## Prerequisites
 

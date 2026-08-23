@@ -33,7 +33,7 @@ contract StrictSolverVerifier is ISP1Verifier {
 
 contract SolverBlockchainTest is Test {
     bytes32 internal constant VKEY =
-        0x00ec7c95c56976d79bd183eadc35318d7f22eab92a28f7f5333e484958d8d809;
+        0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f;
     bytes4 internal constant ROUTE = 0x4388a21c;
     address internal constant USER = address(0xA11CE);
     address internal constant SOLVER = address(0xB0B);

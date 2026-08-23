@@ -205,8 +205,11 @@ strings. Three proof-request timeout windows must leave at least 60 seconds insi
 `proof_latency_seconds` for local steps. The example therefore reserves 1,860 seconds for the
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
-the request limits at 6,500,000,000 cycles and 8,000,000,000 PGU in code. Those constants are not a
+the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. Those constants are not a
 substitute for measuring a fresh fulfilled proof for the current ELF.
+New requests always use that pair. Restart recovery may replay and history-match an exact request
+already signed by the preceding release with its former 6,500,000,000-cycle and
+8,000,000,000-PGU pair; it never rewrites that authorization under the new limits.
 
 `policy.minimum_settlement_window_seconds` and `policy.maximum_difficulty_multiplier` are
 operator-selectable admission limits. The minimum window must cover the award/payment/proof path,

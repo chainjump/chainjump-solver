@@ -60,6 +60,8 @@ const AMBIGUOUS_REQUEST_REPLAY_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_SUBMISSION_HISTORY_PAGES: u32 = 100;
 const ARTIFACT_QUICK_RETRY_LIMIT: u32 = 3;
 const ARTIFACT_SLOW_RETRY_SECONDS: u64 = 30;
+const PREVIOUS_RELEASE_CYCLE_LIMIT: u64 = 6_500_000_000;
+const PREVIOUS_RELEASE_PGU_LIMIT: u64 = 8_000_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AmbiguousSubmissionAction {
@@ -891,6 +893,11 @@ async fn invoke_pending_proof_request_once_with_client(
         let encoded = hex::decode(attempt.signed_request.trim_start_matches("0x"))
             .context("decoding durable signed SP1 request bytes")?;
         let signed_request = SignedProofRequest::decode(&encoded)?;
+        let (cycle_limit, gas_limit) = signed_request.execution_limits()?;
+        ensure!(
+            proof_request_limits_are_recoverable(cycle_limit, gas_limit),
+            "durable signed SP1 request uses unsupported release resource limits"
+        );
         let stdin_uri = record
             .proof_stdin_uri
             .as_deref()
@@ -902,8 +909,8 @@ async fn invoke_pending_proof_request_once_with_client(
             B256::from_str(CHAINJUMP_PROGRAM_VKEY).context("parsing approved program vkey")?,
             stdin_uri,
             attempt.deadline,
-            CHAINJUMP_CYCLE_LIMIT,
-            CHAINJUMP_PGU_LIMIT,
+            cycle_limit,
+            gas_limit,
             config.proof.minimum_auction_period_seconds,
             &public_values_hash,
             attempt.base_fee_wei,
@@ -1290,8 +1297,6 @@ fn is_recovery_candidate(
         && request.strategy == FulfillmentStrategy::Auction as i32
         && request.stdin_uri == stdin_uri
         && !request.stdin_private
-        && request.cycle_limit == CHAINJUMP_CYCLE_LIMIT
-        && request.gas_limit == CHAINJUMP_PGU_LIMIT
         && request.min_auction_period == config.proof.minimum_auction_period_seconds
         && request.created_at <= now.saturating_add(PROOF_REQUEST_CLOCK_SKEW_SECONDS)
         && attempts.iter().any(|attempt| {
@@ -1306,9 +1311,15 @@ fn request_matches_attempt(
     request: &NetworkProofRequest,
     attempt: &ProofSubmissionAttempt,
 ) -> bool {
+    let Some((cycle_limit, gas_limit)) = proof_attempt_execution_limits(attempt) else {
+        return false;
+    };
     let base_fee = attempt.base_fee_wei.to_string();
     let maximum_price = attempt.maximum_price_per_pgu_wei.to_string();
-    proof_candidate_timing_is_valid(request.created_at, request.deadline)
+    proof_request_limits_are_recoverable(cycle_limit, gas_limit)
+        && request.cycle_limit == cycle_limit
+        && request.gas_limit == gas_limit
+        && proof_candidate_timing_is_valid(request.created_at, request.deadline)
         && request.created_at
             >= attempt
                 .started_at
@@ -1317,6 +1328,19 @@ fn request_matches_attempt(
         && request.deadline == attempt.deadline
         && request.base_fee.as_deref() == Some(base_fee.as_str())
         && request.max_price_per_pgu.as_deref() == Some(maximum_price.as_str())
+}
+
+fn proof_attempt_execution_limits(attempt: &ProofSubmissionAttempt) -> Option<(u64, u64)> {
+    let encoded = hex::decode(attempt.signed_request.strip_prefix("0x")?).ok()?;
+    SignedProofRequest::decode(&encoded)
+        .ok()?
+        .execution_limits()
+        .ok()
+}
+
+fn proof_request_limits_are_recoverable(cycle_limit: u64, pgu_limit: u64) -> bool {
+    (cycle_limit == CHAINJUMP_CYCLE_LIMIT && pgu_limit == CHAINJUMP_PGU_LIMIT)
+        || (cycle_limit == PREVIOUS_RELEASE_CYCLE_LIMIT && pgu_limit == PREVIOUS_RELEASE_PGU_LIMIT)
 }
 
 fn new_proof_candidate(
@@ -3236,12 +3260,13 @@ mod tests {
 
     use super::{
         AmbiguousSubmissionAction, ArtifactRetry, CandidatePoll, LocalArtifact,
-        MAX_PROOF_ARTIFACT_BYTES, ambiguous_submission_action, apply_candidate_artifact_retry,
+        MAX_PROOF_ARTIFACT_BYTES, PREVIOUS_RELEASE_CYCLE_LIMIT, PREVIOUS_RELEASE_PGU_LIMIT,
+        ambiguous_submission_action, apply_candidate_artifact_retry,
         clear_candidate_artifact_retry, defer_candidate_artifact_retry, ensure_approved_vkey,
         ensure_release_circuit_mode_value, format_prove, format_prove_per_billion_pgu,
         is_recovery_candidate, load_approved_elf, maximum_proof_request_cost, merge_candidate,
-        new_proof_candidate, proof_request_attempt_count, read_local_artifact_bounded,
-        reconcile_pending_submission_after_verified_candidate,
+        new_proof_candidate, proof_request_attempt_count, proof_request_limits_are_recoverable,
+        read_local_artifact_bounded, reconcile_pending_submission_after_verified_candidate,
     };
     use crate::{
         CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_PGU_LIMIT, CHAINJUMP_PROGRAM_VKEY, Config,
@@ -3276,13 +3301,25 @@ mod tests {
             deadline: started_at + config.proof.request_timeout_seconds,
             base_fee_wei: 10,
             maximum_price_per_pgu_wei: config.proof.maximum_price_per_pgu_wei().unwrap(),
-            signed_request: valid_signed_proof_request(STDIN_URI),
+            signed_request: signed_proof_request_with_limits(
+                STDIN_URI,
+                CHAINJUMP_CYCLE_LIMIT,
+                CHAINJUMP_PGU_LIMIT,
+            ),
             status: ProofSubmissionStatus::Ambiguous,
             last_sent_at: Some(started_at),
         }
     }
 
     fn valid_signed_proof_request(stdin_uri: &str) -> String {
+        signed_proof_request_with_limits(stdin_uri, 1, 1)
+    }
+
+    fn signed_proof_request_with_limits(
+        stdin_uri: &str,
+        cycle_limit: u64,
+        gas_limit: u64,
+    ) -> String {
         let request = RequestProofRequest {
             format: MessageFormat::Binary.into(),
             signature: vec![0; 65],
@@ -3294,8 +3331,8 @@ mod tests {
                 strategy: FulfillmentStrategy::Auction.into(),
                 stdin_uri: stdin_uri.into(),
                 deadline: 2,
-                cycle_limit: 1,
-                gas_limit: 1,
+                cycle_limit,
+                gas_limit,
                 min_auction_period: 1,
                 whitelist: vec![vec![0x99; 20]],
                 domain: vec![0; 32],
@@ -3391,6 +3428,66 @@ mod tests {
         assert!(load_approved_elf(std::path::Path::new("Cargo.toml")).is_err());
         assert!(ensure_approved_vkey(CHAINJUMP_PROGRAM_VKEY).is_ok());
         assert!(ensure_approved_vkey(&format!("0x{}", "00".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn request_resource_limits_are_release_pinned_and_upgrade_recoverable() {
+        assert_eq!(CHAINJUMP_CYCLE_LIMIT, 8_000_000_000);
+        assert_eq!(CHAINJUMP_PGU_LIMIT, 10_000_000_000);
+        assert!(proof_request_limits_are_recoverable(
+            CHAINJUMP_CYCLE_LIMIT,
+            CHAINJUMP_PGU_LIMIT
+        ));
+        assert!(proof_request_limits_are_recoverable(
+            PREVIOUS_RELEASE_CYCLE_LIMIT,
+            PREVIOUS_RELEASE_PGU_LIMIT
+        ));
+        assert!(!proof_request_limits_are_recoverable(
+            PREVIOUS_RELEASE_CYCLE_LIMIT,
+            CHAINJUMP_PGU_LIMIT
+        ));
+        assert!(!proof_request_limits_are_recoverable(
+            CHAINJUMP_CYCLE_LIMIT,
+            PREVIOUS_RELEASE_PGU_LIMIT
+        ));
+    }
+
+    #[test]
+    fn requester_history_recovers_the_previous_release_limit_pair() {
+        let config = config();
+        let requester = [0x22; 20];
+        let started_at = 1_800_000_000;
+        let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap();
+        let mut attempt = matching_attempt(&config, started_at);
+        attempt.signed_request = signed_proof_request_with_limits(
+            STDIN_URI,
+            PREVIOUS_RELEASE_CYCLE_LIMIT,
+            PREVIOUS_RELEASE_PGU_LIMIT,
+        );
+        let mut request = matching_request(&config, &requester, &attempt);
+        request.cycle_limit = PREVIOUS_RELEASE_CYCLE_LIMIT;
+        request.gas_limit = PREVIOUS_RELEASE_PGU_LIMIT;
+
+        assert!(is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            STDIN_URI,
+            std::slice::from_ref(&attempt),
+            started_at + 10,
+        ));
+
+        request.gas_limit = CHAINJUMP_PGU_LIMIT;
+        assert!(!is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            STDIN_URI,
+            std::slice::from_ref(&attempt),
+            started_at + 10,
+        ));
     }
 
     #[test]
@@ -3510,6 +3607,28 @@ mod tests {
         ));
 
         request.max_price_per_pgu = Some(attempt.maximum_price_per_pgu_wei.to_string());
+        request.cycle_limit += 1;
+        assert!(!is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            STDIN_URI,
+            std::slice::from_ref(&attempt),
+            started_at,
+        ));
+        request.cycle_limit = CHAINJUMP_CYCLE_LIMIT;
+        request.gas_limit += 1;
+        assert!(!is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            STDIN_URI,
+            std::slice::from_ref(&attempt),
+            started_at,
+        ));
+        request.gas_limit = CHAINJUMP_PGU_LIMIT;
         attempt.status = ProofSubmissionStatus::Prepared;
         assert!(!is_recovery_candidate(
             &config,
@@ -3527,6 +3646,30 @@ mod tests {
         assert_eq!(maximum_proof_request_cost(10, 3, 4, 22).unwrap(), 22);
         assert!(maximum_proof_request_cost(11, 3, 4, 22).is_err());
         assert!(maximum_proof_request_cost(u64::MAX, u64::MAX, u64::MAX, u128::MAX).is_ok());
+
+        let config = config();
+        let maximum_total_cost = config.proof.maximum_total_cost_wei().unwrap();
+        let maximum_price_per_pgu = config.proof.maximum_price_per_pgu_wei().unwrap();
+        let two_prove = 2_000_000_000_000_000_000;
+        assert_eq!(
+            maximum_proof_request_cost(
+                two_prove,
+                maximum_price_per_pgu,
+                CHAINJUMP_PGU_LIMIT,
+                maximum_total_cost,
+            )
+            .unwrap(),
+            maximum_total_cost
+        );
+        assert!(
+            maximum_proof_request_cost(
+                two_prove + 1,
+                maximum_price_per_pgu,
+                CHAINJUMP_PGU_LIMIT,
+                maximum_total_cost,
+            )
+            .is_err()
+        );
     }
 
     #[test]

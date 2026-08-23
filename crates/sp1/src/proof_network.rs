@@ -127,6 +127,15 @@ impl SignedProofRequest {
         ))
     }
 
+    pub(crate) fn execution_limits(&self) -> Result<(u64, u64)> {
+        let body = self
+            .0
+            .body
+            .as_ref()
+            .context("durable signed SP1 request omitted its body")?;
+        Ok((body.cycle_limit, body.gas_limit))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_recovery_binding(
         &self,
@@ -967,6 +976,7 @@ mod tests {
         let encoded = request_with(STDIN_URI).encode_to_vec();
         validate_durable_signed_request(&encoded, STDIN_URI).unwrap();
         let signed = SignedProofRequest::decode(&encoded).unwrap();
+        assert_eq!(signed.execution_limits().unwrap(), (300, 400));
         signed
             .ensure_recovery_binding(
                 7,

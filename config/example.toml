@@ -419,14 +419,14 @@ maximum_market_price_age_seconds = 120
 maximum_price_per_billion_pgu_prove = "1"
 
 # Hard maximum PROVE cost of one request, including the quoted base fee and
-# the fixed 8-billion-PGU limit at the configured price cap. Must be positive;
+# the fixed 10-billion-PGU limit at the configured price cap. Must be positive;
 # a request is refused if its worst-case cost exceeds this value.
-maximum_total_cost_prove = "10"
+maximum_total_cost_prove = "12"
 
 # Extra requester balance that admission leaves above all worst-case proof
 # reservations. It is not allocated to new swaps and must be at least one
 # maximum_total_cost_prove request.
-requester_balance_cushion_prove = "10"
+requester_balance_cushion_prove = "12"
 
 [storage]
 # Atomically replaced durable JSON state. It contains recovery-critical and

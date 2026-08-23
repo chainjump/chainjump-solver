@@ -280,6 +280,18 @@ responses, and the CLI's two-part acknowledgement. The locked all-feature worksp
 binary/integration tests (243 total). Locked all-target/all-feature workspace check and clippy with
 denied warnings, both solver help surfaces, and the real example `check-config` passed.
 
+Later on 2026-08-23, newly signed proof requests raised their fixed release ceilings to
+8,000,000,000 execution cycles and 10,000,000,000 PGU. Recovery continues to replay and
+history-match the exact durable 6,500,000,000-cycle/8,000,000,000-PGU pair signed by the preceding
+release, but rejects crossed or unknown limit pairs. The example's maximum request cost and
+dedicated requester cushion each increased from 10 to 12 PROVE, preserving the prior 2 PROVE of
+base-fee headroom above its 1 PROVE-per-billion-PGU price cap. Regressions pin the new pair, cover
+the previous-pair recovery path and exact history-limit matching, and retain worst-case
+base-fee-plus-PGU cost arithmetic. The locked all-feature workspace matrix passed 207 core library
+tests, two core integration tests, 31 SP1 library tests, and five SP1 binary/integration tests (245
+total). Locked all-target/all-feature workspace check and clippy with denied warnings, formatting,
+`git diff --check`, both solver help surfaces, and the real example `check-config` passed.
+
 The regression tests added across the recent fixes now provide executed offline coverage for:
 
 - fresh-intent `N + 1` anchoring, changed creation hashes, complete live-snapshot changes, manual

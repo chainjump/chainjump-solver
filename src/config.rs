@@ -1449,7 +1449,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
-        config.proof.requester_balance_cushion_prove = "9.999999999999999999".to_owned();
+        config.proof.requester_balance_cushion_prove = "11.999999999999999999".to_owned();
         assert!(config.validate().is_err());
     }
 
@@ -1539,11 +1539,11 @@ mod tests {
         );
         assert_eq!(
             config.proof.maximum_total_cost_wei().unwrap(),
-            10_000_000_000_000_000_000
+            12_000_000_000_000_000_000
         );
         assert_eq!(
             config.proof.requester_balance_cushion_wei().unwrap(),
-            10_000_000_000_000_000_000
+            12_000_000_000_000_000_000
         );
 
         assert_eq!(parse_eth_amount("0.000000000000000001", "test").unwrap(), 1);
@@ -1608,12 +1608,12 @@ mod tests {
                 "maximum_price_per_billion_pgu_prove = 1",
             ),
             (
-                "maximum_total_cost_prove = \"10\"",
-                "maximum_total_cost_prove = 10",
+                "maximum_total_cost_prove = \"12\"",
+                "maximum_total_cost_prove = 12",
             ),
             (
-                "requester_balance_cushion_prove = \"10\"",
-                "requester_balance_cushion_prove = 10",
+                "requester_balance_cushion_prove = \"12\"",
+                "requester_balance_cushion_prove = 12",
             ),
         ] {
             let unquoted = example.replacen(quoted, numeric, 1);

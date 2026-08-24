@@ -454,9 +454,9 @@ impl MoneroDaemon {
     }
 
     /// Observe one exact transaction without treating a well-formed `missed_tx`
-    /// response as an RPC failure. This is used only for stopped-service
-    /// terminal-payment recovery, where absence must remain distinguishable
-    /// from an unavailable or malformed daemon response.
+    /// response as an RPC failure. Autonomous payment confirmation and
+    /// stopped-service terminal recovery both need to distinguish absence from
+    /// an unavailable or malformed daemon response.
     pub(crate) async fn transaction_observation(
         &self,
         hash: &str,

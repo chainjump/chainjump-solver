@@ -194,13 +194,14 @@ daemon_url = "https://monero-trusted.example.invalid"
 # heights provide admission-only sanity signals; they never provide trusted
 # chain data. The solver records the trusted tip before the initial wallet relay
 # attempt. If the payment is still unconfirmed after that tip advances by two
-# blocks, it sends the same stored raw transaction to every URL below and
-# requires at least one clear acceptance. URLs must use HTTPS and all daemon
-# hosts, including daemon_url, must be distinct. Use independently hosted nodes
-# rather than different DNS aliases for one service. The stopped-service
-# recover-terminal-payment command also queries every URL for one exact txid;
-# any sighting prevents manual thaw, while absence never supplies trusted
-# confirmation or automatically releases inputs.
+# blocks, it restores the exact stored transaction to daemon_url when absent,
+# then sends it to every URL below. One clear remote acceptance durably
+# completes this fallback but never establishes trusted presence or inclusion.
+# URLs must use HTTPS and all daemon hosts, including daemon_url, must be
+# distinct. Use independently hosted nodes rather than different DNS aliases
+# for one service. The stopped-service recover-terminal-payment command also
+# queries every URL for one exact txid; any sighting prevents manual thaw, while
+# absence never supplies trusted confirmation or automatically releases inputs.
 rebroadcast_daemon_urls = [
   "https://monero-relay-a.example.invalid",
   "https://monero-relay-b.example.invalid",

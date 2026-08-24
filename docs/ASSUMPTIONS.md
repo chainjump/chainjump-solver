@@ -31,7 +31,7 @@ recover safely from a process or machine being killed at any instruction or RPC-
 | The configured Succinct RPC is trusted for canonical requester history, nonce/status data, quotes, and the auction authorization parameters it returns, including the domain, auctioneer, executor, verifier, and treasury. It does not provide an assumed linearizable fence between `GetNonce` and an earlier failed `RequestProof`. Its server-assigned proof-request `created_at` timestamp is never more than 15 seconds behind the synchronized solver host clock. Production always uses release circuit mode. | Authorization fields, resource identifiers, and signed requests receive strict shape and size checks but need no independent source or deployment-local pin. An unchanged nonce never proves non-submission; exact signed bytes and ambiguous-attempt tombstones provide recovery instead. Requester-history recovery uses the bounded clock skew to find and associate an accepted request whose direct response was lost. Downloaded proof bytes and public values are bounded and verified locally before settlement; startup rejects `SP1_CIRCUIT_MODE=dev`. |
 | Every address in `[proof].prover_whitelist` is operator-reviewed and trusted not to submit maliciously chosen proof representations. At least one listed prover remains available for each admitted request. | Every newly signed request carries the exact nonempty whitelist, while already-persisted attempts retain their original signed list for safe recovery. Network proof decoding matches the pinned SDK for bounded trailing bincode data and numerically equivalent decimal public inputs. Size, SP1 version, Groth16 route, exact public values, vkey, and cryptographic verification checks remain independent of this trust assumption. |
 | The Monero wallet is an authenticated local official `monero-wallet-rpc` for account zero and is used only by this solver for outgoing payments. Its freeze flags and account-zero outputs are not changed manually. An included solver payment remains included. | Wallet RPC chooses inputs, change, and source addresses. The solver uses official key-image `freeze`/`thaw` calls as its pre-bid allocation primitive, independently checks those key images against the signed transaction, and treats its durable reservation set as authoritative when reconciling wallet freezes. It calls wallet `store` before forgetting released unspent inputs; a confirmed-spent input is released immediately because its freeze flag cannot reserve usable funds. There is no source-subaddress policy, incoming-payment workflow, wallet sharing, or separate UTXO database. |
-| One fully synchronized Monero daemon is trusted for canonical chain, block, transaction, and difficulty data. | There is no Monero quorum or fork voting. Remote relay daemons provide admission-time height sanity signals, propagation of an already-signed transaction, and conservative txid-sighting vetoes during manual terminal recovery. A relay may deny new bidding or prevent a thaw, but cannot establish confirmation or authorize release. |
+| One fully synchronized Monero daemon is trusted for canonical chain, block, transaction, and difficulty data. | There is no Monero quorum or fork voting. Remote relay daemons provide admission-time height sanity signals, propagation of an already-signed transaction, and conservative txid-sighting vetoes during manual terminal recovery. A clear `send_raw_transaction` acceptance is trusted only as completion of the one required remote propagation attempt. A relay may deny new bidding or prevent a thaw, but cannot establish transaction presence, confirmation, or authority to release inputs. |
 | The pinned protocol code, deployed contract, guest artifact, verifier route, and recorded deployment constants are correct for this release. | The solver binds and checks their identities but does not implement a second protocol, contract-version negotiation, or a generic plugin layer. |
 | The host clock is synchronized, persistent storage has monitored free space, and ETH/XMR/PROVE balances are maintained by the operator. | The solver may fail closed and alert instead of implementing clock consensus, automatic storage provisioning, treasury management, or fleet orchestration. |
 | Sending the stalled raw Monero transaction to every configured relay and making the complete witness available as public Succinct stdin are accepted privacy tradeoffs. Only the configured prover whitelist may bid, and the assigned prover may submit the permissionless settlement itself. | Witness confidentiality and prover eligibility are solver policies, not properties enforced by the Chainjump protocol or settlement contract. The whitelist does not make public stdin confidential. A canonical external settlement is terminal because payout remains bound to the recorded winner; its proof-bearing txid is kept separate from the solver's prepared payment, whose unrelayed inputs are thawed or whose may-have-relayed transaction is independently propagated and confirmed. There is no relay anonymity layer, rotating privacy policy, or local proof cluster abstraction. |
@@ -58,6 +58,11 @@ privacy guarantee above even though their read results remain fallible. Succinct
 metadata has the explicit trust grant above, but every proof and its public values remain untrusted
 and are verified locally. Failure of a dependency must not cancel an already committed swap merely
 because that dependency is temporarily unavailable.
+
+A configured Monero relay's clear `send_raw_transaction` acceptance is the scoped exception to
+untrusted relay responses: it is accepted as truthful completion of the one-time propagation
+attempt. It is never evidence that the exact txid remains observable, is included, or is safe to
+release.
 
 The following are requirements, not assumptions that may be simplified away:
 
@@ -110,8 +115,9 @@ by the accepted risk.
 ## Assumptions we explicitly do not make
 
 The design must not assume only one active swap, graceful shutdown, zero-latency transaction
-inclusion, truthful relay daemons, unlimited disk or balances, that a short restart erases ambiguity
-around an external call, or that absence from every configured Monero daemon proves a signed
-transaction cannot later propagate. The adopted aggregate provider, inclusion, shared-stage, and
-SP1 timing bounds are deployment liveness assumptions only; remote contents remain untrusted and
-are cross-checked or verified locally.
+inclusion, truthful relay chain or transaction observations beyond the scoped send acknowledgement,
+unlimited disk or balances, that a short restart erases ambiguity around an external call, or that
+absence from every configured Monero daemon proves a signed transaction cannot later propagate.
+The adopted aggregate provider, inclusion, shared-stage, and SP1 timing bounds are deployment
+liveness assumptions only; remote contents remain untrusted and are cross-checked or verified
+locally.

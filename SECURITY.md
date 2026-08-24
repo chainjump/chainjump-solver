@@ -253,10 +253,15 @@ verification is still required. The witness contains the payment transaction rep
 proof tuple, block paths/blobs, and RandomX key; it does not contain the Monero transaction secret
 key. Settlement publishes the txid and links the EVM swap to the Monero payment.
 
-The raw payment transaction is sent to every configured propagation-only Monero node if it remains
-unconfirmed for two trusted-daemon blocks. Those nodes learn the same transaction already sent to
-the wallet's daemon. Apart from their admission-only height signals, they never supply trusted tip,
-block, difficulty, or transaction data.
+Each confirmation poll observes the exact payment txid through the trusted daemon before wallet
+proof verification. A well-formed missing observation bypasses wallet proof verification, whose
+official implementation otherwise reports an RPC error when its daemon cannot find the
+transaction. If the payment remains unconfirmed for two trusted-daemon blocks and that exact lookup
+is absent, the same immutable raw transaction is first resubmitted directly to the trusted daemon
+and is then sent to every configured propagation-only Monero node. Those nodes learn the same
+transaction already sent to the wallet's daemon. One clear remote send acknowledgement completes
+the one-time propagation fallback, but remote responses never supply trusted tip, block,
+difficulty, transaction-presence, or inclusion data.
 
 Payment relay begins as soon as the auction-closed EVM award reaches configured finality. The minimum
 payment-time reserve nevertheless budgets three later Monero blocks: two to reach the fallback

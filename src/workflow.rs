@@ -38,8 +38,8 @@ use crate::{
     pricing::FiatQuote,
     proof::ProofService,
     rpc::{
-        DaemonTransaction, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, RpcCredentials,
-        TransferRequest,
+        CheckedTransactionProof, DaemonTransaction, KeyImageSpentStatus, MoneroDaemon,
+        MoneroWallet, RpcCredentials, TransferRequest,
     },
     state::{
         BondLoss, ExternalSettlementEvidence, PaymentPhase, SharedStage, StateSession, StateStore,
@@ -1906,74 +1906,109 @@ pub async fn confirm_payment(
     let address = std::str::from_utf8(&live.recipient_address)?;
     let message = payment_proof_message(swap_id);
     let payment_height = loop {
-        let checked = wallet
-            .check_transaction_proof(&txid_owned, address, &message, proof)
-            .await?;
-        tracing::debug!(
-            event = "payment_inclusion_poll_completed",
-            swap_id = key,
-            payment.txid = txid_owned,
-            payment.received_atomic = checked.received,
-            payment.in_pool = checked.in_pool,
-            payment.confirmations = checked.confirmations,
-            elapsed_ms = started.elapsed().as_millis(),
-            "checked exact durable Monero payment proof"
-        );
-        ensure!(
-            checked.received == live.best_xmr_amount,
-            "payment proof authenticates an amount different from the award"
-        );
-        if checked.confirmations >= 1 && !checked.in_pool {
-            let daemon_tx = daemon
-                .transactions(std::slice::from_ref(&txid_owned), true)
-                .await?
-                .into_iter()
-                .next()
-                .context("daemon omitted payment transaction")?;
+        let trusted_transaction = daemon.transaction_observation(&txid_owned, true).await?;
+        if let Some(transaction) = trusted_transaction.as_ref() {
             ensure!(
-                daemon_tx.tx_hash.is_empty() || daemon_tx.tx_hash.eq_ignore_ascii_case(&txid_owned),
-                "daemon returned the wrong payment transaction"
+                !transaction.double_spend_seen,
+                "trusted Monero daemon marks the payment double-spent"
             );
-            ensure!(!daemon_tx.in_pool, "daemon still reports payment in pool");
-            ensure!(
-                !daemon_tx.double_spend_seen,
-                "daemon marks payment double-spent"
-            );
-            ensure!(
-                daemon_tx.block_height != 0,
-                "daemon reports an included payment with zero height"
-            );
-            tracing::info!(
-                event = "payment_inclusion_observed",
+        } else {
+            tracing::warn!(
+                event = "payment_transaction_absent",
                 swap_id = key,
                 payment.txid = txid_owned,
-                payment.height = daemon_tx.block_height,
-                payment.wallet_confirmations = checked.confirmations,
-                "wallet proof and trusted daemon agree on included payment"
+                elapsed_ms = started.elapsed().as_millis(),
+                "trusted Monero daemon does not currently report the durable payment"
             );
-            break daemon_tx.block_height;
         }
-        let clock = contract.latest_clock().await?;
-        ensure_before_settlement_deadline(
-            live.deadline_timestamp,
-            clock.timestamp,
-            "rebroadcast or wait for Monero payment inclusion",
-        )?;
-        maybe_rebroadcast_payment(
-            config,
-            state,
-            contract,
-            live.deadline_timestamp,
-            daemon,
-            rebroadcast_daemons,
-            PaymentRebroadcast {
-                state_key: &key,
-                txid: &txid_owned,
-                tx_blob: &tx_blob,
-                relay_tip,
-            },
+
+        let trusted_included = trusted_transaction
+            .as_ref()
+            .is_some_and(|transaction| !transaction.in_pool && transaction.block_height != 0);
+        if !trusted_included {
+            let clock = contract.latest_clock().await?;
+            ensure_before_settlement_deadline(
+                live.deadline_timestamp,
+                clock.timestamp,
+                "rebroadcast or wait for Monero payment inclusion",
+            )?;
+            // Recovery must run before wallet proof verification. Official
+            // monero-wallet-rpc returns an RPC error when its daemon omits the
+            // requested transaction, so proof-first ordering would make this
+            // exact-byte fallback unreachable when it is needed most.
+            maybe_rebroadcast_payment(
+                config,
+                state,
+                contract,
+                live.deadline_timestamp,
+                daemon,
+                rebroadcast_daemons,
+                PaymentRebroadcast {
+                    state_key: &key,
+                    txid: &txid_owned,
+                    tx_blob: &tx_blob,
+                    relay_tip,
+                },
+            )
+            .await?;
+        }
+
+        if let Some(checked) = check_observed_payment_proof(
+            wallet,
+            trusted_transaction.as_ref(),
+            &txid_owned,
+            address,
+            &message,
+            proof,
         )
-        .await?;
+        .await?
+        {
+            tracing::debug!(
+                event = "payment_inclusion_poll_completed",
+                swap_id = key,
+                payment.txid = txid_owned,
+                payment.received_atomic = checked.received,
+                payment.in_pool = checked.in_pool,
+                payment.confirmations = checked.confirmations,
+                elapsed_ms = started.elapsed().as_millis(),
+                "checked exact durable Monero payment proof"
+            );
+            ensure!(
+                checked.received == live.best_xmr_amount,
+                "payment proof authenticates an amount different from the award"
+            );
+            if checked.confirmations >= 1 && !checked.in_pool {
+                let daemon_tx = daemon
+                    .transactions(std::slice::from_ref(&txid_owned), true)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .context("daemon omitted payment transaction")?;
+                ensure!(
+                    daemon_tx.tx_hash.is_empty()
+                        || daemon_tx.tx_hash.eq_ignore_ascii_case(&txid_owned),
+                    "daemon returned the wrong payment transaction"
+                );
+                ensure!(!daemon_tx.in_pool, "daemon still reports payment in pool");
+                ensure!(
+                    !daemon_tx.double_spend_seen,
+                    "daemon marks payment double-spent"
+                );
+                ensure!(
+                    daemon_tx.block_height != 0,
+                    "daemon reports an included payment with zero height"
+                );
+                tracing::info!(
+                    event = "payment_inclusion_observed",
+                    swap_id = key,
+                    payment.txid = txid_owned,
+                    payment.height = daemon_tx.block_height,
+                    payment.wallet_confirmations = checked.confirmations,
+                    "wallet proof and trusted daemon agree on included payment"
+                );
+                break daemon_tx.block_height;
+            }
+        }
         let clock = contract.latest_clock().await?;
         ensure_before_settlement_deadline(
             live.deadline_timestamp,
@@ -2991,6 +3026,23 @@ const fn next_local_evm_nonce(state: &crate::state::SolverState) -> Option<u64> 
     state.next_evm_nonce()
 }
 
+async fn check_observed_payment_proof(
+    wallet: &MoneroWallet,
+    trusted_transaction: Option<&DaemonTransaction>,
+    txid: &str,
+    address: &str,
+    message: &str,
+    proof: &str,
+) -> Result<Option<CheckedTransactionProof>> {
+    if trusted_transaction.is_none() {
+        return Ok(None);
+    }
+    wallet
+        .check_transaction_proof(txid, address, message, proof)
+        .await
+        .map(Some)
+}
+
 async fn maybe_rebroadcast_payment(
     config: &Config,
     state: &StateStore,
@@ -3027,17 +3079,18 @@ async fn maybe_rebroadcast_payment(
     }
 
     // Avoid propagating an already-included transaction when wallet refresh is
-    // merely behind the trusted daemon.
-    if let Ok(transactions) = trusted_daemon
-        .transactions(&[payment.txid.to_owned()], true)
-        .await
-        && let Some(transaction) = transactions.into_iter().next()
-    {
+    // merely behind the trusted daemon. A well-formed absence is a recovery
+    // condition rather than an RPC failure: restore the exact immutable bytes
+    // to the trusted daemon before offering them to every remote relay.
+    let trusted_transaction = trusted_daemon
+        .transaction_observation(payment.txid, true)
+        .await?;
+    if let Some(transaction) = trusted_transaction.as_ref() {
         ensure!(
             !transaction.double_spend_seen,
             "trusted Monero daemon marks the stalled payment double-spent"
         );
-        if transaction.block_height != 0 && !transaction.in_pool {
+        if !transaction.in_pool && transaction.block_height != 0 {
             tracing::debug!(
                 event = "payment_rebroadcast_skipped",
                 payment.txid = payment.txid,
@@ -3046,6 +3099,31 @@ async fn maybe_rebroadcast_payment(
                 "skipped remote propagation because trusted daemon already reports inclusion"
             );
             return Ok(());
+        }
+    } else {
+        let clock = contract.latest_clock().await?;
+        ensure_before_settlement_deadline(
+            settlement_deadline,
+            clock.timestamp,
+            "rebroadcast the Monero payment to the trusted daemon",
+        )?;
+        match trusted_daemon.send_raw_transaction(payment.tx_blob).await {
+            Ok(()) => {
+                tracing::info!(
+                    event = "payment_trusted_daemon_rebroadcast_accepted",
+                    payment.txid = payment.txid,
+                    "trusted Monero daemon accepted the exact stored transaction"
+                );
+            }
+            Err(error) => {
+                let error_chain = crate::logging::render_error(&error);
+                tracing::warn!(
+                    event = "payment_trusted_daemon_rebroadcast_failed",
+                    payment.txid = payment.txid,
+                    error = error_chain,
+                    "trusted Monero daemon rejected or failed the exact stored transaction; continuing remote propagation"
+                );
+            }
         }
     }
 
@@ -3368,10 +3446,11 @@ mod tests {
 
     use super::{
         BidCapacity, TerminalPaymentRecoveryOutcome, apply_verified_payment_inclusion,
-        discard_uncommitted_payment_reservation_with_wallet, durable_confirmed_payment_height,
-        ensure_before_settlement_deadline, ensure_fresh_bid_has_creation_anchor,
-        ensure_non_monero_capacity, ensure_payment_deadline_reserve, ensure_payment_relay_deadline,
-        parse_bytes32, payment_rebroadcast_due, read_hex_file,
+        check_observed_payment_proof, discard_uncommitted_payment_reservation_with_wallet,
+        durable_confirmed_payment_height, ensure_before_settlement_deadline,
+        ensure_fresh_bid_has_creation_anchor, ensure_non_monero_capacity,
+        ensure_payment_deadline_reserve, ensure_payment_relay_deadline, parse_bytes32,
+        payment_rebroadcast_due, read_hex_file,
         reconcile_alternate_settlement_payment_with_clients,
         reconcile_wallet_payment_reservations_locked, recover_terminal_payment_with_clients,
         relay_alternate_settlement_payment, resume_bidding,
@@ -4202,6 +4281,58 @@ mod tests {
         assert!(payment_rebroadcast_due(100, 102).unwrap());
         assert!(payment_rebroadcast_due(100, 103).unwrap());
         assert!(payment_rebroadcast_due(u64::MAX, u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn absent_trusted_payment_skips_wallet_proof_verification() {
+        let wallet = MoneroWallet::new("http://127.0.0.1:1".parse().unwrap(), None).unwrap();
+        let checked = check_observed_payment_proof(
+            &wallet,
+            None,
+            &"33".repeat(32),
+            &"A".repeat(95),
+            "chainjump:payment:00",
+            &out_proof(),
+        )
+        .await
+        .unwrap();
+        assert!(checked.is_none());
+    }
+
+    #[tokio::test]
+    async fn observed_trusted_payment_uses_wallet_proof_verification() {
+        let transaction: crate::rpc::DaemonTransaction = serde_json::from_value(json!({
+            "tx_hash": "33".repeat(32),
+            "in_pool": true,
+            "double_spend_seen": false,
+        }))
+        .unwrap();
+        let (url, server) = serve_wallet_rpc(vec![wallet_result(
+            "check_tx_proof",
+            None,
+            json!({
+                "good": true,
+                "received": 42,
+                "in_pool": true,
+                "confirmations": 0,
+            }),
+        )]);
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let checked = check_observed_payment_proof(
+            &wallet,
+            Some(&transaction),
+            &"33".repeat(32),
+            &"A".repeat(95),
+            "chainjump:payment:00",
+            &out_proof(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(checked.received, 42);
+        assert!(checked.in_pool);
+        assert_eq!(checked.confirmations, 0);
+        server.join().unwrap();
     }
 
     #[tokio::test]

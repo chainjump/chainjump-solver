@@ -585,14 +585,19 @@ either pre-bid phase thaws the recorded key images, deletes the uncommitted reco
 intent to fresh pricing and preflight. Once `bid_broadcast` is durable, recovery never replaces its
 bound Monero transaction.
 
-If a relayed payment is still not included after two trusted-daemon Monero blocks, the solver sends
-the same stored raw bytes to every configured `rebroadcast_daemon_urls` endpoint. At least one must
-clearly accept them. A lost response is retried safely because the bytes cannot change; no new
-transaction is constructed. Admission and relay timing reserve the two-block detection delay plus
-one further inclusion block before proof and EVM reserves. These three blocks are deadline budget
-for a stalled payment, not a pre-payment delay. The freshest healthy EVM timestamp is checked
-before rebroadcast processing and again immediately before every remote relay call. Once the immutable
-settlement deadline is reached, the solver sends the stalled payment to no additional Monero daemon.
+Every confirmation poll observes the exact txid through the trusted daemon before asking the wallet
+to verify its proof. A well-formed `missed_tx` response is an ordinary absent observation, not a
+wallet-proof failure. If the payment is still not included after two trusted-daemon Monero blocks,
+the solver offers the same stored raw bytes directly to the trusted daemon when that observation is
+absent, then sends them to every configured `rebroadcast_daemon_urls` endpoint. At least one remote
+must clearly accept them. That acceptance durably completes the one-time fallback, but it never
+establishes trusted transaction presence or inclusion. A lost response is retried safely because
+the bytes cannot change; no new transaction is constructed. Admission and relay timing reserve the
+two-block detection delay plus one further inclusion block before proof and EVM reserves. These
+three blocks are deadline budget for a stalled payment, not a pre-payment delay. The freshest
+healthy EVM timestamp is checked before the direct trusted-daemon send and again immediately before
+every remote relay call. Once the immutable settlement deadline is reached, the solver sends the
+stalled payment to no additional Monero daemon.
 
 Proof recovery is automatic too. Stdin is uploaded before the paid boundary, then every attempt
 durably records its exact signed `RequestProof` bytes, fixed requester nonce, start, deadline, base

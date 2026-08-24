@@ -392,23 +392,27 @@ cache.
 
 ## Stalled payment propagation
 
-The relay step records the trusted Monero tip before its first wallet relay attempt. While the runner
-waits for confirmation, it rechecks that daemon. At the first poll where the transaction is still
-not included and the trusted tip is at least two blocks beyond that
-recorded tip, the solver:
+The relay step records the trusted Monero tip before its first wallet relay attempt. Every
+confirmation poll observes the exact txid through that trusted daemon before invoking wallet proof
+verification. A well-formed missing observation skips the wallet call and remains eligible for
+recovery. At the first poll where the transaction is still not included and the trusted tip is at
+least two blocks beyond that recorded tip, the solver:
 
-1. checks the trusted daemon once more for inclusion;
-2. sends the stored `tx_blob` to every URL in `monero.rebroadcast_daemon_urls` using the official
-   `send_raw_transaction` endpoint, but only after checking the freshest healthy EVM timestamp
-   immediately before each individual relay call; and
-3. requires at least one clear acceptance before recording the first accepting URL and trusted tip.
+1. checks the trusted daemon once more for the exact transaction;
+2. if it is absent, checks the freshest healthy EVM timestamp and sends the stored `tx_blob`
+   directly to that trusted daemon with the official `send_raw_transaction` endpoint;
+3. sends the same bytes to every URL in `monero.rebroadcast_daemon_urls`, checking the freshest
+   healthy EVM timestamp immediately before each individual relay call; and
+4. requires at least one clear remote acceptance before recording the first accepting URL and
+   trusted tip.
 
 The confirmation loop also checks the immutable settlement deadline before entering this recovery
-path. Reaching the deadline fails closed without propagating the stalled transaction to any
-additional daemon.
+path. Reaching the deadline fails closed without propagating the stalled transaction to the trusted
+daemon or any additional remote daemon.
 
-It never constructs, signs, fee-bumps, or sends a different transaction. Once acceptance is durably
-recorded, the attempt is not repeated; a crash or lost response before that record may resend the
+It never constructs, signs, fee-bumps, or sends a different transaction. One configured remote's
+clear acceptance durably completes the fallback even though that remote is never trusted for chain
+data. The attempt is then not repeated; a crash or lost response before that record may resend the
 same immutable bytes safely.
 These propagation-only nodes report heights during new-bid admission, but never supply trusted
 blocks, transaction contents, hashes, or difficulty. Their health is not checked by autonomous

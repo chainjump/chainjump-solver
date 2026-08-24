@@ -1,6 +1,6 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-23 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-24 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
@@ -292,6 +292,20 @@ tests, two core integration tests, 31 SP1 library tests, and five SP1 binary/int
 total). Locked all-target/all-feature workspace check and clippy with denied warnings, formatting,
 `git diff --check`, both solver help surfaces, and the real example `check-config` passed.
 
+On 2026-08-24, autonomous payment confirmation began observing the exact txid through the trusted
+Monero daemon before wallet proof verification. A well-formed `missed_tx` response now skips the
+wallet call that would otherwise fail, allowing the two-block fallback to run. Once due, an absent
+transaction's exact stored bytes are sent directly to the trusted daemon before the existing
+all-remote fanout. One clear configured-remote acceptance remains the durable completion of that
+fallback by operating policy; it is not used as evidence of transaction presence or inclusion and
+requires no state-schema change. Focused regressions cover absent-observation proof gating and the
+observed-transaction wallet-proof path; existing daemon fixtures cover exact missing observations
+and exact raw-transaction submission. The locked all-feature/all-target workspace matrix passed 209
+core library tests, two core integration tests, 31 SP1 library tests, and five SP1
+binary/integration tests (247 total). Locked all-feature/all-target workspace check and clippy with
+denied warnings, formatting, `git diff --check`, both solver help surfaces, and the real example
+`check-config` passed.
+
 The regression tests added across the recent fixes now provide executed offline coverage for:
 
 - fresh-intent `N + 1` anchoring, changed creation hashes, complete live-snapshot changes, manual
@@ -316,7 +330,8 @@ The regression tests added across the recent fixes now provide executed offline 
   restart recovery-hold classification, active terminal tombstone workers, strict new-work provider
   skew, freshest common-chain recovery beyond that skew, only-reachable attested-provider startup,
   visible-fork rejection, post-bid phase routing and full broadcast fanout, remote-relay height
-  admission boundaries, the exact two-block Monero rebroadcast threshold,
+  admission boundaries, the exact two-block Monero rebroadcast threshold, absence-aware wallet
+  proof gating and direct trusted-daemon restoration,
   permissionless settlement before proof download/signing and after local signing, distinct local
   and external origins, consumed local nonce retention, alternate-txid terminal adoption, restart
   persistence, independent local-payment reservation cleanup, fresh-exposure liveness, and canonical

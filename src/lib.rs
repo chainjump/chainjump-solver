@@ -63,7 +63,7 @@ pub const CHAINJUMP_CYCLE_LIMIT: u64 = 8_000_000_000;
 /// Fixed prover-gas ceiling for this guest release.
 pub const CHAINJUMP_PGU_LIMIT: u64 = 10_000_000_000;
 /// Reviewed Chainjump protocol source consumed by this solver.
-pub const CHAINJUMP_PROTOCOL_REVISION: &str = "322107a501e9ea93942a436eca26fb450fa342e4";
+pub const CHAINJUMP_PROTOCOL_REVISION: &str = "05e0f01d7b5e517fab3e0f6ed677334fbd01846b";
 /// SHA-256 of the reviewed release guest ELF.
 pub const CHAINJUMP_ELF_SHA256: &str =
     "f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f";

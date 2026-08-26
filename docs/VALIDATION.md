@@ -423,11 +423,11 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 
 ## Pinned protocol
 
-- On 2026-08-23 the solver was repinned to Chainjump revision
-  `322107a501e9ea93942a436eca26fb450fa342e4`. Its shared canonical witness
+- On 2026-08-26 the solver was repinned to Chainjump revision
+  `05e0f01d7b5e517fab3e0f6ed677334fbd01846b`. Its shared canonical witness
   encoder/decoder rejects a complete witness above 100,000,000 bytes before
   proof upload while retaining no smaller transaction-component cap.
-- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 245
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 247
   solver and SP1-adapter tests passed against that clean sibling revision.
 - `cargo check --locked --workspace --all-targets`, `cargo fmt --all -- --check`,
   `git diff --check`, and

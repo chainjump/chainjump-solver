@@ -98,8 +98,9 @@ decodes it again before any SP1 stdin upload.
 - authenticated or otherwise access-controlled RPC services; every non-loopback Ethereum, Monero
   daemon, and prover endpoint must use HTTPS.
 
-Monero wallet RPC supports the `get_address`, `get_height`, `transfer`, `freeze`, `thaw`, `frozen`,
-`incoming_transfers`, `store`, `relay_tx`, `check_tx_proof`, and `validate_address` calls used here. The daemon must support `get_block`,
+Monero wallet RPC supports the `get_address`, `get_height`, `transfer`, `sweep_single`, `freeze`,
+`thaw`, `frozen`, `incoming_transfers`, `store`, `relay_tx`, `check_tx_proof`, and
+`validate_address` calls used here. The daemon must support `get_block`,
 `get_block_header_by_height`, `get_info`, `get_transactions`, and `send_raw_transaction`. The solver requests
 `prune=true, split=true` for the payment representation and `false, false` for the complete miner
 transaction. See the
@@ -214,7 +215,10 @@ complete, healthy window; won swaps continue independently of market-data health
 
 `maximum_bond_eth` and `maximum_xmr` are independent loss-exposure caps. The example XMR cap is
 `maximum_xmr = "5"`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
-strings. Three proof-request timeout windows must leave at least 60 seconds inside
+strings. The fee reserve also caps one output-maintenance transaction. The example
+`monero.output_target_count = 100` selects the desired account-zero output inventory; it does not
+change `maximum_xmr` or assert that the wallet can fill every concurrent slot. Three proof-request
+timeout windows must leave at least 60 seconds inside
 `proof_latency_seconds` for local steps. The example therefore reserves 1,860 seconds for the
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
@@ -272,6 +276,27 @@ mature outputs. This is not a fixed one-output-per-swap partition: a larger paym
 several free outputs, and that exact set is then unavailable to other bids.
 `get_balance(strict = false)` remains an additional current-spendability check which excludes a
 height-zero pool spend, but it is not treated as a pre-bid reservation mechanism.
+
+The runner separately maintains account-zero fragmentation. On each Monero poll, it counts every
+confirmed, unspent output returned by `incoming_transfers(available)`, including locked and frozen
+outputs. If the count is below `output_target_count` and no earlier maintenance transaction is
+unresolved, it selects the largest unlocked, unfrozen output and asks the official wallet to
+`sweep_single` that exact key image back to the primary address as 16 outputs. The signed
+`do_not_relay` transaction must consume exactly that one source, contain exactly 16 outputs, match
+the returned txid and fee, and stay within `fee_reserve_xmr`; it is journaled and its source is
+frozen before relay. Only this selected source is unavailable to payments.
+
+One successful split adds 15 outputs, so the configured target is a floor and, absent unrelated
+inventory changes, maintenance may overshoot it by at most 14 (for example, 49 → 64 → 79 → 94 →
+109). Only one rebalance transaction is unresolved at a time. Its record is cleared after
+inclusion plus one canonical successor, not
+after the new outputs mature. Those locked outputs already count toward the target, and another
+mature output may be split on a later poll while they finish their ten-block wallet lock. Payment
+preparation and committed relays outrank maintenance at the shared wallet gate; all other unlocked
+outputs remain usable by fresh bids throughout. No eligible source, an output too small for 16
+positive outputs plus fee, or a maintenance RPC failure merely defers maintenance and does not
+disable bidding. This fragmentation policy improves parallel spendability but cannot create XMR or
+guarantee that total funds can satisfy any particular set of bids.
 
 `storage.maximum_artifact_storage_mib` is the fresh-bid admission threshold for autonomous
 witness/proof files; the example permits 1,024 MiB. Existing recovery continues above the
@@ -406,11 +431,13 @@ but does not remove, that queueing risk; deployments must leave it inside their 
 margin, and the cap must not be raised without parallel read/download clients and a revised timing
 argument.
 
-Payment construction, input freeze/thaw, and relay calls are serialized, but long payment-inclusion
-waits are not. A complete unrelayed transaction is journaled before its selected key images are
-frozen, and every durable logical reservation is reconciled before another wallet coin-selection
-call. A committed `awarded` payment relay has wallet priority over uncommitted reservation cleanup,
-startup reconciliation, and new payment construction; awarded relays are earliest-deadline first.
+Payment construction, input freeze/thaw, output splitting, and relay calls are serialized, but long
+payment-inclusion waits are not. A complete unrelayed transaction is journaled before its selected
+key images are frozen, and every durable logical reservation is reconciled before another wallet
+coin-selection call. A committed `awarded` payment relay has wallet priority over uncommitted
+reservation cleanup, startup reconciliation, new payment construction, and output maintenance;
+awarded relays are
+earliest-deadline first. Output maintenance also yields to any prepared payment operation.
 Cleanup RPC or wallet-store failures retry only in the worker which owns that reservation and do not
 stop unrelated recovery workers. Paid proof-request creation is nonce-ordered through the dedicated
 requester, but multiple requests already present in recovery state may wait and verify concurrently.
@@ -459,7 +486,9 @@ stopping those workers; every fresh bid repeats the reconciliation before its ba
 preflight and immediately before coin selection, and therefore remains blocked until it succeeds.
 
 The state schema is strict and atomically replaced. It includes each payment's sensitive wallet
-relay metadata and selected key images. Terminal swap records are removed after any persisted EVM
+relay metadata and selected key images plus, when present, only the selected rebalance source and
+the exact unresolved maintenance transaction. It does not persist an `incoming_transfers`
+inventory snapshot. Terminal swap records are removed after any persisted EVM
 nonce is canonically consumed and all input reservations are released; bond-loss evidence remains
 durable separately. A possibly relayed but still unconfirmed payment retains its terminal record
 and freezes, halting new bids rather than risking reuse. The autonomous runner never thaws that

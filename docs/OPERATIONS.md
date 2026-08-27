@@ -147,8 +147,26 @@ does not impose a per-output payment cap or partition funds into wallet accounts
 The `get_balance(strict = false)` preflight read still excludes height-zero pool spends, but the
 solver does not rely on that aggregate value to distinguish independently spendable outputs.
 
-The durable reservation set is authoritative over the dedicated wallet's account-zero freeze
-flags. Startup first launches all committed recovery workers, then performs a best-effort
+`monero.output_target_count` controls automatic fragmentation, not exposure or bid sizing. The
+example target is 100. While confirmed unspent inventory is below it, the runner periodically
+prepares one exact `sweep_single` from the largest unlocked, unfrozen output to the wallet primary
+address with 16 outputs. It independently binds the one source, 16-output count, txid, fee, raw
+bytes, and relay metadata, journals the exact transaction, freezes the source, and marks relay
+authorization durably before invoking the wallet. Only one such transaction can be unresolved.
+A successful split adds 15 outputs; algorithmic overshoot through target + 14 is normal when no
+other inventory change intervenes.
+
+All confirmed unspent outputs count, including the 16 locked replacements. The solver retains the
+transaction only through inclusion plus one canonical successor and does not wait ten blocks to
+run payments or to consider another mature source on a later poll. Payment preparation and awarded
+relay take wallet priority, and every output other than the one split source remains available to
+bids. A missing or too-small mature source, excess fee, wallet/daemon failure, or an unresolved
+prior split causes a retry without entering recovery-only mode. The target cannot make an
+underfunded wallet fill a bid and has no relationship to `policy.maximum_xmr`.
+
+The durable reservation set, including an unresolved rebalance source, is authoritative over the
+dedicated wallet's account-zero freeze flags. Startup first launches all committed recovery workers,
+then performs a best-effort
 reconciliation. Every fresh bid repeats reconciliation before its balance-gated preflight and again
 immediately before coin selection. Each pass re-freezes missing active reservations, thaws frozen,
 unspent outputs absent from that set, and calls wallet `store` if it changed anything. Startup
@@ -228,7 +246,8 @@ from later absence and never thaws those inputs automatically.
 ## Operating modes
 
 - Normal: no recovery hold exists. Healthy discovered intents may be priced and bid while committed
-  workers advance.
+  workers advance. Output maintenance may be pending, pooled, confirmed-but-locked, or retrying;
+  none of those states disables bid admission.
 - Recovery-only: any committed worker error sets `recoveryRequired: true` in durable status. All
   new bids stop, but every committed worker continues retrying. A restart conservatively re-arms
   only phases which may have been interrupted inside an ambiguous prover-submission or EVM

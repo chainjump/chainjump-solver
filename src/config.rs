@@ -202,9 +202,19 @@ pub struct MoneroConfig {
     pub wallet_rpc_username: Option<String>,
     pub wallet_rpc_password_file: Option<PathBuf>,
     pub transfer_priority: u32,
-    /// Exact decimal XMR held in addition to each payment amount for fees.
+    /// Exact decimal XMR held in addition to each payment amount for fees and
+    /// used as the maximum accepted fee for one output-maintenance split.
     pub fee_reserve_xmr: String,
+    /// Desired number of confirmed, unspent account-zero outputs. When the
+    /// inventory is lower, maintenance sweeps its largest unused unlocked
+    /// output into the fixed 16-output fanout.
+    #[serde(default = "default_output_target_count")]
+    pub output_target_count: u32,
     pub payment_poll_seconds: u64,
+}
+
+const fn default_output_target_count() -> u32 {
+    100
 }
 
 /// Bid economics and timing risk limits. These are solver policy, never
@@ -571,6 +581,10 @@ impl Config {
         ensure!(
             (1..=60).contains(&self.monero.payment_poll_seconds),
             "Monero payment poll period must be within 1..=60 seconds"
+        );
+        ensure!(
+            self.monero.output_target_count != 0,
+            "Monero output target count must be positive"
         );
 
         ensure!(
@@ -1063,6 +1077,7 @@ mod tests {
             Some(Path::new("state/solver.log"))
         );
         assert_eq!(config.policy.maximum_concurrent_swaps, 4);
+        assert_eq!(config.monero.output_target_count, 100);
         assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);
         assert_eq!(config.policy.minimum_seconds_before_payment, 600);
         let prover_whitelist = config.proof.prover_whitelist_addresses().unwrap();
@@ -1099,6 +1114,12 @@ mod tests {
             include_str!("../config/example.toml").replacen("redact_urls = false\n", "", 1);
         let config: Config = toml::from_str(&without_url_redaction).unwrap();
         assert!(!config.logging.redact_urls);
+        config.validate().unwrap();
+
+        let without_output_target =
+            include_str!("../config/example.toml").replacen("output_target_count = 100\n", "", 1);
+        let config: Config = toml::from_str(&without_output_target).unwrap();
+        assert_eq!(config.monero.output_target_count, 100);
         config.validate().unwrap();
 
         let without_logging = include_str!("../config/example.toml")
@@ -1262,6 +1283,10 @@ mod tests {
 
         let mut config = valid_config();
         config.monero.payment_poll_seconds = 61;
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.output_target_count = 0;
         assert!(config.validate().is_err());
 
         let mut config = valid_config();

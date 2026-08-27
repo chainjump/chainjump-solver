@@ -6,6 +6,26 @@ Monero/Ethereum write and no SP1 proof generation or request occurred.
 
 ## Current worktree validation
 
+On 2026-08-27, low-priority Monero output maintenance was added. Focused regressions cover the
+official `sweep_single` request, exact one-input/16-output raw-transaction binding, durable relay
+authorization and restart state, source/payment disjointness, locked-output inventory counting,
+continued fresh-bid admission, and recovery-record removal after one canonical successor. The
+example configuration and operator/security documentation cover the default target of 100, +15
+inventory progression, maximum +14 algorithmic overshoot, and the fact that output count is neither
+solvency nor a relationship to `maximum_xmr`.
+
+- `cargo test --locked -p chainjump-solver rebalance -- --test-threads=1`: all 10 focused tests
+  passed.
+- `cargo test --locked -p chainjump-solver -- --test-threads=1`: 220 core library tests and both
+  core integration tests passed.
+- The preceding `cargo test --locked --workspace --all-targets -- --test-threads=1` run passed all
+  257 then-present tests, including all 36 unchanged SP1 adapter/CLI tests. The final pooled-wallet
+  restoration regression was subsequently included in the 222-test final core-package run above.
+- `cargo check --locked --all-targets`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check`: passed. Cargo emitted only the existing
+  future-incompatibility notice for transitive `proc-macro-error2 v2.0.1`.
+
 On 2026-08-27, the solver's SP1 program identity handling was corrected to keep the two SDK-defined
 representations of the same verifying key separate. Ethereum deployment checks retain the
 BN254-compressed EVM vkey, while Succinct program registration, signed proof requests, durable

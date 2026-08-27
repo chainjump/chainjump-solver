@@ -747,6 +747,18 @@ pub fn transaction_blob_key_images(encoded_hex: &str) -> Result<Vec<String>> {
     Ok(key_images)
 }
 
+/// Return the exact number of outputs committed by a full transaction.
+/// Wallet maintenance uses this to ensure `sweep_single` honored the fixed
+/// fanout before the signed bytes become relayable.
+pub fn transaction_blob_output_count(encoded_hex: &str) -> Result<usize> {
+    let parts = split_transaction_parts(encoded_hex, "full transaction")?;
+    ensure!(
+        !parts.prunable.is_empty(),
+        "full transaction omitted RingCT prunable data"
+    );
+    Ok(parts.output_count)
+}
+
 struct TransactionParts {
     prefix: Vec<u8>,
     base: Vec<u8>,
@@ -1341,6 +1353,10 @@ mod tests {
         assert_eq!(
             transaction_blob_key_images(&format!("{joined}00")).unwrap(),
             vec!["5373b920e949c96b150788a24ccaf02e1a207d1354b218aaf41ec4d8fcaadbbe"]
+        );
+        assert_eq!(
+            transaction_blob_output_count(&format!("{joined}00")).unwrap(),
+            3
         );
     }
 

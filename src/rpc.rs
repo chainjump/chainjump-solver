@@ -578,8 +578,8 @@ impl MoneroDaemon {
     }
 
     /// Ask this daemon to propagate an already-signed transaction. The daemon
-    /// performs its normal transaction and sanity checks; it never contributes
-    /// trusted chain data merely because it accepted these bytes.
+    /// performs its normal transaction and sanity checks; acceptance alone is
+    /// never treated as trusted chain evidence.
     pub async fn send_raw_transaction(&self, tx_blob: &str) -> Result<()> {
         ensure!(is_hex_blob(tx_blob), "raw Monero transaction is malformed");
         let result: SendRawTransactionResult = self
@@ -613,7 +613,7 @@ impl MoneroDaemon {
         tracing::info!(
             event = "monero_raw_transaction_accepted",
             transaction.encoded_bytes = tx_blob.len() / 2,
-            "propagation-only daemon accepted stored Monero transaction"
+            "configured daemon accepted stored Monero transaction"
         );
         Ok(())
     }
@@ -790,6 +790,73 @@ impl MoneroWallet {
         Ok(transfer)
     }
 
+    /// Sweep one exact unlocked output back to the wallet as the fixed set of
+    /// self-owned maintenance outputs without relaying it. The caller must
+    /// durably journal and independently parse the returned signed bytes
+    /// before invoking `relay_transfer`.
+    pub(crate) async fn prepare_sweep_single(
+        &self,
+        request: &SweepSingleRequest<'_>,
+    ) -> Result<PreparedTransfer> {
+        ensure_key_image(request.key_image)?;
+        let transfer: PreparedTransfer = self
+            .http
+            .json_rpc(
+                "sweep_single",
+                json!({
+                    "address": request.address,
+                    "priority": request.priority,
+                    "outputs": crate::OUTPUT_REBALANCE_FANOUT,
+                    "ring_size": 16,
+                    "unlock_time": 0,
+                    "get_tx_key": true,
+                    "key_image": request.key_image,
+                    "do_not_relay": true,
+                    "get_tx_hex": true,
+                    "get_tx_metadata": true,
+                }),
+            )
+            .await?;
+        ensure!(
+            is_hash(&transfer.tx_hash),
+            "wallet returned malformed rebalance txid"
+        );
+        ensure!(
+            is_hex_blob(&transfer.tx_metadata),
+            "wallet omitted or returned malformed rebalance relay metadata"
+        );
+        ensure!(
+            is_hex_blob(&transfer.tx_blob),
+            "wallet omitted or returned malformed raw rebalance transaction"
+        );
+        ensure!(
+            is_hex_blob(&transfer.tx_key) && transfer.tx_key.len().is_multiple_of(64),
+            "wallet omitted or returned malformed rebalance transaction keys"
+        );
+        ensure!(
+            transfer.amount != 0,
+            "wallet prepared a zero-value rebalance transaction"
+        );
+        ensure!(
+            transfer.spent_key_images.key_images.as_slice() == [request.key_image],
+            "wallet rebalance did not spend exactly the requested output"
+        );
+        tracing::info!(
+            event = "monero_output_rebalance_prepared",
+            rebalance.txid = transfer.tx_hash,
+            rebalance.amount_atomic = transfer.amount,
+            rebalance.fee_atomic = transfer.fee,
+            rebalance.input_count = 1,
+            rebalance.output_count = crate::OUTPUT_REBALANCE_FANOUT,
+            rebalance.metadata_bytes = transfer.tx_metadata.len() / 2,
+            rebalance.raw_transaction_bytes = transfer.tx_blob.len() / 2,
+            rebalance.priority = request.priority,
+            rebalance.relayed = false,
+            "wallet constructed one signed, unrelayed output rebalance"
+        );
+        Ok(transfer)
+    }
+
     pub async fn freeze_output(&self, key_image: &str) -> Result<()> {
         ensure_key_image(key_image)?;
         let _: EmptyWalletResponse = self
@@ -830,9 +897,10 @@ impl MoneroWallet {
         Ok(result.frozen)
     }
 
-    /// Return every explicitly frozen, unspent output in account zero. An
-    /// empty subaddress filter deliberately covers the whole account.
-    pub async fn frozen_unspent_output_key_images(&self) -> Result<Vec<String>> {
+    /// Return every confirmed, unspent output in account zero. An empty
+    /// subaddress filter deliberately covers the whole account, while the
+    /// transfer type includes both unlocked and time-locked outputs.
+    pub(crate) async fn unspent_outputs(&self) -> Result<Vec<WalletOutput>> {
         let result: IncomingTransfers = self
             .http
             .json_rpc(
@@ -845,27 +913,43 @@ impl MoneroWallet {
             )
             .await?;
         let mut unique = std::collections::HashSet::new();
-        let mut frozen = Vec::new();
+        let mut outputs = Vec::with_capacity(result.transfers.len());
         for transfer in result.transfers {
             ensure!(
                 !transfer.spent,
                 "wallet returned a spent output in its available transfer set"
             );
-            if transfer.frozen {
-                ensure_key_image(&transfer.key_image)?;
-                ensure!(
-                    unique.insert(transfer.key_image.clone()),
-                    "wallet returned a duplicate frozen output key image"
-                );
-                frozen.push(transfer.key_image);
-            }
+            ensure_key_image(&transfer.key_image)?;
+            ensure!(
+                unique.insert(transfer.key_image.clone()),
+                "wallet returned a duplicate available output key image"
+            );
+            outputs.push(WalletOutput {
+                amount: transfer.amount,
+                key_image: transfer.key_image,
+                unlocked: transfer.unlocked,
+                frozen: transfer.frozen,
+            });
         }
         tracing::debug!(
-            event = "monero_frozen_outputs_observed",
-            output.count = frozen.len(),
-            "enumerated frozen unspent account-zero outputs without logging key images"
+            event = "monero_unspent_outputs_observed",
+            output.count = outputs.len(),
+            output.unlocked_count = outputs.iter().filter(|output| output.unlocked).count(),
+            output.frozen_count = outputs.iter().filter(|output| output.frozen).count(),
+            "enumerated unspent account-zero outputs without logging key images"
         );
-        Ok(frozen)
+        Ok(outputs)
+    }
+
+    /// Return every explicitly frozen, unspent output in account zero.
+    pub async fn frozen_unspent_output_key_images(&self) -> Result<Vec<String>> {
+        Ok(self
+            .unspent_outputs()
+            .await?
+            .into_iter()
+            .filter(|output| output.frozen)
+            .map(|output| output.key_image)
+            .collect())
     }
 
     /// Persist the wallet cache after changing output freeze flags.
@@ -1060,6 +1144,20 @@ pub struct TransferRequest<'a> {
     pub priority: u32,
 }
 
+pub(crate) struct SweepSingleRequest<'a> {
+    pub address: &'a str,
+    pub key_image: &'a str,
+    pub priority: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WalletOutput {
+    pub amount: u64,
+    pub key_image: String,
+    pub unlocked: bool,
+    pub frozen: bool,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct PreparedTransfer {
     pub amount: u64,
@@ -1193,8 +1291,10 @@ struct IncomingTransfers {
 
 #[derive(Deserialize)]
 struct IncomingTransfer {
+    amount: u64,
     spent: bool,
     key_image: String,
+    unlocked: bool,
     frozen: bool,
 }
 
@@ -1246,8 +1346,8 @@ fn is_hex_blob(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpJsonClient, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, TransferRequest, endpoint,
-        is_hash,
+        HttpJsonClient, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, SweepSingleRequest,
+        TransferRequest, endpoint, is_hash,
     };
     use serde_json::{Value, json};
     use std::{
@@ -1580,6 +1680,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wallet_sweeps_one_exact_output_into_fixed_unrelayed_fanout() {
+        let key_image = "33".repeat(32);
+        let response_key_image = key_image.clone();
+        let (url, server) = serve_once(move |request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["method"], "sweep_single");
+            assert_eq!(body["params"]["address"], "4".repeat(95));
+            assert_eq!(body["params"]["key_image"], response_key_image);
+            assert_eq!(body["params"]["outputs"], crate::OUTPUT_REBALANCE_FANOUT);
+            assert_eq!(body["params"]["ring_size"], 16);
+            assert_eq!(body["params"]["unlock_time"], 0);
+            assert_eq!(body["params"]["do_not_relay"], true);
+            assert_eq!(body["params"]["get_tx_hex"], true);
+            assert_eq!(body["params"]["get_tx_metadata"], true);
+            json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "amount": 97,
+                    "fee": 3,
+                    "tx_hash": "11".repeat(32),
+                    "tx_key": "22".repeat(32),
+                    "tx_metadata": "aabb",
+                    "tx_blob": "ccdd",
+                    "spent_key_images": {"key_images": [response_key_image]}
+                }
+            })
+            .to_string()
+        });
+        let wallet = MoneroWallet::new(url, None).unwrap();
+        let prepared = wallet
+            .prepare_sweep_single(&SweepSingleRequest {
+                address: &"4".repeat(95),
+                key_image: &key_image,
+                priority: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(prepared.amount, 97);
+        assert_eq!(prepared.fee, 3);
+        assert_eq!(prepared.spent_key_images.key_images, vec![key_image]);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn wallet_output_reservation_uses_official_key_image_methods() {
         let key_image = "33".repeat(32);
         for (method, result) in [
@@ -1623,8 +1769,8 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": body["id"],
                 "result": {"transfers": [
-                    {"spent": false, "key_image": response_frozen, "frozen": true},
-                    {"spent": false, "key_image": response_available, "frozen": false}
+                    {"amount": 12, "spent": false, "key_image": response_frozen, "unlocked": false, "frozen": true},
+                    {"amount": 34, "spent": false, "key_image": response_available, "unlocked": true, "frozen": false}
                 ]}
             })
             .to_string()
@@ -1641,18 +1787,22 @@ mod tests {
     async fn wallet_rejects_inconsistent_available_output_inventory() {
         for transfers in [
             json!([{
+                "amount": 1,
                 "spent": true,
                 "key_image": "33".repeat(32),
+                "unlocked": true,
                 "frozen": true
             }]),
             json!([{
+                "amount": 1,
                 "spent": false,
                 "key_image": "AA".repeat(32),
+                "unlocked": true,
                 "frozen": true
             }]),
             json!([
-                {"spent": false, "key_image": "33".repeat(32), "frozen": true},
-                {"spent": false, "key_image": "33".repeat(32), "frozen": true}
+                {"amount": 1, "spent": false, "key_image": "33".repeat(32), "unlocked": true, "frozen": true},
+                {"amount": 2, "spent": false, "key_image": "33".repeat(32), "unlocked": false, "frozen": true}
             ]),
         ] {
             let (url, server) = serve_once(move |request| {

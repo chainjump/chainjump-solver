@@ -8,7 +8,10 @@ use std::{
 
 use alloy::primitives::B256;
 use anyhow::{Context, Result, ensure};
-use tokio::{task::JoinSet, time::sleep};
+use tokio::{
+    task::JoinSet,
+    time::{MissedTickBehavior, interval, sleep},
+};
 use tracing::Instrument as _;
 
 use crate::{
@@ -20,6 +23,7 @@ use crate::{
     monero::QualifyingWorkPending,
     operation::acquire_ethereum_operation,
     proof::ProofService,
+    rebalance::maintain_output_inventory,
     state::{
         BondLoss, BondLossReason, ExternalSettlementEvidence, PaymentPhase, SharedStagePending,
         StateSession, StateStore, SwapRecord,
@@ -84,6 +88,12 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
     let mut task_swaps = HashMap::new();
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let poll = Duration::from_secs(config.pricing.poll_seconds);
+    let mut output_maintenance_tick =
+        interval(Duration::from_secs(config.monero.payment_poll_seconds));
+    output_maintenance_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // `interval` starts ready; startup already performs wallet reconciliation,
+    // so schedule the first output split after one normal maintenance period.
+    output_maintenance_tick.tick().await;
     let mut startup_wallet_reconciliation_pending = true;
 
     {
@@ -290,6 +300,44 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                             while workers.join_next().await.is_some() {}
                             return Err(error).context("swap worker panicked or was cancelled");
                         }
+                    }
+                }
+            }
+            _ = output_maintenance_tick.tick() => {
+                // Give newly spawned swap workers an opportunity to claim the
+                // higher-priority wallet boundary before low-priority output
+                // maintenance checks its turn.
+                tokio::task::yield_now().await;
+                let committed = active_swap_ids(&state)?.into_iter().collect::<HashSet<_>>();
+                let transient_bid_running = running
+                    .iter()
+                    .any(|swap_id| !committed.contains(swap_id));
+                if transient_bid_running {
+                    tracing::debug!(
+                        event = "monero_output_maintenance_deferred",
+                        reason = "fresh bid candidate is running",
+                        "deferred output maintenance until transient bid work releases priority"
+                    );
+                    continue;
+                }
+                match maintain_output_inventory(config, &clients, &state).await {
+                    Ok(()) => {}
+                    Err(error) if error.downcast_ref::<SharedStagePending>().is_some() => {
+                        tracing::debug!(
+                            event = "monero_output_maintenance_deferred",
+                            reason = %error,
+                            "deferred output maintenance for higher-priority swap work"
+                        );
+                    }
+                    Err(error) => {
+                        let error_chain = crate::logging::render_error(&error);
+                        tracing::warn!(
+                            event = "monero_output_maintenance_failed",
+                            error = error_chain,
+                            retry_seconds = config.monero.payment_poll_seconds,
+                            bids_enabled = true,
+                            "output maintenance failed; swaps remain active and the exact operation will be retried"
+                        );
                     }
                 }
             }

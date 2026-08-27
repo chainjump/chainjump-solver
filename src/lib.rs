@@ -16,6 +16,7 @@ pub mod preflight;
 pub mod pricing;
 pub mod proof;
 mod proof_wire;
+mod rebalance;
 pub mod rpc;
 pub mod runner;
 pub mod state;
@@ -42,6 +43,10 @@ pub const PAYMENT_REBROADCAST_DELAY_BLOCKS: u64 = 2;
 /// Worst-case Monero blocks reserved after relay: the full rebroadcast delay
 /// plus one further block in which the repropagated transaction can be mined.
 pub const PAYMENT_PROPAGATION_RESERVE_BLOCKS: u64 = PAYMENT_REBROADCAST_DELAY_BLOCKS + 1;
+/// Fixed number of self-owned outputs created by one wallet maintenance
+/// transaction. Monero currently limits Bulletproof transactions to 16
+/// outputs, so each successful split increases inventory by 15.
+pub const OUTPUT_REBALANCE_FANOUT: usize = 16;
 /// Maximum number of paid SP1 submissions permitted for one committed swap.
 /// Each exact signed fixed-nonce request is durable before its RPC is invoked.
 pub const MAX_PROOF_REQUEST_ATTEMPTS: usize = 3;

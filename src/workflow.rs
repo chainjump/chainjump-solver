@@ -840,25 +840,48 @@ pub(crate) async fn reconcile_wallet_payment_reservations(
     open_state(state)?
         .state
         .ensure_monero_maintenance_turn(None)?;
-    reconcile_wallet_payment_reservations_locked(&clients.wallet, state).await
+    reconcile_wallet_payment_reservations_locked(&clients.wallet, state)
+        .await
+        .map(|_| ())
 }
 
-async fn reconcile_wallet_payment_reservations_locked(
+pub(crate) async fn reconcile_wallet_payment_reservations_locked(
     wallet: &MoneroWallet,
     state: &StateStore,
-) -> Result<()> {
+) -> Result<Vec<crate::rpc::WalletOutput>> {
     let started = Instant::now();
     let reserved = {
         let store = open_state(state)?;
-        store.state.reserved_payment_input_key_images()
+        store.state.reserved_wallet_input_key_images()
     };
     let reserved_set = reserved.iter().map(String::as_str).collect::<HashSet<_>>();
-    let mut changed = ensure_payment_inputs_frozen_locked(wallet, &reserved).await?;
-    let orphaned = wallet
-        .frozen_unspent_output_key_images()
-        .await?
-        .into_iter()
-        .filter(|key_image| !reserved_set.contains(key_image.as_str()))
+    let mut outputs = wallet.unspent_outputs().await?;
+    let available_set = outputs
+        .iter()
+        .map(|output| output.key_image.as_str())
+        .collect::<HashSet<_>>();
+    // A prepared transaction's source disappears from `available` once the
+    // wallet considers it pending or spent. Only currently selectable
+    // reserved outputs need a freeze flag reapplied.
+    let available_reserved = reserved
+        .iter()
+        .filter(|key_image| available_set.contains(key_image.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut changed = ensure_payment_inputs_frozen_locked(wallet, &available_reserved).await?;
+    let available_reserved_set = available_reserved
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    for output in &mut outputs {
+        if available_reserved_set.contains(output.key_image.as_str()) {
+            output.frozen = true;
+        }
+    }
+    let orphaned = outputs
+        .iter()
+        .filter(|output| output.frozen && !reserved_set.contains(output.key_image.as_str()))
+        .map(|output| output.key_image.clone())
         .collect::<Vec<_>>();
     tracing::debug!(
         event = "wallet_reservation_reconciliation_plan",
@@ -892,6 +915,15 @@ async fn reconcile_wallet_payment_reservations_locked(
     if let Err(error) = result {
         return Err(refreeze_after_wallet_error(wallet, &attempted_thaws, error).await);
     }
+    let thawed = attempted_thaws
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    for output in &mut outputs {
+        if thawed.contains(output.key_image.as_str()) {
+            output.frozen = false;
+        }
+    }
     tracing::info!(
         event = "wallet_reservation_reconciliation_completed",
         reserved_input_count = reserved.len(),
@@ -900,7 +932,7 @@ async fn reconcile_wallet_payment_reservations_locked(
         elapsed_ms = started.elapsed().as_millis(),
         "reconciled wallet freeze flags with durable reservations"
     );
-    Ok(())
+    Ok(outputs)
 }
 
 async fn ensure_payment_inputs_frozen_locked(
@@ -4486,14 +4518,14 @@ mod tests {
         let state =
             StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
         let transfers = json!({"transfers": [
-            {"spent": false, "key_image": RESERVED_KEY_IMAGE, "frozen": true},
-            {"spent": false, "key_image": ORPHAN_KEY_IMAGE, "frozen": true}
+            {"amount": 100, "spent": false, "key_image": RESERVED_KEY_IMAGE, "unlocked": true, "frozen": true},
+            {"amount": 200, "spent": false, "key_image": ORPHAN_KEY_IMAGE, "unlocked": true, "frozen": true}
         ]});
         let (url, server) = serve_wallet_rpc(vec![
+            wallet_result("incoming_transfers", None, transfers),
             wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": false})),
             wallet_result("freeze", Some(RESERVED_KEY_IMAGE), json!({})),
             wallet_result("frozen", Some(RESERVED_KEY_IMAGE), json!({"frozen": true})),
-            wallet_result("incoming_transfers", None, transfers),
             wallet_result("thaw", Some(ORPHAN_KEY_IMAGE), json!({})),
             wallet_result("frozen", Some(ORPHAN_KEY_IMAGE), json!({"frozen": false})),
             wallet_result("store", None, json!({})),

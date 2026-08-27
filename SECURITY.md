@@ -54,6 +54,18 @@ does not rely on the roughly 6 XMR change becoming usable after inclusion plus t
 operator must fund enough independently mature account-zero outputs for configured
 concurrency; a large payment may legitimately combine several free outputs.
 
+The runner reduces future consolidation pressure without treating output count as solvency. When
+confirmed unspent inventory is below `monero.output_target_count`, low-priority maintenance asks the
+official wallet to sweep the largest unlocked, unfrozen key image back to account zero as exactly
+16 outputs. The solver binds the returned raw transaction to that one source, its txid, nonzero fee,
+and 16-output count, then journals the exact raw bytes and relay metadata before freezing the source
+and authorizing relay. The maintenance fee cannot exceed `fee_reserve_xmr`. Only one rebalance may
+be unresolved, and its source is disjoint from every payment reservation. The other outputs remain
+eligible for bids; neither a maintenance failure nor the replacements' ten-block lock activates a
+fresh-bid halt. Locked confirmed replacements count toward the target, while clearing recovery
+state requires inclusion plus one canonical successor. No `incoming_transfers` inventory snapshot
+is durable, and output count does not imply the wallet can fund all slots or any configured maximum.
+
 Autonomous witness and proof files live in a state-specific directory. A bounded fulfilled-proof
 response is atomically persisted under its swap and request ID before decoding or verification, so
 restart can re-run every local proof check without relying on the remote URI. A bounded orphan SDK
@@ -159,8 +171,9 @@ does not stop committed workers, and clears automatically when recovery makes pr
 adds a hold only for a phase interrupted inside an ambiguous prover-submission or EVM operation;
 an uncommitted payment reservation is discarded, and an ordinary confirmation, qualifying-PoW, or
 known-proof wait does not become unhealthy merely because the machine restarted. Wallet cleanup
-failures retry in the reservation's worker and cannot terminate unrelated workers. Cleanup and
-reconciliation yield the serialized wallet to a committed `awarded` relay. State
+failures retry in the reservation's worker and cannot terminate unrelated workers. Cleanup,
+reconciliation, and output maintenance yield the serialized wallet to a committed `awarded` relay;
+output maintenance also yields to prepared payment work. State
 corruption/trust-domain mismatch and worker panic are process-fatal because continuing around either
 would make internal invariants unknowable. Ordinary dependency failure is not process-fatal after
 commitment: the runner retries it because stopping proof or settlement can lose XMR and bond.
@@ -331,6 +344,13 @@ Preflight accepts a height floor through `trusted_tip + 1`, the earliest possibl
 payment, and rejects anything higher. Payment preparation and relay repeat the same rejection and
 never wait for a later floor. Wallet history must later report exactly the awarded single
 destination and amount.
+
+Output maintenance is not a swap payment. Its official `sweep_single` request names one exact
+unlocked key image, the account-zero primary address, 16 outputs, ring size 16, zero transaction
+unlock time, and `do_not_relay`. Raw-byte parsing verifies the real input and output count before
+the transaction can be relayed. One canonical successor is sufficient to forget its recovery
+record under the supported reorganization model; the wallet's normal ten-block output lock remains
+enforced by coin selection.
 
 Terminal relay ambiguity is not resolved automatically. The stopped-service
 `recover-terminal-payment` command validates the durable raw transaction and can safely record a

@@ -32,7 +32,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     MAX_PROOF_NETWORK_URI_BYTES, MAX_PROOF_REQUEST_ATTEMPTS, MAX_SIGNED_PROOF_REQUEST_BYTES,
-    PROOF_REQUEST_CLOCK_SKEW_SECONDS, config::StateDomain, ethereum::SignedTransaction,
+    OUTPUT_REBALANCE_FANOUT, PROOF_REQUEST_CLOCK_SKEW_SECONDS,
+    config::StateDomain,
+    ethereum::SignedTransaction,
+    monero::{
+        transaction_blob_fee, transaction_blob_id, transaction_blob_key_images,
+        transaction_blob_output_count,
+    },
 };
 
 const MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -1000,6 +1006,62 @@ impl SwapRecord {
     }
 }
 
+/// The one exact output-maintenance transaction which may be unresolved in the
+/// wallet domain. Incoming-transfer inventory is deliberately not copied into
+/// durable state; only the selected source and signed transaction need crash
+/// recovery.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutputRebalance {
+    pub source_key_image: String,
+    pub transaction_id: String,
+    pub transaction_metadata: String,
+    pub transaction_blob: String,
+    /// Trusted Monero tip durably recorded immediately before the first relay
+    /// invocation. `None` means no relay call has been authorized yet.
+    pub relay_tip: Option<u64>,
+}
+
+impl OutputRebalance {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            is_key_image(&self.source_key_image),
+            "output rebalance source key image is malformed"
+        );
+        ensure!(
+            is_hash(&self.transaction_id)
+                && self.transaction_id == self.transaction_id.to_ascii_lowercase(),
+            "output rebalance transaction ID is malformed"
+        );
+        ensure!(
+            is_unprefixed_hex_bytes(&self.transaction_metadata),
+            "output rebalance relay metadata is malformed"
+        );
+        ensure!(
+            is_unprefixed_hex_bytes(&self.transaction_blob),
+            "output rebalance raw transaction is malformed"
+        );
+        let expected_id = parse_hash(&self.transaction_id)?;
+        ensure!(
+            transaction_blob_id(&self.transaction_blob)? == expected_id,
+            "output rebalance raw transaction does not match its transaction ID"
+        );
+        ensure!(
+            transaction_blob_fee(&self.transaction_blob)? != 0,
+            "output rebalance transaction fee is zero"
+        );
+        ensure!(
+            transaction_blob_key_images(&self.transaction_blob)? == [self.source_key_image.clone()],
+            "output rebalance transaction does not spend exactly its selected source"
+        );
+        ensure!(
+            transaction_blob_output_count(&self.transaction_blob)? == OUTPUT_REBALANCE_FANOUT,
+            "output rebalance transaction does not contain the fixed output fanout"
+        );
+        Ok(())
+    }
+}
+
 /// Durable state bound to exactly one EVM deployment.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1013,6 +1075,8 @@ pub struct SolverState {
     /// Every unacknowledged loss rejects new bids across process restarts.
     /// Acknowledgement is monotonic and preserves the original evidence.
     bond_losses: BTreeMap<String, BondLoss>,
+    #[serde(default)]
+    pub(crate) output_rebalance: Option<OutputRebalance>,
     pub swaps: BTreeMap<String, SwapRecord>,
 }
 
@@ -1024,6 +1088,7 @@ impl SolverState {
             ethereum_signer_address: domain.ethereum_signer_address.clone(),
             next_evm_nonce: None,
             bond_losses: BTreeMap::new(),
+            output_rebalance: None,
             swaps: BTreeMap::new(),
         }
     }
@@ -1080,6 +1145,28 @@ impl SolverState {
         if let Some(ahead) = selected
             && swap_id != Some(ahead.as_str())
         {
+            return Err(SharedStagePending {
+                stage: SharedStage::MoneroWallet.description(),
+                ahead,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Output splitting is lower priority than every prepared or committed
+    /// payment operation. It never changes bid admission; it only waits for a
+    /// higher-priority wallet user before taking the short wallet gate.
+    pub(crate) fn ensure_output_rebalance_turn(&self) -> Result<()> {
+        let selected = self
+            .earliest_deadline_swap(|record| record.phase == PaymentPhase::Awarded)?
+            .or(self.earliest_deadline_swap(|record| {
+                matches!(
+                    record.phase,
+                    PaymentPhase::PaymentPreparing | PaymentPhase::PaymentPrepared
+                )
+            })?);
+        if let Some(ahead) = selected {
             return Err(SharedStagePending {
                 stage: SharedStage::MoneroWallet.description(),
                 ahead,
@@ -1284,6 +1371,17 @@ impl SolverState {
                 );
             }
         }
+        if let Some(rebalance) = &self.output_rebalance {
+            rebalance.validate()?;
+            ensure!(
+                !payment_txids.contains(&rebalance.transaction_id),
+                "output rebalance transaction ID is assigned to a payment"
+            );
+            ensure!(
+                !payment_key_images.contains(&rebalance.source_key_image),
+                "output rebalance source is assigned to a payment"
+            );
+        }
         if let Some(last) = evm_nonces.iter().max().copied() {
             ensure!(
                 self.next_evm_nonce.is_some_and(|next| next > last),
@@ -1320,12 +1418,17 @@ impl SolverState {
             .count()
     }
 
-    pub(crate) fn reserved_payment_input_key_images(&self) -> Vec<String> {
-        self.swaps
+    pub(crate) fn reserved_wallet_input_key_images(&self) -> Vec<String> {
+        let mut reserved = self
+            .swaps
             .values()
             .filter(|record| record.payment_inputs_reserved)
             .flat_map(|record| record.payment_input_key_images.iter().cloned())
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(rebalance) = &self.output_rebalance {
+            reserved.push(rebalance.source_key_image.clone());
+        }
+        reserved
     }
 
     fn synchronize_next_evm_nonce(&mut self) -> Result<()> {
@@ -1799,6 +1902,22 @@ fn persist_state_with<P: StatePersistence>(
 }
 
 fn log_state_changes(previous: &SolverState, current: &SolverState) {
+    if previous.output_rebalance != current.output_rebalance {
+        tracing::info!(
+            event = "state_output_rebalance_changed",
+            rebalance.present = current.output_rebalance.is_some(),
+            rebalance.txid = current
+                .output_rebalance
+                .as_ref()
+                .map(|rebalance| rebalance.transaction_id.as_str())
+                .unwrap_or("none"),
+            rebalance.relay_tip = ?current
+                .output_rebalance
+                .as_ref()
+                .and_then(|rebalance| rebalance.relay_tip),
+            "persisted output-rebalance recovery state"
+        );
+    }
     for (swap_id, record) in &current.swaps {
         let Some(before) = previous.swaps.get(swap_id) else {
             tracing::info!(
@@ -2152,10 +2271,10 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BondLoss, BondLossReason, ExternalSettlementEvidence, MAX_STATE_FILE_BYTES, PaymentPhase,
-        ProofRequestCandidate, ProofSubmissionAttempt, ProofSubmissionStatus,
-        STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage, SharedStagePending, SolverState,
-        StatePersistence, SwapRecord, parent_directory, prepare_state_directory_with,
+        BondLoss, BondLossReason, ExternalSettlementEvidence, MAX_STATE_FILE_BYTES,
+        OutputRebalance, PaymentPhase, ProofRequestCandidate, ProofSubmissionAttempt,
+        ProofSubmissionStatus, STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage, SharedStagePending,
+        SolverState, StatePersistence, SwapRecord, parent_directory, prepare_state_directory_with,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -2191,6 +2310,66 @@ mod tests {
 
     fn out_proof() -> String {
         format!("OutProofV2{}", "1".repeat(132))
+    }
+
+    fn push_varint(mut value: u64, encoded: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            encoded.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn rebalance_blob(source: [u8; 32], output_count: usize) -> String {
+        let mut encoded = Vec::new();
+        push_varint(2, &mut encoded); // transaction version
+        push_varint(0, &mut encoded); // unlock time
+        push_varint(1, &mut encoded); // input count
+        encoded.push(0x02); // txin_to_key
+        push_varint(0, &mut encoded); // hidden amount
+        push_varint(16, &mut encoded); // ring size
+        for offset in 0..16 {
+            push_varint(offset, &mut encoded);
+        }
+        encoded.extend_from_slice(&source);
+        push_varint(output_count as u64, &mut encoded);
+        for index in 0..output_count {
+            push_varint(0, &mut encoded); // hidden amount
+            encoded.push(0x03); // tagged output key
+            encoded.extend_from_slice(&[index as u8 + 1; 32]);
+            encoded.push(index as u8);
+        }
+        push_varint(33, &mut encoded); // transaction extra length
+        encoded.push(0x01); // primary transaction public key
+        encoded.extend_from_slice(&[0x42; 32]);
+        push_varint(6, &mut encoded); // BulletproofPlus RingCT type
+        push_varint(1, &mut encoded); // fee
+        encoded.resize(encoded.len() + output_count * 8, 0); // ECDH fields
+        encoded.resize(encoded.len() + output_count * 32, 0); // commitments
+        encoded.push(0); // stand-in nonempty prunable data
+        hex::encode(encoded)
+    }
+
+    fn output_rebalance(output_count: usize) -> OutputRebalance {
+        let source = [0x99; 32];
+        let transaction_blob = rebalance_blob(source, output_count);
+        let transaction_id = format!(
+            "0x{}",
+            hex::encode(crate::monero::transaction_blob_id(&transaction_blob).unwrap())
+        );
+        OutputRebalance {
+            source_key_image: hex::encode(source),
+            transaction_id,
+            transaction_metadata: "aabb".into(),
+            transaction_blob,
+            relay_tip: None,
+        }
     }
 
     /// Test fixture preserving the old direct-state ergonomics while the real
@@ -2760,6 +2939,80 @@ mod tests {
         );
         assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         drop(store);
+    }
+
+    #[test]
+    fn output_rebalance_round_trip_reserves_only_its_source_without_halting_bids() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let expected = output_rebalance(crate::OUTPUT_REBALANCE_FANOUT);
+        {
+            let mut store = StateStore::open(&path, &domain()).unwrap();
+            store.state.output_rebalance = Some(expected.clone());
+            assert!(store.state.ensure_new_bid_allowed().is_ok());
+            assert_eq!(
+                store.state.reserved_wallet_input_key_images(),
+                vec![expected.source_key_image.clone()]
+            );
+            store.save().unwrap();
+        }
+        let store = StateStore::open(&path, &domain()).unwrap();
+        assert_eq!(store.state.output_rebalance, Some(expected));
+        assert!(store.state.ensure_new_bid_allowed().is_ok());
+    }
+
+    #[test]
+    fn output_rebalance_requires_exact_source_raw_id_and_fanout() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        store.state.output_rebalance = Some(output_rebalance(15));
+        assert!(store.save().is_err());
+
+        store.state.output_rebalance = Some(output_rebalance(crate::OUTPUT_REBALANCE_FANOUT));
+        store
+            .state
+            .output_rebalance
+            .as_mut()
+            .unwrap()
+            .source_key_image = "88".repeat(32);
+        assert!(store.save().is_err());
+
+        store.state.output_rebalance = Some(output_rebalance(crate::OUTPUT_REBALANCE_FANOUT));
+        store
+            .state
+            .output_rebalance
+            .as_mut()
+            .unwrap()
+            .transaction_id = TX.into();
+        assert!(store.save().is_err());
+    }
+
+    #[test]
+    fn output_rebalance_source_cannot_overlap_a_payment_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let mut store = StateStore::open(&path, &domain()).unwrap();
+        let rebalance = output_rebalance(crate::OUTPUT_REBALANCE_FANOUT);
+        let record = store.state.record_mut(SWAP).unwrap();
+        populate_payment_for(record, SWAP, 42);
+        record.payment_input_key_images = vec![rebalance.source_key_image.clone()];
+        record.phase = PaymentPhase::PaymentPrepared;
+        store.state.output_rebalance = Some(rebalance);
+        assert!(store.save().is_err());
+    }
+
+    #[test]
+    fn state_without_output_rebalance_field_loads_with_no_pending_maintenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        StateStore::open(&path, &domain()).unwrap().save().unwrap();
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        encoded.as_object_mut().unwrap().remove("output_rebalance");
+        fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
+        let store = StateStore::open(&path, &domain()).unwrap();
+        assert!(store.state.output_rebalance.is_none());
     }
 
     #[test]

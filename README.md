@@ -429,6 +429,11 @@ exact durable transaction and waits for a canonical receipt—even a revert cons
 becoming terminal. State rejects a duplicate, gap, wrong signer, wrong chain/contract, or
 calldata/state mismatch. Do not use the dedicated Ethereum signer or SP1 requester outside this solver;
 external nonce use violates the operating model and is not repaired automatically.
+The Ethereum EOA may first deploy the settlement contract, provided that deployment is canonically
+confirmed with no transaction left pending before the solver signs its first EVM transaction. That
+first durable solver transaction is the nonce-domain handoff: afterward the EOA is exclusive to this
+solver even while the process is stopped, until the state domain has been permanently drained and
+retired. Receiving funds does not consume the EOA nonce and remains safe.
 
 An unresolved bid keeps its exact Monero inputs and prospective ETH/proof funding reserved. Once the
 canonical auction result proves that the bid lost, the wallet inputs are verified thawed in the same

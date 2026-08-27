@@ -88,8 +88,12 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   one must accept or already know its exact local hash. Every provider is therefore required to be
   a private, MEV-protected submission service which withholds initial and repeated raw transactions
   from the public mempool and from any unprotected delivery path until inclusion. One public
-  endpoint would invalidate this protection. The dedicated EOA must not be used outside the solver;
-  external nonce use is unsupported.
+  endpoint would invalidate this protection. The EOA may be used to deploy the contract only before
+  the deployment is canonically confirmed, all of its pending transactions are clear, and the
+  solver signs its first durable EVM transaction. That first signature is the nonce-domain handoff:
+  the EOA must not send an external transaction afterward, even while the solver is stopped, until
+  this state domain is permanently drained and retired. External nonce use is unsupported; inbound
+  funding does not consume the EOA nonce.
 - Before an EVM bid, `do_not_relay = true` returns the payment, transaction keys, relay metadata,
   and selected key images. The solver validates and journals the complete transaction plus a
   logical reservation before setting wallet freezes. An interrupted uncommitted reservation is

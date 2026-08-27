@@ -68,10 +68,13 @@ isolated testing-only requester. That requester is not part of this production s
 - Use dedicated, backed-up Ethereum, Monero, and prover identities with least-privilege host
   accounts, owner-only secret/state files, encrypted backups, firewalling, and monitored balances.
   Independently record and verify the EVM signer, account-zero Monero primary address, and requester
-  address; the solver derives or queries them instead of accepting duplicate address settings.
-  Neither signing key may be used outside this solver because automatic nonce/request recovery
-  assumes exclusivity. Do not create wallet transactions or change account-zero freeze flags while
-  the solver is active.
+  address; the solver derives or queries them instead of accepting duplicate address settings. The
+  EVM signer may also be the deployer only when deployment is canonically confirmed and no sender
+  transaction remains pending before the solver signs its first durable EVM transaction. Record that
+  first signature as the nonce-domain handoff. From handoff until the state domain is permanently
+  drained and retired, neither signing key may be used outside this solver—even while the process is
+  stopped—because automatic nonce/request recovery assumes exclusivity. Inbound funding is allowed.
+  Do not create wallet transactions or change account-zero freeze flags while the solver is active.
 - Operate one fully synchronized trusted Monero mainnet daemon. Keep the authenticated official
   wallet RPC on loopback only; require validated TLS for every remote Ethereum, Monero daemon, and
   prover RPC, and authenticate private services.

@@ -32,7 +32,7 @@ use tokio::{
 use url::Url;
 
 use crate::{
-    CHAINJUMP_PROGRAM_VKEY, ETHEREUM_CHAIN_ID, ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
+    CHAINJUMP_EVM_PROGRAM_VKEY, ETHEREUM_CHAIN_ID, ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
     config::EthereumConfig,
 };
 
@@ -1463,7 +1463,8 @@ impl ChainjumpContract {
     pub async fn verify_reviewed_deployment(&self) -> Result<Deployment> {
         let deployment = self.deployment().await?;
         let expected_gateway = Address::from_str(ETHEREUM_SP1_GATEWAY).expect("constant gateway");
-        let expected_vkey = B256::from_str(CHAINJUMP_PROGRAM_VKEY).expect("constant vkey");
+        let expected_vkey =
+            B256::from_str(CHAINJUMP_EVM_PROGRAM_VKEY).expect("constant EVM program vkey");
         ensure!(
             deployment.verifier == expected_gateway,
             "contract uses an unreviewed SP1 gateway"

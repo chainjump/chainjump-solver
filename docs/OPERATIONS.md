@@ -442,8 +442,9 @@ operator trust boundary. This is not a confidentiality property that the Chainju
 enforce; the whitelist controls auction eligibility, not access to a public artifact. Already-signed
 requests retain and recover their exact original whitelist.
 
-After a lost response, recovery filters requester history by the exact stdin URI, program vkey,
-Groth16 mode, creation window, the cycle/PGU pair embedded in the durable signed request, auction
+After a lost response, recovery filters requester history by the exact stdin URI, Succinct Network
+program hash (distinct from the BN254-compressed EVM vkey), Groth16 mode, creation window, the
+cycle/PGU pair embedded in the durable signed request, auction
 period, and the transaction's requester nonce. New requests use the current fixed release limits;
 an exact request already signed with the immediately preceding release's limits remains eligible
 for replay and history recovery without being re-signed. It records every match rather than

@@ -7,9 +7,10 @@ the fixed guest witness, submits a resumable SP1 Groth16 request, and settles th
 Ethereum contract.
 
 This implementation is not yet an approval to use real funds. The current offline Rust and
-solver-owned Solidity suites pass, but the pinned protocol release has no proof for its current
-ELF/vkey and still requires independent cryptographic, Solidity, economic, privacy, and operational
-review. No network proof was generated while implementing or testing this solver. See
+solver-owned Solidity suites pass, and the sibling protocol repository retains a fulfilled proof
+for the pinned current ELF and key identities plus successful local and Ethereum-mainnet verification. Independent
+cryptographic, Solidity, economic, privacy, and operational review remains required. The isolated
+release-evidence requester, not this production solver, generated that proof. See
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
 [docs/VALIDATION.md](docs/VALIDATION.md) for local evidence. The solver-facing specification mapping
 is recorded in [docs/SPEC_TRACEABILITY.md](docs/SPEC_TRACEABILITY.md). The intentionally narrow
@@ -63,10 +64,17 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 05e0f01d7b5e517fab3e0f6ed677334fbd01846b
+chainjump revision: 7180c240bb571da8c93e094d7b042a209b27ca43
 guest ELF SHA-256:  f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f
-program vkey:       0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f
+EVM program vkey:   0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f
+network VK hash:    0x0f6509f13403273901bc026e530f493c42af4d7900b2c8bb4d63e9b452a6006f
 ```
+
+These are distinct SP1 encodings of the same verifying key. The contract uses
+the BN254-compressed EVM vkey; Succinct program registration, signed requests,
+and history filters use the native network hash. Local SP1 verification uses
+the full verifying key. Both identifiers are derived from and checked against
+the pinned ELF.
 
 The sibling layout is deliberate: the solver compiles the predicate's own `Witness` and
 `PublicValues` types instead of maintaining a second wire-format implementation. Do not build a
@@ -208,8 +216,8 @@ strings. Three proof-request timeout windows must leave at least 60 seconds insi
 `proof_latency_seconds` for local steps. The example therefore reserves 1,860 seconds for the
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
-the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. Those constants are not a
-substitute for measuring a fresh fulfilled proof for the current ELF.
+the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. The current fulfilled
+release proof measured 6,467,335,910 cycles and 7,818,179,563 PGU, matching the complete local run.
 New requests always use that pair. Restart recovery may replay and history-match an exact request
 already signed by the preceding release with its former 6,500,000,000-cycle and
 8,000,000,000-PGU pair; it never rewrites that authorization under the new limits.
@@ -497,7 +505,7 @@ because a lost RPC response may hide a sent transaction; exact-transaction relay
 confirmation, proof generation/recovery, and settlement continue while the freshest healthy
 exact-block EVM snapshot remains strictly below the immutable `deadlineTimestamp`.
 
-Bid admission additionally verifies the reviewed ELF/vkey, exact requester key, program
+Bid admission additionally verifies the reviewed ELF and both key identifiers, exact requester key, program
 registration, current prover quote/caps, and live requester balance immediately before the locked
 aggregate reservation/signing boundary. No cached prover result authorizes a bid. Pricing,
 prover-readiness, preflight, and candidate-specific failures block new bids only. If any committed
@@ -615,7 +623,7 @@ are limited to 4 KiB, the request domain must be exactly 32
 bytes, and the complete signed protobuf is limited to 8 KiB both before persistence and during state
 validation.
 If a response is interrupted, the runner recovers every history match bound to the exact stdin URI,
-vkey, limits, time window, transaction nonce, and dedicated requester. All matching IDs remain in
+Network VK hash, limits, time window, transaction nonce, and dedicated requester. All matching IDs remain in
 state; fulfilled candidates are tried until one has the exact expected public values and passes
 local Groth16 verification. Status plus artifact retrieval has one ten-second end-to-end timeout;
 bounded decoding runs outside the client lock with a separate ten-second timeout. Proof bodies are

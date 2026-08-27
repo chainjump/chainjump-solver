@@ -355,7 +355,7 @@ impl OneShotProofClient {
             event = "sp1_proof_request_signing_started",
             requester_nonce = request.nonce,
             circuit.version = request.version,
-            circuit.vkey = %request.vk_hash,
+            network.vk_hash = %request.vk_hash,
             request.deadline = request.deadline,
             request.cycle_limit = request.cycle_limit,
             request.gas_limit = request.gas_limit,

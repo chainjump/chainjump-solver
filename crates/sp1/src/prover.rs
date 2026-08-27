@@ -34,8 +34,9 @@ use tokio::{
 };
 
 use crate::{
-    CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_ELF_SHA256, CHAINJUMP_PGU_LIMIT, CHAINJUMP_PROGRAM_VKEY,
-    Config, MAX_PROOF_REQUEST_ATTEMPTS, PROOF_REQUEST_CLOCK_SKEW_SECONDS, SP1_GROTH16_SELECTOR,
+    CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_ELF_SHA256, CHAINJUMP_EVM_PROGRAM_VKEY,
+    CHAINJUMP_NETWORK_VK_HASH, CHAINJUMP_PGU_LIMIT, Config, MAX_PROOF_REQUEST_ATTEMPTS,
+    PROOF_REQUEST_CLOCK_SKEW_SECONDS, SP1_GROTH16_SELECTOR,
     artifacts::{
         ArtifactPaths, create_private_atomic_temporary, install_private_atomic_temporary,
         private_atomic_temporary_path, write_private_atomic,
@@ -138,7 +139,8 @@ impl Sp1ProofService {
         tracing::debug!(
             event = "sp1_proof_service_created",
             circuit.version = SP1_CIRCUIT_VERSION,
-            circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+            circuit.evm_vkey = CHAINJUMP_EVM_PROGRAM_VKEY,
+            network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
             "created lazy SP1 proof service"
         );
         Ok(Self {
@@ -179,7 +181,8 @@ impl ProverClients {
                 .host_str()
                 .unwrap_or("unknown"),
             circuit.version = SP1_CIRCUIT_VERSION,
-            circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+            circuit.evm_vkey = CHAINJUMP_EVM_PROGRAM_VKEY,
+            network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
             elf.path = %config.proof.elf_path.display(),
             elf.bytes = elf.len(),
             elf.sha256 = %hex::encode(Sha256::digest(&elf)),
@@ -229,10 +232,14 @@ impl ProverClients {
                     .setup(Elf::from(self.elf.clone()))
                     .await
                     .context("setting up reviewed Chainjump ELF")?;
-                ensure_approved_vkey(&proving_key.verifying_key().bytes32())?;
+                ensure_approved_evm_vkey(&proving_key.verifying_key().bytes32())?;
+                ensure_approved_network_vk_hash(NetworkClient::get_vk_hash(
+                    proving_key.verifying_key(),
+                )?)?;
                 tracing::info!(
                     event = "sp1_proving_key_setup_completed",
-                    circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+                    circuit.evm_vkey = CHAINJUMP_EVM_PROGRAM_VKEY,
+                    network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
                     elapsed_ms = started.elapsed().as_millis(),
                     "derived and validated reviewed SP1 program key"
                 );
@@ -371,11 +378,12 @@ async fn ensure_program_registered(clients: &ProverClients) -> Result<()> {
     let started = Instant::now();
     tracing::debug!(
         event = "sp1_program_registration_started",
-        circuit.vkey = CHAINJUMP_PROGRAM_VKEY,
+        circuit.evm_vkey = CHAINJUMP_EVM_PROGRAM_VKEY,
+        network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
         "idempotently registering reviewed SP1 program"
     );
     let proving_key = clients.proving_key().await?;
-    let expected = B256::from_str(CHAINJUMP_PROGRAM_VKEY)?;
+    let expected = approved_network_vk_hash()?;
     let registered = {
         let prover = clients.prover.lock().await;
         prover
@@ -385,7 +393,7 @@ async fn ensure_program_registered(clients: &ProverClients) -> Result<()> {
     };
     ensure!(
         registered == expected,
-        "SP1 registered an unexpected program vkey"
+        "SP1 registered an unexpected network program hash"
     );
     ensure!(
         clients
@@ -400,7 +408,7 @@ async fn ensure_program_registered(clients: &ProverClients) -> Result<()> {
     );
     tracing::debug!(
         event = "sp1_program_registration_confirmed",
-        circuit.vkey = %registered,
+        network.vk_hash = %registered,
         elapsed_ms = started.elapsed().as_millis(),
         "reviewed SP1 program registration is visible"
     );
@@ -734,8 +742,7 @@ async fn request_new_proof_attempt(
         .sign_proof_request(&OneShotProofRequest {
             nonce,
             version: SP1_CIRCUIT_VERSION,
-            vk_hash: B256::from_str(CHAINJUMP_PROGRAM_VKEY)
-                .context("parsing approved program vkey")?,
+            vk_hash: approved_network_vk_hash()?,
             stdin_uri: &stdin_uri,
             deadline,
             cycle_limit: CHAINJUMP_CYCLE_LIMIT,
@@ -906,7 +913,7 @@ async fn invoke_pending_proof_request_once_with_client(
         signed_request.ensure_recovery_binding(
             attempt.requester_nonce,
             SP1_CIRCUIT_VERSION,
-            B256::from_str(CHAINJUMP_PROGRAM_VKEY).context("parsing approved program vkey")?,
+            approved_network_vk_hash()?,
             stdin_uri,
             attempt.deadline,
             cycle_limit,
@@ -1144,9 +1151,7 @@ async fn discover_submitted_requests(
         .map(|attempt| attempt.started_at)
         .min()
         .context("proof submission history is empty")?;
-    let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY)
-        .context("parsing approved program vkey")?
-        .to_vec();
+    let vk_hash = approved_network_vk_hash()?.to_vec();
     let mut requests = Vec::new();
     let mut page = 1u32;
     loop {
@@ -3143,10 +3148,22 @@ fn load_approved_elf(path: &Path) -> Result<Vec<u8>> {
     Ok(elf)
 }
 
-fn ensure_approved_vkey(vkey: &str) -> Result<()> {
+fn ensure_approved_evm_vkey(vkey: &str) -> Result<()> {
     ensure!(
-        vkey.eq_ignore_ascii_case(CHAINJUMP_PROGRAM_VKEY),
-        "derived program vkey is not approved"
+        vkey.eq_ignore_ascii_case(CHAINJUMP_EVM_PROGRAM_VKEY),
+        "derived EVM program vkey is not approved"
+    );
+    Ok(())
+}
+
+fn approved_network_vk_hash() -> Result<B256> {
+    B256::from_str(CHAINJUMP_NETWORK_VK_HASH).context("parsing approved network program hash")
+}
+
+fn ensure_approved_network_vk_hash(vk_hash: B256) -> Result<()> {
+    ensure!(
+        vk_hash == approved_network_vk_hash()?,
+        "derived Succinct Network program hash is not approved"
     );
     Ok(())
 }
@@ -3251,10 +3268,13 @@ mod tests {
     use alloy::primitives::{Address, B256};
     use prost::Message as _;
     use sp1_sdk::{
-        SP1_CIRCUIT_VERSION,
-        network::proto::auction_types::{
-            FulfillmentStrategy, MessageFormat, ProofMode, ProofRequest, RequestProofRequest,
-            RequestProofRequestBody, TransactionVariant,
+        Elf, HashableKey as _, Prover as _, ProverClient, ProvingKey as _, SP1_CIRCUIT_VERSION,
+        network::{
+            NetworkClient,
+            proto::auction_types::{
+                FulfillmentStrategy, MessageFormat, ProofMode, ProofRequest, RequestProofRequest,
+                RequestProofRequestBody, TransactionVariant,
+            },
         },
     };
 
@@ -3262,14 +3282,16 @@ mod tests {
         AmbiguousSubmissionAction, ArtifactRetry, CandidatePoll, LocalArtifact,
         MAX_PROOF_ARTIFACT_BYTES, PREVIOUS_RELEASE_CYCLE_LIMIT, PREVIOUS_RELEASE_PGU_LIMIT,
         ambiguous_submission_action, apply_candidate_artifact_retry,
-        clear_candidate_artifact_retry, defer_candidate_artifact_retry, ensure_approved_vkey,
-        ensure_release_circuit_mode_value, format_prove, format_prove_per_billion_pgu,
-        is_recovery_candidate, load_approved_elf, maximum_proof_request_cost, merge_candidate,
-        new_proof_candidate, proof_request_attempt_count, proof_request_limits_are_recoverable,
+        clear_candidate_artifact_retry, defer_candidate_artifact_retry, ensure_approved_evm_vkey,
+        ensure_approved_network_vk_hash, ensure_release_circuit_mode_value, format_prove,
+        format_prove_per_billion_pgu, is_recovery_candidate, load_approved_elf,
+        maximum_proof_request_cost, merge_candidate, new_proof_candidate,
+        proof_request_attempt_count, proof_request_limits_are_recoverable,
         read_local_artifact_bounded, reconcile_pending_submission_after_verified_candidate,
     };
     use crate::{
-        CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_PGU_LIMIT, CHAINJUMP_PROGRAM_VKEY, Config,
+        CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_EVM_PROGRAM_VKEY, CHAINJUMP_NETWORK_VK_HASH,
+        CHAINJUMP_PGU_LIMIT, Config,
         state::{
             PaymentPhase, ProofRequestCandidate, ProofSubmissionAttempt, ProofSubmissionStatus,
             StateStore, SwapRecord,
@@ -3399,7 +3421,7 @@ mod tests {
         ProofRequest {
             request_id: vec![0x11; 32],
             tx_hash: vec![0x12; 32],
-            vk_hash: B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap().to_vec(),
+            vk_hash: B256::from_str(CHAINJUMP_NETWORK_VK_HASH).unwrap().to_vec(),
             version: format!("sp1-{SP1_CIRCUIT_VERSION}"),
             mode: ProofMode::Groth16 as i32,
             strategy: FulfillmentStrategy::Auction as i32,
@@ -3416,18 +3438,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reviewed_elf_and_vkey_are_fail_closed() {
-        assert!(
-            load_approved_elf(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../chainjump/artifacts/chainjump-program"
-            )))
-            .is_ok()
+    #[tokio::test]
+    async fn reviewed_elf_and_both_vkey_identities_are_fail_closed() {
+        let elf = load_approved_elf(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../chainjump/artifacts/chainjump-program"
+        )))
+        .unwrap();
+        let prover = ProverClient::builder().light().build().await;
+        let proving_key = prover.setup(Elf::from(elf)).await.unwrap();
+        let derived_evm_vkey = proving_key.verifying_key().bytes32();
+        let derived_network_vk_hash =
+            NetworkClient::get_vk_hash(proving_key.verifying_key()).unwrap();
+        assert!(ensure_approved_evm_vkey(&derived_evm_vkey).is_ok());
+        assert!(ensure_approved_network_vk_hash(derived_network_vk_hash).is_ok());
+        assert_ne!(
+            B256::from_str(&derived_evm_vkey).unwrap(),
+            derived_network_vk_hash,
+            "SP1's EVM and Network identifiers must not be conflated"
         );
+
         assert!(load_approved_elf(std::path::Path::new("Cargo.toml")).is_err());
-        assert!(ensure_approved_vkey(CHAINJUMP_PROGRAM_VKEY).is_ok());
-        assert!(ensure_approved_vkey(&format!("0x{}", "00".repeat(32))).is_err());
+        assert!(ensure_approved_evm_vkey(CHAINJUMP_EVM_PROGRAM_VKEY).is_ok());
+        assert!(ensure_approved_evm_vkey(&format!("0x{}", "00".repeat(32))).is_err());
+        assert!(
+            ensure_approved_network_vk_hash(B256::from_str(CHAINJUMP_NETWORK_VK_HASH).unwrap())
+                .is_ok()
+        );
+        assert!(ensure_approved_network_vk_hash(B256::ZERO).is_err());
     }
 
     #[test]
@@ -3457,7 +3495,7 @@ mod tests {
         let config = config();
         let requester = [0x22; 20];
         let started_at = 1_800_000_000;
-        let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap();
+        let vk_hash = B256::from_str(CHAINJUMP_NETWORK_VK_HASH).unwrap();
         let mut attempt = matching_attempt(&config, started_at);
         attempt.signed_request = signed_proof_request_with_limits(
             STDIN_URI,
@@ -3491,11 +3529,11 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_request_discovery_matches_every_paid_request_cap() {
+    fn interrupted_request_discovery_requires_network_identity_and_every_paid_request_cap() {
         let config = config();
         let requester = [0x22; 20];
         let started_at = 1_800_000_000;
-        let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap();
+        let vk_hash = B256::from_str(CHAINJUMP_NETWORK_VK_HASH).unwrap();
         let attempt = matching_attempt(&config, started_at);
         let mut request = matching_request(&config, &requester, &attempt);
         assert!(is_recovery_candidate(
@@ -3508,6 +3546,18 @@ mod tests {
             started_at + 10,
         ));
 
+        request.vk_hash = B256::from_str(CHAINJUMP_EVM_PROGRAM_VKEY).unwrap().to_vec();
+        assert!(!is_recovery_candidate(
+            &config,
+            &request,
+            &requester,
+            vk_hash.as_slice(),
+            "stdins/chainjump-test",
+            std::slice::from_ref(&attempt),
+            started_at + 10,
+        ));
+
+        request.vk_hash = vk_hash.to_vec();
         request.deadline += 1;
         assert!(!is_recovery_candidate(
             &config,
@@ -3537,7 +3587,7 @@ mod tests {
         let config = config();
         let requester = [0x22; 20];
         let started_at = 1_800_000_000;
-        let vk_hash = B256::from_str(CHAINJUMP_PROGRAM_VKEY).unwrap();
+        let vk_hash = B256::from_str(CHAINJUMP_NETWORK_VK_HASH).unwrap();
         let mut attempt = matching_attempt(&config, started_at);
         let mut request = matching_request(&config, &requester, &attempt);
 

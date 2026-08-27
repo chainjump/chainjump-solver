@@ -1,10 +1,28 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-24 UTC. It is
+This record covers offline and read-only validation performed through 2026-08-27 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 
 ## Current worktree validation
+
+On 2026-08-27, the solver's SP1 program identity handling was corrected to keep the two SDK-defined
+representations of the same verifying key separate. Ethereum deployment checks retain the
+BN254-compressed EVM vkey, while Succinct program registration, signed proof requests, durable
+request validation, and requester-history recovery now use the native Network VK hash. A regression
+derives both values from the exact reviewed ELF, checks each pinned value independently, and confirms
+that the two encodings differ. Request-history coverage also rejects the EVM vkey in the Network
+`vk_hash` field. This validation made no paid request and used no network credential.
+
+- The focused exact-ELF identity regression and focused requester-history regression passed.
+- `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 247 tests passed.
+- `cargo check --locked --workspace --all-targets`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check`: passed.
+- `cargo build --release --locked -p chainjump-solver-sp1 --bins` produced both optimized,
+  stripped production binaries; both release `--help` smoke tests passed.
+- `forge fmt --check`, `forge lint`, and `forge test --force`: all 7 solver-owned integration tests
+  passed against the actual pinned sibling contract.
 
 On 2026-08-15, the solver simplification and the subsequent restart, concurrency, settlement, and
 proof-artifact changes were executed under Rust/Cargo 1.97.1 and Foundry 1.7.1. The existing build
@@ -423,8 +441,8 @@ via-IR, optimizer, and metadata settings in `foundry.toml`.
 
 ## Pinned protocol
 
-- On 2026-08-26 the solver was repinned to Chainjump revision
-  `05e0f01d7b5e517fab3e0f6ed677334fbd01846b`. Its shared canonical witness
+- On 2026-08-27 the solver was repinned to Chainjump revision
+  `7180c240bb571da8c93e094d7b042a209b27ca43`. Its shared canonical witness
   encoder/decoder rejects a complete witness above 100,000,000 bytes before
   proof upload while retaining no smaller transaction-component cap.
 - `cargo test --locked --workspace --all-targets -- --test-threads=1`: all 247
@@ -466,8 +484,9 @@ before release.
 
 ## Intentionally open evidence
 
-- No proof exists for the current pinned ELF/vkey in the protocol repository.
-- Current production-input PGU consumption has not been measured by a fulfilled request.
-- No current-vkey mainnet gateway call or deployed Chainjump runtime exists to bind into a real
-  solver configuration.
+- The protocol repository now retains one fulfilled proof for the current pinned ELF/vkey and
+  distinct Succinct Network VK hash. It measured 6,467,335,910 cycles and 7,818,179,563 PGU, passed
+  SP1 local verification, and passed current-proof gateway and production-settlement fork calls
+  through two Ethereum-mainnet providers.
+- No deployed Chainjump runtime exists to bind into a real solver configuration.
 - Independent protocol and solver audits remain external gates.

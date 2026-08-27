@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `05e0f01d7b5e517fab3e0f6ed677334fbd01846b`, and the pinned `randomx-sp1` revision.
+  `7180c240bb571da8c93e094d7b042a209b27ca43`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -25,18 +25,18 @@ a gate that calls for independent evidence.
   RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
   privacy disclosures, and operations.
 - Reproduce the exact 420,624-byte ELF and confirm SHA-256
-  `f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f` and vkey
-  `0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f`.
-- Generate a fresh Groth16 proof for that exact current ELF/vkey, verify it locally with SP1 6.3.1,
-  and perform a read-only Ethereum-mainnet gateway call through the pinned gateway/route. The proof
-  under the protocol's historical evidence directory is for a different identity and is invalid
-  for this gate.
-- Record measured current cycle and PGU consumption and update the hardcoded release cycle/PGU
-  limits plus the configured latency, price, and total-cost caps. Do not use the current constants as
-  measurement evidence.
+  `f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f`, EVM vkey
+  `0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f`, and Succinct Network VK
+  hash `0x0f6509f13403273901bc026e530f493c42af4d7900b2c8bb4d63e9b452a6006f`.
+- Confirm the retained current Groth16 proof under
+  `../chainjump/evidence/current-network-proof`: exact ELF/vkey and network VK hash, SP1 6.3.1 local
+  verification, read-only Ethereum-mainnet gateway calls through two providers, and current-proof
+  production-settlement fork tests. The historical evidence directory remains invalid for this gate.
+- Confirm the measured 6,467,335,910 cycles and 7,818,179,563 PGU fit the hardcoded release limits
+  and configured latency, price, and total-cost caps.
 
-No network proof was generated as part of this solver implementation or offline validation.
-Therefore the fresh-proof/measurement gate is open.
+The current fresh-proof/measurement gate was completed on 2026-08-27 by the protocol repository's
+isolated testing-only requester. That requester is not part of this production solver.
 
 ## 3. Deploy and bind the immutable contract
 

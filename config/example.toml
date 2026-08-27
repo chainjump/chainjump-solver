@@ -245,6 +245,8 @@ fee_reserve_xmr = "0.0001"
 # this floor, the solver periodically sweeps the largest unused unlocked output
 # back to its primary address as 16 uniform outputs. One split increases the
 # count by 15, so maintenance alone can cross this target by at most 14.
+# Allowed range: 1..=120. The ceiling leaves headroom below the approximate
+# 140-input limit for a Monero transaction while a 16-output split is made.
 output_target_count = 100
 
 # Seconds between trusted wallet/daemon checks while waiting for payment

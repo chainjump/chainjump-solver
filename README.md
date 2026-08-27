@@ -217,8 +217,10 @@ complete, healthy window; won swaps continue independently of market-data health
 `maximum_xmr = "5"`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
 strings. The fee reserve also caps one output-maintenance transaction. The example
 `monero.output_target_count = 100` selects the desired account-zero output inventory; it does not
-change `maximum_xmr` or assert that the wallet can fill every concurrent slot. Three proof-request
-timeout windows must leave at least 60 seconds inside
+change `maximum_xmr` or assert that the wallet can fill every concurrent slot. Its accepted range
+is 1 through 120; the ceiling leaves room for the fixed 16-output split below the approximate
+140-input Monero transaction limit. Three proof-request timeout windows must leave at least 60
+seconds inside
 `proof_latency_seconds` for local steps. The example therefore reserves 1,860 seconds for the
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
@@ -288,7 +290,8 @@ frozen before relay. Only this selected source is unavailable to payments.
 
 One successful split adds 15 outputs, so the configured target is a floor and, absent unrelated
 inventory changes, maintenance may overshoot it by at most 14 (for example, 49 → 64 → 79 → 94 →
-109). Only one rebalance transaction is unresolved at a time. Its record is cleared after
+109). Configuration rejects targets above 120; at that ceiling, maintenance alone stops no higher
+than 134. Only one rebalance transaction is unresolved at a time. Its record is cleared after
 inclusion plus one canonical successor, not
 after the new outputs mature. Those locked outputs already count toward the target, and another
 mature output may be split on a later poll while they finish their ten-block wallet lock. Payment

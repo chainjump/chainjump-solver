@@ -57,10 +57,12 @@ concurrency; a large payment may legitimately combine several free outputs.
 The runner reduces future consolidation pressure without treating output count as solvency. When
 confirmed unspent inventory is below `monero.output_target_count`, low-priority maintenance asks the
 official wallet to sweep the largest unlocked, unfrozen key image back to account zero as exactly
-16 outputs. The solver binds the returned raw transaction to that one source, its txid, nonzero fee,
-and 16-output count, then journals the exact raw bytes and relay metadata before freezing the source
-and authorizing relay. The maintenance fee cannot exceed `fee_reserve_xmr`. Only one rebalance may
-be unresolved, and its source is disjoint from every payment reservation. The other outputs remain
+16 outputs. The target is restricted to 1 through 120 to retain headroom below the approximate
+140-input Monero transaction limit. The solver binds the returned raw transaction to that one
+source, its txid, nonzero fee, and 16-output count, then journals the exact raw bytes and relay
+metadata before freezing the source and authorizing relay. The maintenance fee cannot exceed
+`fee_reserve_xmr`. Only one rebalance may be unresolved, and its source is disjoint from every
+payment reservation. The other outputs remain
 eligible for bids; neither a maintenance failure nor the replacements' ten-block lock activates a
 fresh-bid halt. Locked confirmed replacements count toward the target, while clearing recovery
 state requires inclusion plus one canonical successor. No `incoming_transfers` inventory snapshot

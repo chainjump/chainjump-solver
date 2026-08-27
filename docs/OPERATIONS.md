@@ -148,13 +148,16 @@ The `get_balance(strict = false)` preflight read still excludes height-zero pool
 solver does not rely on that aggregate value to distinguish independently spendable outputs.
 
 `monero.output_target_count` controls automatic fragmentation, not exposure or bid sizing. The
-example target is 100. While confirmed unspent inventory is below it, the runner periodically
-prepares one exact `sweep_single` from the largest unlocked, unfrozen output to the wallet primary
-address with 16 outputs. It independently binds the one source, 16-output count, txid, fee, raw
+example target is 100, and startup rejects values outside 1 through 120. The ceiling reserves
+headroom below the approximate 140-input Monero transaction limit for the fixed 16-output split.
+While confirmed unspent inventory is below the target, the runner periodically prepares one exact
+`sweep_single` from the largest unlocked, unfrozen output to the wallet primary address with 16
+outputs. It independently binds the one source, 16-output count, txid, fee, raw
 bytes, and relay metadata, journals the exact transaction, freezes the source, and marks relay
 authorization durably before invoking the wallet. Only one such transaction can be unresolved.
 A successful split adds 15 outputs; algorithmic overshoot through target + 14 is normal when no
-other inventory change intervenes.
+other inventory change intervenes. At the maximum target, maintenance alone therefore stops no
+higher than 134.
 
 All confirmed unspent outputs count, including the 16 locked replacements. The solver retains the
 transaction only through inclusion plus one canonical successor and does not wait ten blocks to

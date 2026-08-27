@@ -12,8 +12,12 @@ authorization and restart state, source/payment disjointness, locked-output inve
 continued fresh-bid admission, and recovery-record removal after one canonical successor. The
 example configuration and operator/security documentation cover the default target of 100, +15
 inventory progression, maximum +14 algorithmic overshoot, and the fact that output count is neither
-solvency nor a relationship to `maximum_xmr`.
+solvency nor a relationship to `maximum_xmr`. Configuration boundary coverage accepts the maximum
+target of 120 and rejects 0 and 121, retaining headroom below the approximate 140-input transaction
+limit for the fixed 16-output split.
 
+- `cargo test --locked -p chainjump-solver config::tests -- --test-threads=1`: all 21 focused
+  configuration tests passed.
 - `cargo test --locked -p chainjump-solver rebalance -- --test-threads=1`: all 10 focused tests
   passed.
 - `cargo test --locked -p chainjump-solver -- --test-threads=1`: 220 core library tests and both

@@ -121,11 +121,11 @@ isolated testing-only requester. That requester is not part of this production s
   Treat 16 as a containment ceiling for serialized SP1 polling, not a throughput recommendation.
   At the selected cap, include up to three ten-second candidate calls per swap in deadline rehearsal;
   the maximum accepted setting permits a 480-second serialized polling round.
-- Review `monero.output_target_count`; the example uses 100. In an unfunded or regtest fixture,
-  start below target and verify successive maintenance transactions each consume only the largest
-  unlocked, unfrozen output and create exactly 16 near-uniform self-owned outputs. Confirm counts
-  progress by 15 and, absent other inventory changes, may stop up to 14 above target; locked
-  confirmed outputs count immediately.
+- Review `monero.output_target_count`; the example uses 100 and startup accepts only 1 through 120.
+  Confirm 121 is rejected. In an unfunded or regtest fixture, start below target and verify
+  successive maintenance transactions each consume only the largest unlocked, unfrozen output and
+  create exactly 16 near-uniform self-owned outputs. Confirm counts progress by 15 and, absent other
+  inventory changes, may stop up to 14 above target; locked confirmed outputs count immediately.
   Hard-kill before journaling, after journaling, after source freeze/store, before relay, and after
   an ambiguous relay response. Verify restart relays or repropagates only the exact stored bytes,
   retains at most one unresolved split, rejects source/payment overlap, and clears the record after

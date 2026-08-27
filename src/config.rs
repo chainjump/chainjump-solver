@@ -23,6 +23,9 @@ const MINIMUM_PROOF_LOCAL_OVERHEAD_SECONDS: u64 = 60;
 const MINIMUM_ETHEREUM_CONFIRMATIONS: u64 = 2;
 /// Containment limit for the currently serialized SP1 status/artifact client.
 const MAXIMUM_CONCURRENT_SWAPS: usize = 16;
+/// Leaves headroom below the approximate 140-input Monero transaction limit
+/// for one fixed 16-output maintenance split.
+const MAXIMUM_OUTPUT_TARGET_COUNT: u32 = 120;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 /// SP1 represents one PROVE token with 18 decimal base units.
 pub const PROVE_WEI_PER_PROVE: u128 = 1_000_000_000_000_000_000;
@@ -205,9 +208,9 @@ pub struct MoneroConfig {
     /// Exact decimal XMR held in addition to each payment amount for fees and
     /// used as the maximum accepted fee for one output-maintenance split.
     pub fee_reserve_xmr: String,
-    /// Desired number of confirmed, unspent account-zero outputs. When the
-    /// inventory is lower, maintenance sweeps its largest unused unlocked
-    /// output into the fixed 16-output fanout.
+    /// Desired number of confirmed, unspent account-zero outputs, from 1
+    /// through 120. When the inventory is lower, maintenance sweeps its largest
+    /// unused unlocked output into the fixed 16-output fanout.
     #[serde(default = "default_output_target_count")]
     pub output_target_count: u32,
     pub payment_poll_seconds: u64,
@@ -583,8 +586,8 @@ impl Config {
             "Monero payment poll period must be within 1..=60 seconds"
         );
         ensure!(
-            self.monero.output_target_count != 0,
-            "Monero output target count must be positive"
+            (1..=MAXIMUM_OUTPUT_TARGET_COUNT).contains(&self.monero.output_target_count),
+            "Monero output target count must be within 1..={MAXIMUM_OUTPUT_TARGET_COUNT}"
         );
 
         ensure!(
@@ -1048,9 +1051,9 @@ fn is_prefixed_address(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, MAXIMUM_CONCURRENT_SWAPS, MINIMUM_ETHEREUM_CONFIRMATIONS, format_xmr,
-        parse_eth_amount, parse_gwei_amount, parse_prove_amount, parse_xmr_amount,
-        read_secret_file,
+        Config, MAXIMUM_CONCURRENT_SWAPS, MAXIMUM_OUTPUT_TARGET_COUNT,
+        MINIMUM_ETHEREUM_CONFIRMATIONS, format_xmr, parse_eth_amount, parse_gwei_amount,
+        parse_prove_amount, parse_xmr_amount, read_secret_file,
     };
     use crate::{ETHEREUM_BLOCK_SECONDS, MONERO_BLOCK_SECONDS};
     use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
@@ -1288,6 +1291,15 @@ mod tests {
         let mut config = valid_config();
         config.monero.output_target_count = 0;
         assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.monero.output_target_count = MAXIMUM_OUTPUT_TARGET_COUNT;
+        config.validate().unwrap();
+
+        let mut config = valid_config();
+        config.monero.output_target_count = MAXIMUM_OUTPUT_TARGET_COUNT + 1;
+        let error = config.validate().unwrap_err();
+        assert!(format!("{error:#}").contains("must be within 1..=120"));
 
         let mut config = valid_config();
         config.policy.timing_safety_margin_seconds = MONERO_BLOCK_SECONDS - 1;

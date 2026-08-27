@@ -174,8 +174,10 @@ principal `P` ETH, multiplier `M`, and fixed subtraction `S` XMR, the bid is
 `floor_to_12_decimals(P × weighted_rate × M) - S`. The example config sets
 `pricing.bid_price_multiplier = "0.99"` and `pricing.bid_fixed_subtraction_xmr = "0.003"`.
 Both are strings so parsing remains exact and no floating-point value enters bid arithmetic. The
-positive fixed XMR subtraction is the primary, manually selected all-in allowance for transaction
-fees, proof requests, profit, and other per-swap costs or risks.
+fixed XMR subtraction is the primary, manually selected all-in allowance for transaction fees,
+proof requests, profit, and other per-swap costs or risks. It may be exactly zero for a deliberate
+test configuration; doing so disables this manual allowance but does not disable the independent
+wallet-fee, EVM gas/bond, and PROVE balance and exposure checks.
 
 `policy.enable_eth_profitability_check` optionally adds the separate ETH-denominated affordability
 model using `minimum_profit_eth`, `estimated_proof_cost_eth`, and `estimated_evm_cost_eth`. It

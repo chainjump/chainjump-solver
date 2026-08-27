@@ -262,11 +262,13 @@ request_timeout_seconds = 10
 # multiplier) minus bid_fixed_subtraction_xmr.
 bid_price_multiplier = "0.99"
 
-# Positive exact XMR amount manually subtracted from every bid after applying
+# Nonnegative exact XMR amount manually subtracted from every bid after applying
 # the price multiplier. This is the primary, all-in per-swap allowance for the
 # Monero fee, EVM bid and settlement gas, possible proof requests, desired
-# profit, and any other operator-priced cost or risk. It must be nonzero. An
-# opportunity is rejected if the discounted amount does not exceed it.
+# profit, and any other operator-priced cost or risk. Zero explicitly disables
+# this manual deduction; independent wallet-fee, gas, bond, and PROVE capacity
+# checks still apply. An opportunity is rejected if the discounted amount does
+# not exceed the configured subtraction.
 bid_fixed_subtraction_xmr = "0.003"
 
 [policy]

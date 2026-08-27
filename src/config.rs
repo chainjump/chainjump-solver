@@ -181,9 +181,7 @@ impl PricingConfig {
     }
 
     pub fn bid_fixed_subtraction_atomic(&self) -> Result<u64> {
-        let amount = parse_xmr_amount(&self.bid_fixed_subtraction_xmr, "fixed bid subtraction")?;
-        ensure!(amount != 0, "fixed bid subtraction must be positive");
-        Ok(amount)
+        parse_xmr_amount(&self.bid_fixed_subtraction_xmr, "fixed bid subtraction")
     }
 }
 
@@ -1481,7 +1479,18 @@ mod tests {
             assert!(config.validate().is_err(), "accepted {multiplier}");
         }
 
-        for subtraction in ["0", "0.0030", ".003", "0.0000000000001"] {
+        let mut zero_subtraction = valid_config();
+        zero_subtraction.pricing.bid_fixed_subtraction_xmr = "0".to_owned();
+        assert_eq!(
+            zero_subtraction
+                .pricing
+                .bid_fixed_subtraction_atomic()
+                .unwrap(),
+            0
+        );
+        zero_subtraction.validate().unwrap();
+
+        for subtraction in ["0.0030", ".003", "0.0000000000001"] {
             let mut config = valid_config();
             config.pricing.bid_fixed_subtraction_xmr = subtraction.to_owned();
             assert!(config.validate().is_err(), "accepted {subtraction}");

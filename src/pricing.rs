@@ -859,6 +859,17 @@ mod tests {
                 .unwrap(),
             9_900_000_000_000
         );
+
+        let zero_subtraction = PricingConfig {
+            bid_fixed_subtraction_xmr: "0".to_owned(),
+            ..pricing()
+        };
+        assert_eq!(
+            quote("3000", "150", "3000", "150")
+                .bid_xmr_atomic(&zero_subtraction, one_eth)
+                .unwrap(),
+            19_800_000_000_000
+        );
     }
 
     #[test]

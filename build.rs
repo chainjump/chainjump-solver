@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const REVIEWED_PROTOCOL_REVISION: &str = "7180c240bb571da8c93e094d7b042a209b27ca43";
+const REVIEWED_PROTOCOL_REVISION: &str = "5f7c903ab0bed6b81cf9c48d2a678a5fa8046224";
 
 fn main() {
     println!("cargo:rerun-if-changed=../chainjump/Cargo.toml");

@@ -425,8 +425,10 @@ impl MoneroDaemon {
                     "decode_as_json": false,
                     "prune": prune,
                     // Monero leaves `as_hex` empty whenever `split` is true.
-                    // Payment transactions need the split-pruned form, while
-                    // miner transactions need the complete `as_hex` blob.
+                    // Payment transactions need the split-pruned form. A
+                    // miner transaction is requested unsplit, although some
+                    // monerod releases still put its complete (non-prunable)
+                    // coinbase blob in `pruned_as_hex`.
                     "split": prune,
                 }),
             )

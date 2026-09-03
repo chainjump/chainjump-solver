@@ -251,7 +251,20 @@ impl<'a> WitnessBuilder<'a> {
                     .eq_ignore_ascii_case(&payment_block.miner_tx_hash),
             "daemon returned the wrong miner transaction"
         );
-        let miner_transaction = decode_hex_nonempty(&miner_tx.as_hex, "miner transaction")?;
+        // Some monerod releases return a coinbase transaction in
+        // `pruned_as_hex` even when `prune` and `split` are false. Coinbase
+        // transactions have no prunable RingCT data, so that field still
+        // contains the complete transaction required by the predicate.
+        let miner_transaction_hex = if miner_tx.as_hex.is_empty() {
+            tracing::debug!(
+                event = "monero_miner_transaction_split_response",
+                "using complete coinbase transaction returned in pruned_as_hex"
+            );
+            &miner_tx.pruned_as_hex
+        } else {
+            &miner_tx.as_hex
+        };
+        let miner_transaction = decode_hex_nonempty(miner_transaction_hex, "miner transaction")?;
 
         let mut leaves = Vec::with_capacity(payment_block.tx_hashes.len() + 1);
         leaves.push(decode_hash(&payment_block.miner_tx_hash, "miner txid")?);
@@ -1588,7 +1601,11 @@ mod tests {
                     assert_eq!(body["prune"], false);
                     assert_eq!(body["split"], false);
                     json!({
-                        "as_hex": hex::encode(&fixture.miner_transaction),
+                        // Some monerod releases use the split response for a
+                        // coinbase transaction even when both request flags
+                        // are false. It is complete because coinbase has no
+                        // prunable RingCT data.
+                        "pruned_as_hex": hex::encode(&fixture.miner_transaction),
                         "tx_hash": hex::encode(fixture.miner_txid),
                         "block_height": fixture.payment_height,
                         "in_pool": false,

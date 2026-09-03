@@ -215,7 +215,9 @@ complete, healthy window; won swaps continue independently of market-data health
 
 `maximum_bond_eth` and `maximum_xmr` are independent loss-exposure caps. The example XMR cap is
 `maximum_xmr = "5"`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
-strings. The fee reserve also caps one output-maintenance transaction. The example
+strings. The example reserve is `0.001` XMR. It is charged in bid economics, required as unlocked
+payment headroom, and caps both payment and output-maintenance transaction fees; it is not a
+minimum wallet balance retained after a transaction. The example
 `monero.output_target_count = 100` selects the desired account-zero output inventory; it does not
 change `maximum_xmr` or assert that the wallet can fill every concurrent slot. Its accepted range
 is 1 through 120; the ceiling leaves room for the fixed 16-output split below the approximate

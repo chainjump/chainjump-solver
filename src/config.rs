@@ -1504,8 +1504,8 @@ mod tests {
             config.policy.maximum_xmr_atomic().unwrap(),
             5_000_000_000_000
         );
-        assert_eq!(config.monero.fee_reserve_xmr, "0.0001");
-        assert_eq!(config.monero.fee_reserve_atomic().unwrap(), 100_000_000);
+        assert_eq!(config.monero.fee_reserve_xmr, "0.001");
+        assert_eq!(config.monero.fee_reserve_atomic().unwrap(), 1_000_000_000);
         assert_eq!(parse_xmr_amount("5", "test").unwrap(), 5_000_000_000_000);
         assert_eq!(format_xmr(5_000_000_000_000), "5");
         assert_eq!(format_xmr(3_000_000_000), "0.003");

@@ -238,8 +238,9 @@ transfer_priority = 2
 # Positive XMR reserved on top of every proposed payment for its transaction
 # fee. The wallet must have payment + reserve unlocked, the full reserve is
 # charged in profitability checks, and construction fails if the actual fee
-# exceeds it. The same value caps the fee of one output-maintenance split.
-fee_reserve_xmr = "0.0001"
+# exceeds it. The same value caps the fee of one output-maintenance split. It
+# is not a minimum balance retained after a transaction.
+fee_reserve_xmr = "0.001"
 
 # Desired confirmed, unspent output inventory in account zero. While below
 # this floor, the solver periodically sweeps the largest unused unlocked output

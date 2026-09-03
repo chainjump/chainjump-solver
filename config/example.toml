@@ -419,8 +419,10 @@ auction_timeout_seconds = 180
 # be positive and no greater than auction_timeout_seconds.
 minimum_auction_period_seconds = 15
 
-# Greatest accepted age, in seconds, of the SP1 network's market-price quote
-# when authorizing a paid request. Allowed range: 1..=600.
+# Age, in seconds, at which the SP1 network's advisory market-price quote emits
+# a warning. A quiet quote may retain an old timestamp; current auction
+# parameters and the configured hard price and total-cost caps remain enforced.
+# Allowed range: 1..=600.
 maximum_market_price_age_seconds = 120
 
 # Maximum exact PROVE price per 1,000,000,000 prover gas units (PGU). It is

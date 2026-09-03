@@ -3032,10 +3032,17 @@ async fn query_quote(
         market.as_of <= now.saturating_add(30),
         "SP1 market quote timestamp is implausibly far in the future"
     );
-    ensure!(
-        now.saturating_sub(market.as_of) <= config.proof.maximum_market_price_age_seconds,
-        "SP1 market quote is stale"
-    );
+    let market_price_age_seconds = now.saturating_sub(market.as_of);
+    if market_price_age_seconds > config.proof.maximum_market_price_age_seconds {
+        tracing::warn!(
+            event = "sp1_market_quote_stale",
+            market_price_as_of = market.as_of,
+            market_price_age_seconds,
+            configured.maximum_market_price_age_seconds =
+                config.proof.maximum_market_price_age_seconds,
+            "SP1 market signal is older than the warning threshold; current auction parameters and hard request-cost caps remain enforced"
+        );
+    }
     ensure!(
         market.wei <= u128::from(maximum_price_per_pgu_wei),
         "current SP1 market price exceeds the configured cap"
@@ -3102,7 +3109,7 @@ async fn query_quote(
         balance.wei = quote.balance_wei,
         market_price_per_pgu.wei = quote.market_price_per_pgu_wei,
         market_price_as_of = quote.market_price_as_of,
-        market_price_age_seconds = now.saturating_sub(quote.market_price_as_of),
+        market_price_age_seconds,
         rpc_base_fee.wei = quote.base_fee_wei,
         configured_price_per_pgu.wei = quote.configured_price_per_pgu_wei,
         network_tick_size.wei = params.tick_size,

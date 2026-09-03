@@ -704,7 +704,7 @@ impl Config {
         );
         ensure!(
             (1..=600).contains(&self.proof.maximum_market_price_age_seconds),
-            "proof market-price age limit must be within 1..=600 seconds"
+            "proof market-price warning age must be within 1..=600 seconds"
         );
         ensure!(
             self.proof.maximum_price_per_pgu_wei()? != 0,

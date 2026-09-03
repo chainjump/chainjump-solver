@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use chainjump_solver::runner::run;
+use chainjump_solver::runner::{run, run_with_deployment_test_bid_hold};
 use chainjump_solver::{
     Config, ProcessClients,
     artifacts::ArtifactPaths,
@@ -33,7 +33,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Continuously discover, bid, pay, prove, and settle every viable swap.
-    Run,
+    Run {
+        /// TESTING ONLY: pause swaps after canonical bid confirmation.
+        ///
+        /// This deployment-harness control has no role in the Chainjump protocol.
+        #[arg(long)]
+        deployment_test_hold_after_bid: bool,
+    },
     /// Validate configuration without contacting any network.
     CheckConfig,
     /// Print non-secret durable state for one swap.
@@ -111,7 +117,15 @@ async fn main() -> Result<()> {
 
     let result: Result<()> = async {
         match cli.command {
-            Command::Run => run(&config, Arc::new(Sp1ProofService::new()?)).await?,
+            Command::Run {
+                deployment_test_hold_after_bid: true,
+            } => {
+                run_with_deployment_test_bid_hold(&config, Arc::new(Sp1ProofService::new()?))
+                    .await?
+            }
+            Command::Run {
+                deployment_test_hold_after_bid: false,
+            } => run(&config, Arc::new(Sp1ProofService::new()?)).await?,
             Command::CheckConfig => {
                 unreachable!("check-config returned before logging initialization")
             }
@@ -258,7 +272,7 @@ async fn main() -> Result<()> {
 impl Command {
     const fn name(&self) -> &'static str {
         match self {
-            Self::Run => "run",
+            Self::Run { .. } => "run",
             Self::CheckConfig => "check-config",
             Self::Status { .. } => "status",
             Self::ResumeBidding { .. } => "resume-bidding",

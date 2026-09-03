@@ -400,6 +400,12 @@ cargo build --release --locked -p chainjump-solver-sp1 --bins
 That uses the default `config/solver.toml`; pass `--config PATH` only when the production file lives
 elsewhere.
 
+The `run --deployment-test-hold-after-bid` option is test instrumentation for the separate
+deployment harness. It pauses each swap after its bid is durably confirmed and before award
+confirmation or Monero relay, allowing that harness to attest a concurrent-bid boundary. The
+option is disabled by default, does not alter durable swap state, and plays no role in the
+Chainjump protocol or in an ordinary solver deployment. Never enable it for a live solver.
+
 The command continuously scans `IntentCreated` logs through a freshly selected provider with a
 stable range-end anchor. It admits up to `maximum_concurrent_swaps` and runs one independently
 resumable task for each. Existing commitments still run if the operator later lowers the cap.

@@ -66,12 +66,34 @@ enum NextAction {
 /// Discover intents forever and run a bounded set of nonterminal swaps.
 /// Committed work is never pruned and remains resumable across Ctrl-C/restart.
 pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Result<()> {
+    run_inner(config, proof_service, false).await
+}
+
+/// Run with a deployment-harness-only hold after each canonical bid.
+///
+/// This test instrumentation has no role in the Chainjump protocol or an
+/// ordinary solver deployment. The normal [`run`] entry point never enables
+/// it, and the hold does not change durable swap state.
+#[doc(hidden)]
+pub async fn run_with_deployment_test_bid_hold(
+    config: &Config,
+    proof_service: Arc<dyn ProofService>,
+) -> Result<()> {
+    run_inner(config, proof_service, true).await
+}
+
+async fn run_inner(
+    config: &Config,
+    proof_service: Arc<dyn ProofService>,
+    deployment_test_hold_after_bid: bool,
+) -> Result<()> {
     tracing::info!(
         event = "runner_initializing",
         ethereum.provider_count = config.ethereum.secondary_rpc_urls.len() + 1,
         ethereum.confirmations = config.ethereum.confirmations,
         monero.relay_provider_count = config.monero.rebroadcast_daemon_urls.len(),
         concurrency.limit = config.policy.maximum_concurrent_swaps,
+        deployment_test.hold_after_bid = deployment_test_hold_after_bid,
         state.path = %config.storage.state_file.display(),
         "autonomous runner is initializing"
     );
@@ -141,6 +163,7 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                                 worker_proof_service.as_ref(),
                                 swap_id,
                                 None,
+                                deployment_test_hold_after_bid,
                             )
                             .await,
                         )
@@ -219,6 +242,7 @@ pub async fn run(config: &Config, proof_service: Arc<dyn ProofService>) -> Resul
                                             worker_proof_service.as_ref(),
                                             swap_id,
                                             Some(candidate),
+                                            deployment_test_hold_after_bid,
                                         )
                                         .await,
                                     )
@@ -470,10 +494,12 @@ async fn run_swap(
     proof_service: &dyn ProofService,
     swap_id: [u8; 32],
     candidate: Option<IntentCandidate>,
+    deployment_test_hold_after_bid: bool,
 ) -> Result<()> {
     let retry_delay = Duration::from_secs(config.pricing.poll_seconds);
     let mut last_phase = None;
     let mut last_error = None;
+    let mut deployment_test_hold_logged = false;
 
     tracing::debug!(
         event = "swap_worker_started",
@@ -503,6 +529,19 @@ async fn run_swap(
             );
             last_phase = Some(current.phase);
             last_error = None;
+        }
+
+        if deployment_test_hold_after_bid && current.phase == PaymentPhase::BidConfirmed {
+            if !deployment_test_hold_logged {
+                tracing::warn!(
+                    event = "deployment_test_bid_hold_active",
+                    phase = ?current.phase,
+                    "TESTING ONLY: holding a canonical bid before award confirmation"
+                );
+                deployment_test_hold_logged = true;
+            }
+            sleep(retry_delay).await;
+            continue;
         }
 
         let action = next_action(current.phase);

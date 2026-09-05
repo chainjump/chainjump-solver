@@ -65,7 +65,7 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: f668f9cfb547499dc297dfc0295b182f85ae7b47
+chainjump revision: 4980dbc53b94183ff64b1e6465b9ba6d1ac7fae2
 guest ELF SHA-256:  be153ce017264b9724a3111fa2d166d24cec7e224f8528c3503a7e975c592bac
 EVM program vkey:   0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656
 network VK hash:    0x0415274347f0cfd930afde5e7359e295288d923d526e1c8941fa77244b1ad656

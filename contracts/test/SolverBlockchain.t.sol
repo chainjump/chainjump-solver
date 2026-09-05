@@ -85,7 +85,7 @@ contract SolverBlockchainTest is Test {
         assertTrue(settlementSuccess);
         assertEq(SOLVER.balance - before, 11 ether);
         assertTrue(swap.usedTxid(txid));
-        assertTrue(swap.usedOutputKey(OUTPUT_KEY));
+        assertTrue(swap.usedOutputKey(keccak256(abi.encode(recipient, OUTPUT_KEY))));
         assertEq(address(swap).balance, 0);
         vm.expectRevert(EthXmrIntentSwap.SwapNotFound.selector);
         swap.getSwap(swapId);
@@ -147,7 +147,7 @@ contract SolverBlockchainTest is Test {
         );
         swap.settle(swapId, txid, OUTPUT_KEY, proof);
         assertTrue(swap.usedTxid(txid));
-        assertTrue(swap.usedOutputKey(OUTPUT_KEY));
+        assertTrue(swap.usedOutputKey(keccak256(abi.encode(recipient, OUTPUT_KEY))));
     }
 
     function testWrongProofRoutePreservesLiveState() public {

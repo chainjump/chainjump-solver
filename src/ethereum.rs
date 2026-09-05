@@ -19,7 +19,7 @@ use alloy::{
     rpc::types::AccessList,
     signers::{SignerSync as _, local::PrivateKeySigner},
     sol,
-    sol_types::{SolCall as _, SolError as _, SolInterface as _},
+    sol_types::{SolCall as _, SolError as _, SolInterface as _, SolValue as _},
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -56,7 +56,7 @@ sol! {
         function placeBid(bytes32 swapId, uint64 bidXmrAmount) external payable;
         function settle(bytes32 swapId, bytes32 txid, bytes32 outputKey, bytes calldata proof) external;
         function usedTxid(bytes32 txid) external view returns (bool consumed);
-        function usedOutputKey(bytes32 outputKey) external view returns (bool consumed);
+        function usedOutputKey(bytes32 nullifier) external view returns (bool consumed);
         function SP1_VERIFIER() external view returns (address verifier);
         function PROGRAM_VKEY() external view returns (bytes32 vkey);
         function BOND_BPS() external view returns (uint32 bondBps);
@@ -1574,7 +1574,7 @@ impl ChainjumpContract {
                         &operation,
                         address,
                         IEthXmrIntentSwap::usedOutputKeyCall {
-                            outputKey: B256::from(output_key),
+                            nullifier: output_key_nullifier(&live.recipient_address, output_key),
                         },
                     )
                     .await?
@@ -2338,6 +2338,17 @@ where
     C::abi_decode_returns(&output)
         .context("decoding immutable getter")
         .provider_failure()
+}
+
+/// Match Solidity's keccak256(abi.encode(bytes recipientAddress, bytes32 outputKey)).
+fn output_key_nullifier(recipient_address: &[u8], output_key: [u8; 32]) -> B256 {
+    keccak256(
+        (
+            Bytes::copy_from_slice(recipient_address),
+            B256::from(output_key),
+        )
+            .abi_encode_params(),
+    )
 }
 
 fn decode_live_swap(output: &[u8]) -> Result<LiveSwap> {
@@ -3364,60 +3375,94 @@ mod tests {
         secondary.join().unwrap();
     }
 
+    #[test]
+    fn output_key_nullifier_matches_solidity_fixture() {
+        let recipient = b"4AdjxfpurQh3jkGXBaUCK19GEkqd6h4AfeYK9bfu4JT9eRNGSunPdhd43yGQYLWKxshBnnq8nRkFfPcUwfqpihwJM2iZnGr";
+        let output_key =
+            B256::from_str("9dca9c06dd993da5bd9b83bb90187e0980511ea4d0cce411469c1d1e4702b256")
+                .unwrap();
+        // Also asserted with Solidity abi.encode in EthXmrIntentSwap.t.sol.
+        let expected =
+            B256::from_str("d2fb92cffa0569989d39c8b55d8b20178b36ce24900b5d0e7741b11ca194299b")
+                .unwrap();
+        assert_eq!(output_key_nullifier(recipient, output_key.0), expected);
+        assert_ne!(output_key_nullifier(recipient, [0x33; 32]), expected);
+    }
+
     #[tokio::test]
-    async fn proof_context_detects_consumed_output_with_fresh_txid_at_one_block_hash() {
+    async fn proof_context_scopes_output_usage_to_live_recipient_at_one_block_hash() {
         let swap_id = [0x14; 32];
         let txid = [0x15; 32];
-        let output_key = [0x16; 32];
+        let output_key =
+            B256::from_str("9dca9c06dd993da5bd9b83bb90187e0980511ea4d0cce411469c1d1e4702b256")
+                .unwrap()
+                .0;
         let head_hash = B256::repeat_byte(0xb2);
-        let expected = sample_live_swap();
-        let used_calldata = IEthXmrIntentSwap::usedTxidCall {
-            txid: B256::from(txid),
+        // One key is consumed for the first recipient but unused for the second.
+        // Fixed Solidity-compatible hashes keep the RPC expectation independent
+        // of the production hash helper and catch use of a stale recipient.
+        for (recipient, nullifier, output_used) in [
+            (
+                b"4AdjxfpurQh3jkGXBaUCK19GEkqd6h4AfeYK9bfu4JT9eRNGSunPdhd43yGQYLWKxshBnnq8nRkFfPcUwfqpihwJM2iZnGr",
+                "d2fb92cffa0569989d39c8b55d8b20178b36ce24900b5d0e7741b11ca194299b",
+                true,
+            ),
+            (
+                b"4ADT1BtbxqEWeMKp9GgPr2NeyJXXtNxvoDawpyA4WpzFcGcoHUvXeijE66DNfohE9r1bQYaBiQjEtKE7CtkTdLwiDznFzra",
+                "6353e2f497d731dd06e7e7eac24c97d83a0f19273f984a4606495be05c3f0d32",
+                false,
+            ),
+        ] {
+            let mut expected = sample_live_swap();
+            expected.recipient_address = recipient.to_vec();
+            let used_calldata = IEthXmrIntentSwap::usedTxidCall {
+                txid: B256::from(txid),
+            }
+            .abi_encode();
+            let unused_txid = IEthXmrIntentSwap::usedTxidCall::abi_encode_returns(&false);
+            let (url, server) = serve_rpc(vec![
+                RpcExpectation {
+                    method: "eth_getBlockByNumber",
+                    params: json!(["latest", false]),
+                    result: rpc_block(101, head_hash),
+                },
+                live_swap_expectation(swap_id, &expected, head_hash),
+                RpcExpectation {
+                    method: "eth_call",
+                    params: json!([{
+                        "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                        "data": format!("0x{}", hex::encode(used_calldata)),
+                    }, canonical_block(head_hash)]),
+                    result: json!(format!("0x{}", hex::encode(unused_txid))),
+                },
+                RpcExpectation {
+                    method: "eth_call",
+                    params: json!([{
+                        "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                        "data": format!("0x{}", hex::encode(IEthXmrIntentSwap::usedOutputKeyCall {
+                            nullifier: B256::from_str(nullifier).unwrap(),
+                        }.abi_encode())),
+                    }, canonical_block(head_hash)]),
+                    result: json!(format!(
+                        "0x{}",
+                        hex::encode(IEthXmrIntentSwap::usedOutputKeyCall::abi_encode_returns(
+                            &output_used
+                        ))
+                    )),
+                },
+            ]);
+            let contract = test_contract(url, 2);
+
+            let (snapshot, used) = contract
+                .live_swap_and_payment_usage(swap_id, txid, Some(output_key))
+                .await
+                .unwrap();
+
+            assert_eq!(snapshot.live, expected);
+            assert_eq!(snapshot.clock.hash, head_hash);
+            assert_eq!(used, output_used);
+            server.join().unwrap();
         }
-        .abi_encode();
-        let used_output = IEthXmrIntentSwap::usedTxidCall::abi_encode_returns(&false);
-        let (url, server) = serve_rpc(vec![
-            RpcExpectation {
-                method: "eth_getBlockByNumber",
-                params: json!(["latest", false]),
-                result: rpc_block(101, head_hash),
-            },
-            live_swap_expectation(swap_id, &expected, head_hash),
-            RpcExpectation {
-                method: "eth_call",
-                params: json!([{
-                    "to": format!("{:#x}", Address::repeat_byte(0x88)),
-                    "data": format!("0x{}", hex::encode(used_calldata)),
-                }, canonical_block(head_hash)]),
-                result: json!(format!("0x{}", hex::encode(used_output))),
-            },
-            RpcExpectation {
-                method: "eth_call",
-                params: json!([{
-                    "to": format!("{:#x}", Address::repeat_byte(0x88)),
-                    "data": format!("0x{}", hex::encode(IEthXmrIntentSwap::usedOutputKeyCall {
-                        outputKey: B256::from(output_key),
-                    }.abi_encode())),
-                }, canonical_block(head_hash)]),
-                result: json!(format!(
-                    "0x{}",
-                    hex::encode(IEthXmrIntentSwap::usedOutputKeyCall::abi_encode_returns(
-                        &true
-                    ))
-                )),
-            },
-        ]);
-        let contract = test_contract(url, 2);
-
-        let (snapshot, used) = contract
-            .live_swap_and_payment_usage(swap_id, txid, Some(output_key))
-            .await
-            .unwrap();
-
-        assert_eq!(snapshot.live, expected);
-        assert_eq!(snapshot.clock.hash, head_hash);
-        assert!(used);
-        server.join().unwrap();
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `83c04fe1bd2d3ea08e3a4262de737b6728585beb`, and the pinned `randomx-sp1` revision.
+  `19a2be86291e0ac598f016a07c574afc2574737c`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -42,6 +42,10 @@ requester can obtain the release evidence; it is not part of this production sol
 
 - Use a new v0.5 deployment and its matching solver release. Finish old deployments' swaps with
   their matching release; journals and witness state without an output key cannot migrate.
+- The deployment must include the recipient-bound output nullifier:
+  `usedOutputKey(bytes32)` takes `keccak256(abi.encode(recipientAddress, outputKey))`.
+  Its unchanged selector does not distinguish the earlier raw-key behavior. Pin the reviewed
+  runtime for the new contract; the guest ELF and both verification keys remain unchanged.
 
 - Follow `../chainjump/docs/DEPLOYMENT.md`; independently review constructor values, deployer,
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.

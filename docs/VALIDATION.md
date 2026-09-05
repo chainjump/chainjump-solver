@@ -1,5 +1,32 @@
 # Local validation record
 
+## Recipient-bound output nullifier (2026-09-05 UTC)
+
+The solver pins protocol commit `19a2be86291e0ac598f016a07c574afc2574737c`.
+Its output-usage lookup now hashes the exact live recipient bytes and durable
+raw output key using Solidity-compatible `abi.encode(bytes,bytes32)`. The
+recipient and both usage flags come from the same canonical-block snapshot.
+The guest ELF, both vkeys, witness/state formats, journal, settlement calldata,
+and dependencies are unchanged.
+
+- `cargo test --locked -p chainjump-solver -j 2`: all 222 core unit tests and
+  both integration tests passed. The new fixed hash fixture matches Solidity;
+  the RPC regression verifies consumed and unused results for two recipients
+  sharing an output key, using independent expected nullifier values.
+- `cargo clippy --release --workspace --all-targets --locked -j 2 -- -D warnings`
+  passed, including the SP1 adapter. Cargo still reports the existing upstream
+  future-compatibility notice for `proc-macro-error2` 2.0.1.
+- `cargo fmt --all -- --check`, `forge fmt --check`, and `forge lint` passed.
+- All seven solver-owned Foundry tests passed against the updated production
+  contract. Its separate protocol suite passed 42 tests, including recipient
+  isolation, same-recipient replay rejection, rollback, and both invariants;
+  four optional mainnet fork tests were skipped without an RPC URL.
+
+No deployment, proof generation, or Ethereum/Monero transaction was performed.
+The new contract requires the matching solver lookup despite retaining the
+same ABI selectors. Deployment remains deferred. The records below describe
+earlier protocol revisions.
+
 ## RandomX v0.1.1 compatibility (2026-09-05 UTC)
 
 The solver pins protocol commit `83c04fe1bd2d3ea08e3a4262de737b6728585beb`,

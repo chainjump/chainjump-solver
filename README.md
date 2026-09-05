@@ -65,7 +65,7 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 83c04fe1bd2d3ea08e3a4262de737b6728585beb
+chainjump revision: 19a2be86291e0ac598f016a07c574afc2574737c
 guest ELF SHA-256:  69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6
 EVM program vkey:   0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d
 network VK hash:    0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d
@@ -81,9 +81,13 @@ The guest includes RandomX v0.1.1's superscalar correction. Its public journal a
 ABI remain v0.5, but its ELF and both verification-key identifiers change. This release requires
 a new immutable deployment using that guest. Old guest proofs
 and witness records without the output key cannot be reused. Finish existing swaps with their
-matching release before switching deployments. Recipient addresses remain reusable: the contract
-consumes selected output keys, independently of addresses and txids, only on successful settlement.
-Collisions with outputs never settled by that deployment remain outside this protection.
+matching release before switching deployments. The contract now consumes
+`keccak256(abi.encode(recipientAddress, outputKey))` on successful settlement, and the solver
+queries that hash using the recipient from the live canonical-block snapshot. This protocol
+change requires a new contract and matching solver, while preserving the guest ELF, both vkeys,
+the journal, and settlement ABI. A duplicate key for another recipient cannot consume this
+recipient's payment; duplicate keys for the same recipient are still rejected. Collisions across
+different recipients or with outputs never settled here remain outside the uniqueness guarantee.
 
 The sibling layout is deliberate: the solver compiles the predicate's own `Witness` and
 `PublicValues` types instead of maintaining a second wire-format implementation. Do not build a

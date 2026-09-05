@@ -7,8 +7,12 @@ For v0.5, witness construction persists the selected output key returned by the
 shared predicate. Proof verification binds it into the exact 352-byte journal,
 settlement signs it as calldata, and recovery rejects a different key. Before
 paid proof work, both `usedTxid` and `usedOutputKey` are read with the live award
-at one canonical block hash. Contract regressions cover distinct txids with one
-key, payout rollback, and fresh outputs to the same recipient address.
+at one canonical block hash. The output lookup uses
+`keccak256(abi.encode(live.recipientAddress, outputKey))`, with the live recipient
+from that same snapshot. Contract regressions cover same-recipient replay,
+different-recipient isolation, global txid rejection, payout rollback, and fresh
+outputs to the same recipient. Rust/Solidity fixtures agree on the exact hash;
+the raw output key remains in durable state, proof journals, and settlement calldata.
 
 | Specification requirement | Implementation boundary | Local evidence |
 | --- | --- | --- |

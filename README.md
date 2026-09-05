@@ -1,16 +1,15 @@
 # Chainjump solver
 
-This repository is the deployment-candidate host-side solver for Chainjump protocol v0.4. It
+This repository is the deployment-candidate host-side solver for Chainjump protocol v0.5. It
 prepares and reserves one ordinary Monero payment before bidding in the ETH-to-XMR auction, relays
 that exact transaction only after the award is final, constructs
 the fixed guest witness, submits a resumable SP1 Groth16 request, and settles the immutable
 Ethereum contract.
 
 This implementation is not yet an approval to use real funds. The current offline Rust and
-solver-owned Solidity suites pass, and the sibling protocol repository retains a fulfilled proof
-for the pinned current ELF and key identities plus successful local and Ethereum-mainnet verification. Independent
-cryptographic, Solidity, economic, privacy, and operational review remains required. The isolated
-release-evidence requester, not this production solver, generated that proof. See
+solver-owned Solidity suites pass. A fresh fulfilled proof for the v0.5 ELF and key identities
+remains a deployment gate; retained v0.4 proofs do not cover the new journal. Independent
+cryptographic, Solidity, economic, privacy, and operational review remains required. See
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
 [docs/VALIDATION.md](docs/VALIDATION.md) for local evidence. The solver-facing specification mapping
 is recorded in [docs/SPEC_TRACEABILITY.md](docs/SPEC_TRACEABILITY.md). The intentionally narrow
@@ -31,8 +30,10 @@ The solver is fail-closed around money-moving actions:
 - the Monero transaction is created with `do_not_relay`; its official-wallet metadata, exact raw
   bytes, and locally derived `OutProofV2` are persisted together before relay, and the raw bytes,
   fee, transaction keys, proof, and wallet-returned txid are cross-bound;
-- downloaded proofs are checked against the exact 320-byte journal and verified locally before
-  settlement; and
+- downloaded proofs are checked against the exact 352-byte journal, including the authenticated
+  selected output key, and verified locally before settlement. The key is persisted with the
+  witness and bound to recovered settlement calldata; both payment nullifiers are checked before
+  paid proving; and
 - durable state is bound to Ethereum mainnet, the contract, and the address derived from the actual
   EVM key; account-zero wallet readiness, the requester derived from its key, runtime, gateway,
   guest vkey, verifier route, and proof-request limits are checked before use.
@@ -64,10 +65,10 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 5f7c903ab0bed6b81cf9c48d2a678a5fa8046224
-guest ELF SHA-256:  f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f
-EVM program vkey:   0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f
-network VK hash:    0x0f6509f13403273901bc026e530f493c42af4d7900b2c8bb4d63e9b452a6006f
+chainjump revision: f668f9cfb547499dc297dfc0295b182f85ae7b47
+guest ELF SHA-256:  be153ce017264b9724a3111fa2d166d24cec7e224f8528c3503a7e975c592bac
+EVM program vkey:   0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656
+network VK hash:    0x0415274347f0cfd930afde5e7359e295288d923d526e1c8941fa77244b1ad656
 ```
 
 These are distinct SP1 encodings of the same verifying key. The contract uses
@@ -75,6 +76,12 @@ the BN254-compressed EVM vkey; Succinct program registration, signed requests,
 and history filters use the native network hash. Local SP1 verification uses
 the full verifying key. Both identifiers are derived from and checked against
 the pinned ELF.
+
+This release requires the v0.5 settlement ABI and a new immutable deployment. Old guest proofs
+and witness records without the output key cannot be reused. Finish existing swaps with their
+matching release before switching deployments. Recipient addresses remain reusable: the contract
+consumes selected output keys, independently of addresses and txids, only on successful settlement.
+Collisions with outputs never settled by that deployment remain outside this protection.
 
 The sibling layout is deliberate: the solver compiles the predicate's own `Witness` and
 `PublicValues` types instead of maintaining a second wire-format implementation. Do not build a
@@ -226,8 +233,9 @@ seconds inside
 `proof_latency_seconds` for local steps. The example therefore reserves 1,860 seconds for the
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
-the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. The current fulfilled
-release proof measured 6,467,335,910 cycles and 7,818,179,563 PGU, matching the complete local run.
+the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. The current complete
+local guest run measured 6,467,336,252 cycles and 7,818,180,139 PGU; a fresh fulfilled release
+proof is still required before deployment.
 New requests always use that pair. Restart recovery may replay and history-match an exact request
 already signed by the preceding release with its former 6,500,000,000-cycle and
 8,000,000,000-PGU pair; it never rewrites that authorization under the new limits.
@@ -782,6 +790,7 @@ forge test --force
 Foundry tests import the actual sibling production contract and exercise bid/settlement calldata,
 proof-to-txid binding, deadline behavior, payout accounting, and a byte-for-byte Rust/Solidity
 public-values fixture. Tests never contact Ethereum, Monero, or the SP1 prover network.
-`cargo audit` currently reports no vulnerability-class advisory; the pinned SP1 host dependency
-graph's informational warnings and applicability review are recorded in
+The 2026-09-05 `cargo audit` reports the existing `h2` 0.4.15 advisory
+`RUSTSEC-2026-0258`, plus 13 informational/yanked warnings. This fix does not change the dependency
+lockfile. The audit findings and earlier dependency review are recorded in
 [docs/VALIDATION.md](docs/VALIDATION.md).

@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `5f7c903ab0bed6b81cf9c48d2a678a5fa8046224`, and the pinned `randomx-sp1` revision.
+  `f668f9cfb547499dc297dfc0295b182f85ae7b47`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -24,21 +24,24 @@ a gate that calls for independent evidence.
   `../chainjump/SPECIFICATION.md`, and `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography,
   RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
   privacy disclosures, and operations.
-- Reproduce the exact 420,624-byte ELF and confirm SHA-256
-  `f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f`, EVM vkey
-  `0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f`, and Succinct Network VK
-  hash `0x0f6509f13403273901bc026e530f493c42af4d7900b2c8bb4d63e9b452a6006f`.
-- Confirm the retained current Groth16 proof under
-  `../chainjump/evidence/current-network-proof`: exact ELF/vkey and network VK hash, SP1 6.3.1 local
-  verification, read-only Ethereum-mainnet gateway calls through two providers, and current-proof
-  production-settlement fork tests. The historical evidence directory remains invalid for this gate.
-- Confirm the measured 6,467,335,910 cycles and 7,818,179,563 PGU fit the hardcoded release limits
+- Reproduce the exact 421,120-byte ELF and confirm SHA-256
+  `be153ce017264b9724a3111fa2d166d24cec7e224f8528c3503a7e975c592bac`, EVM vkey
+  `0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656`, and Succinct Network VK
+  hash `0x0415274347f0cfd930afde5e7359e295288d923d526e1c8941fa77244b1ad656`.
+- Obtain a fresh Groth16 proof for these exact identities and the 352-byte journal, with
+  SP1 6.3.1 local verification, read-only Ethereum-mainnet gateway verification, and successful
+  production-settlement fork tests. The retained v0.4 proof under
+  `../chainjump/evidence/current-network-proof` does not satisfy this gate.
+- Confirm the measured 6,467,336,252 cycles and 7,818,180,139 PGU fit the hardcoded release limits
   and configured latency, price, and total-cost caps.
 
-The current fresh-proof/measurement gate was completed on 2026-08-27 by the protocol repository's
-isolated testing-only requester. That requester is not part of this production solver.
+The v0.5 fresh-proof gate is pending. The protocol repository's isolated testing-only
+requester can obtain the release evidence; it is not part of this production solver.
 
 ## 3. Deploy and bind the immutable contract
+
+- Use a new v0.5 deployment and its matching solver release. Finish old deployments' swaps with
+  their matching release; journals and witness state without an output key cannot migrate.
 
 - Follow `../chainjump/docs/DEPLOYMENT.md`; independently review constructor values, deployer,
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.

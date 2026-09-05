@@ -33,7 +33,8 @@ contract StrictSolverVerifier is ISP1Verifier {
 
 contract SolverBlockchainTest is Test {
     bytes32 internal constant VKEY =
-        0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f;
+        0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656;
+    bytes32 internal constant OUTPUT_KEY = bytes32(uint256(0x3333));
     bytes4 internal constant ROUTE = 0x4388a21c;
     address internal constant USER = address(0xA11CE);
     address internal constant SOLVER = address(0xB0B);
@@ -69,10 +70,11 @@ contract SolverBlockchainTest is Test {
         bytes32 txid = keccak256("one-distinct-monero-payment");
         bytes memory proof = abi.encodePacked(ROUTE, bytes32(uint256(7)));
         verifier.expect(
-            abi.encode(swapId, recipient, quote, uint64(4_000_001), uint128(1), txid), proof
+            abi.encode(swapId, recipient, quote, uint64(4_000_001), uint128(1), txid, OUTPUT_KEY),
+            proof
         );
         bytes memory settlementCalldata =
-            abi.encodeCall(EthXmrIntentSwap.settle, (swapId, txid, proof));
+            abi.encodeCall(EthXmrIntentSwap.settle, (swapId, txid, OUTPUT_KEY, proof));
         // Safe: abi.encodeCall always prefixes at least four bytes with this selector.
         // forge-lint: disable-next-line(unsafe-typecast)
         assertEq(bytes4(settlementCalldata), EthXmrIntentSwap.settle.selector);
@@ -83,6 +85,7 @@ contract SolverBlockchainTest is Test {
         assertTrue(settlementSuccess);
         assertEq(SOLVER.balance - before, 11 ether);
         assertTrue(swap.usedTxid(txid));
+        assertTrue(swap.usedOutputKey(OUTPUT_KEY));
         assertEq(address(swap).balance, 0);
         vm.expectRevert(EthXmrIntentSwap.SwapNotFound.selector);
         swap.getSwap(swapId);
@@ -100,10 +103,13 @@ contract SolverBlockchainTest is Test {
         bytes32 substitutedTxid = keccak256("substituted");
         bytes memory proof = abi.encodePacked(ROUTE, bytes32(uint256(9)));
         verifier.expect(
-            abi.encode(swapId, recipient, quote, uint64(4_000_001), uint128(1), provenTxid), proof
+            abi.encode(
+                swapId, recipient, quote, uint64(4_000_001), uint128(1), provenTxid, OUTPUT_KEY
+            ),
+            proof
         );
         vm.expectRevert(EthXmrIntentSwap.ProofVerificationFailed.selector);
-        swap.settle(swapId, substitutedTxid, proof);
+        swap.settle(swapId, substitutedTxid, OUTPUT_KEY, proof);
         assertFalse(swap.usedTxid(provenTxid));
         assertFalse(swap.usedTxid(substitutedTxid));
         assertEq(swap.getSwap(swapId).bestSolver, SOLVER);
@@ -118,7 +124,7 @@ contract SolverBlockchainTest is Test {
 
         bytes memory proof = abi.encodePacked(ROUTE, bytes32(uint256(1)));
         vm.expectRevert(EthXmrIntentSwap.SettlementDeadlineReached.selector);
-        swap.settle(swapId, keccak256("too-late"), proof);
+        swap.settle(swapId, keccak256("too-late"), OUTPUT_KEY, proof);
 
         uint256 before = USER.balance;
         swap.expire(swapId);
@@ -136,10 +142,12 @@ contract SolverBlockchainTest is Test {
         bytes32 txid = keccak256("deadline-minus-one");
         bytes memory proof = abi.encodePacked(ROUTE, bytes32(uint256(11)));
         verifier.expect(
-            abi.encode(swapId, recipient, quote, uint64(4_000_001), uint128(1), txid), proof
+            abi.encode(swapId, recipient, quote, uint64(4_000_001), uint128(1), txid, OUTPUT_KEY),
+            proof
         );
-        swap.settle(swapId, txid, proof);
+        swap.settle(swapId, txid, OUTPUT_KEY, proof);
         assertTrue(swap.usedTxid(txid));
+        assertTrue(swap.usedOutputKey(OUTPUT_KEY));
     }
 
     function testWrongProofRoutePreservesLiveState() public {
@@ -153,7 +161,7 @@ contract SolverBlockchainTest is Test {
         bytes32 txid = keccak256("wrong-route");
         bytes memory proof = abi.encodePacked(bytes4(0xdeadbeef), bytes32(uint256(12)));
         vm.expectRevert(EthXmrIntentSwap.ProofVerificationFailed.selector);
-        swap.settle(swapId, txid, proof);
+        swap.settle(swapId, txid, OUTPUT_KEY, proof);
         assertFalse(swap.usedTxid(txid));
         assertEq(swap.getSwap(swapId).bestSolver, SOLVER);
     }
@@ -172,13 +180,15 @@ contract SolverBlockchainTest is Test {
         bytes32 txid = keccak256("single-use-payment");
         bytes memory proof = abi.encodePacked(ROUTE, bytes32(uint256(13)));
         verifier.expect(
-            abi.encode(first, firstRecipient, firstQuote, uint64(4_000_001), uint128(1), txid),
+            abi.encode(
+                first, firstRecipient, firstQuote, uint64(4_000_001), uint128(1), txid, OUTPUT_KEY
+            ),
             proof
         );
-        swap.settle(first, txid, proof);
+        swap.settle(first, txid, OUTPUT_KEY, proof);
 
         vm.expectRevert(EthXmrIntentSwap.TransactionAlreadyUsed.selector);
-        swap.settle(second, txid, proof);
+        swap.settle(second, txid, OUTPUT_KEY, proof);
         assertEq(swap.getSwap(second).bestSolver, SOLVER);
     }
 
@@ -195,10 +205,11 @@ contract SolverBlockchainTest is Test {
             uint64(0x0102030405060708),
             uint64(0x1112131415161718),
             uint128(0x01020304050607081112131415161718),
-            bytes32(uint256(0x2222222222222222222222222222222222222222222222222222222222222222))
+            bytes32(uint256(0x2222222222222222222222222222222222222222222222222222222222222222)),
+            bytes32(uint256(0x3333333333333333333333333333333333333333333333333333333333333333))
         );
         assertEq(encoded, fixture);
-        assertEq(encoded.length, 320);
+        assertEq(encoded.length, 352);
     }
 
     function _create() internal returns (bytes32 swapId, bytes memory recipient) {

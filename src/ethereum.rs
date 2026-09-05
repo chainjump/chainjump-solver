@@ -54,8 +54,9 @@ sol! {
 
         function getSwap(bytes32 swapId) external view returns (LiveSwapData memory swap);
         function placeBid(bytes32 swapId, uint64 bidXmrAmount) external payable;
-        function settle(bytes32 swapId, bytes32 txid, bytes calldata proof) external;
+        function settle(bytes32 swapId, bytes32 txid, bytes32 outputKey, bytes calldata proof) external;
         function usedTxid(bytes32 txid) external view returns (bool consumed);
+        function usedOutputKey(bytes32 outputKey) external view returns (bool consumed);
         function SP1_VERIFIER() external view returns (address verifier);
         function PROGRAM_VKEY() external view returns (bytes32 vkey);
         function BOND_BPS() external view returns (uint32 bondBps);
@@ -83,6 +84,7 @@ sol! {
         error SettlementDeadlineReached();
         error SettlementDeadlineNotReached();
         error TransactionAlreadyUsed();
+        error OutputAlreadyUsed();
         error ProofVerificationFailed();
         error EthTransferFailed(address recipient, uint256 amount);
     }
@@ -180,11 +182,18 @@ impl SignedTransaction {
         Ok(())
     }
 
-    pub fn ensure_settlement_call(&self, swap_id: [u8; 32], txid: [u8; 32]) -> Result<()> {
+    pub fn ensure_settlement_call(
+        &self,
+        swap_id: [u8; 32],
+        txid: [u8; 32],
+        output_key: [u8; 32],
+    ) -> Result<()> {
         let call = IEthXmrIntentSwap::settleCall::abi_decode(&self.input)
             .context("decoding signed settlement calldata")?;
         ensure!(
-            call.swapId == B256::from(swap_id) && call.txid == B256::from(txid),
+            call.swapId == B256::from(swap_id)
+                && call.txid == B256::from(txid)
+                && call.outputKey == B256::from(output_key),
             "signed settlement calldata differs from durable swap state"
         );
         ensure!(
@@ -1547,34 +1556,47 @@ impl ChainjumpContract {
     }
 
     /// Read all live proof/settlement context from one exact canonical block.
-    /// This avoids combining an award from one head, txid usage from another,
+    /// This avoids combining an award from one head, nullifier usage from another,
     /// and a deadline timestamp from a third.
-    pub async fn live_swap_and_transaction_usage(
+    pub async fn live_swap_and_payment_usage(
         &self,
         swap_id: [u8; 32],
         txid: [u8; 32],
+        output_key: Option<[u8; 32]>,
     ) -> Result<(LiveSwapSnapshot, bool)> {
         let address = self.address;
         let (snapshot, used) = self
             .execute_read("live proof context", move |operation| async move {
                 let live = operation.live_swap(address, swap_id).await?;
                 let used = operation.transaction_used(address, txid, None).await?;
+                let output_used = if let Some(output_key) = output_key {
+                    decode_call_at(
+                        &operation,
+                        address,
+                        IEthXmrIntentSwap::usedOutputKeyCall {
+                            outputKey: B256::from(output_key),
+                        },
+                    )
+                    .await?
+                } else {
+                    false
+                };
                 Ok((
                     LiveSwapSnapshot {
                         live,
                         clock: operation.clock,
                     },
-                    used,
+                    used || output_used,
                 ))
             })
             .await?;
         log_live_swap(swap_id, &snapshot.live, &snapshot.clock);
         tracing::debug!(
-            event = "ethereum_payment_txid_usage_observed",
+            event = "ethereum_payment_nullifier_usage_observed",
             payment.txid = %B256::from(txid),
-            payment.txid_used = used,
+            payment.nullifier_used = used,
             block.hash = %snapshot.clock.hash,
-            "read settlement txid usage with live swap context at one exact canonical block"
+            "read settlement nullifiers with live swap context at one exact canonical block"
         );
         Ok((snapshot, used))
     }
@@ -1645,6 +1667,7 @@ impl ChainjumpContract {
         &self,
         swap_id: [u8; 32],
         txid: [u8; 32],
+        output_key: [u8; 32],
         proof: Vec<u8>,
         local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
@@ -1663,6 +1686,7 @@ impl ChainjumpContract {
         let calldata = IEthXmrIntentSwap::settleCall {
             swapId: B256::from(swap_id),
             txid: B256::from(txid),
+            outputKey: B256::from(output_key),
             proof: Bytes::from(proof),
         }
         .abi_encode();
@@ -2765,14 +2789,55 @@ mod tests {
         let settle = IEthXmrIntentSwap::settleCall {
             swapId: B256::from(swap),
             txid: B256::repeat_byte(0x22),
+            outputKey: B256::repeat_byte(0x33),
             proof: Bytes::from(proof.clone()),
         }
         .abi_encode();
         assert_eq!(
             &settle[..4],
-            &keccak256("settle(bytes32,bytes32,bytes)")[..4]
+            &keccak256("settle(bytes32,bytes32,bytes32,bytes)")[..4]
         );
+        assert_eq!(&settle[68..100], &[0x33; 32]);
+        assert_eq!(&settle[100..132], &U256::from(128).to_be_bytes::<32>());
         assert!(settle.windows(4).any(|window| window == proof));
+    }
+
+    #[test]
+    fn recovered_settlement_requires_the_durable_output_key() {
+        let signer = PrivateKeySigner::from_str(&format!("0x{}", "01".repeat(32))).unwrap();
+        let transaction = TxEip1559 {
+            chain_id: 1,
+            nonce: 7,
+            gas_limit: 500_000,
+            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(Address::repeat_byte(0x44)),
+            value: U256::ZERO,
+            access_list: AccessList::default(),
+            input: IEthXmrIntentSwap::settleCall {
+                swapId: B256::repeat_byte(0x11),
+                txid: B256::repeat_byte(0x22),
+                outputKey: B256::repeat_byte(0x33),
+                proof: Bytes::from(SP1_GROTH16_SELECTOR.to_vec()),
+            }
+            .abi_encode()
+            .into(),
+        };
+        let signature = signer
+            .sign_hash_sync(&transaction.signature_hash())
+            .unwrap();
+        let mut raw = Vec::new();
+        transaction.into_signed(signature).encode_2718(&mut raw);
+        let recovered =
+            SignedTransaction::from_raw_hex(&format!("0x{}", hex::encode(raw))).unwrap();
+        recovered
+            .ensure_settlement_call([0x11; 32], [0x22; 32], [0x33; 32])
+            .unwrap();
+        assert!(
+            recovered
+                .ensure_settlement_call([0x11; 32], [0x22; 32], [0x34; 32])
+                .is_err()
+        );
     }
 
     #[test]
@@ -3300,9 +3365,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proof_context_reads_live_state_and_txid_usage_at_one_block_hash() {
+    async fn proof_context_detects_consumed_output_with_fresh_txid_at_one_block_hash() {
         let swap_id = [0x14; 32];
         let txid = [0x15; 32];
+        let output_key = [0x16; 32];
         let head_hash = B256::repeat_byte(0xb2);
         let expected = sample_live_swap();
         let used_calldata = IEthXmrIntentSwap::usedTxidCall {
@@ -3325,17 +3391,32 @@ mod tests {
                 }, canonical_block(head_hash)]),
                 result: json!(format!("0x{}", hex::encode(used_output))),
             },
+            RpcExpectation {
+                method: "eth_call",
+                params: json!([{
+                    "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                    "data": format!("0x{}", hex::encode(IEthXmrIntentSwap::usedOutputKeyCall {
+                        outputKey: B256::from(output_key),
+                    }.abi_encode())),
+                }, canonical_block(head_hash)]),
+                result: json!(format!(
+                    "0x{}",
+                    hex::encode(IEthXmrIntentSwap::usedOutputKeyCall::abi_encode_returns(
+                        &true
+                    ))
+                )),
+            },
         ]);
         let contract = test_contract(url, 2);
 
         let (snapshot, used) = contract
-            .live_swap_and_transaction_usage(swap_id, txid)
+            .live_swap_and_payment_usage(swap_id, txid, Some(output_key))
             .await
             .unwrap();
 
         assert_eq!(snapshot.live, expected);
         assert_eq!(snapshot.clock.hash, head_hash);
-        assert!(!used);
+        assert!(used);
         server.join().unwrap();
     }
 

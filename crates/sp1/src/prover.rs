@@ -118,6 +118,7 @@ struct ProofJob {
     expected_public_values: Vec<u8>,
     statement: Statement,
     txid: [u8; 32],
+    output_key: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -2909,10 +2910,18 @@ fn load_job(
             .context("state omitted payment txid")?,
         "payment txid",
     )?;
+    let output_key = parse_bytes32(
+        record
+            .payment_output_key
+            .as_deref()
+            .context("state omitted payment output key")?,
+        "payment output key",
+    )?;
     let statement = decoded.statement;
     let expected_public_values = PublicValues {
         statement: statement.clone(),
         txid,
+        output_key,
     }
     .abi_encode();
     tracing::debug!(
@@ -2932,6 +2941,7 @@ fn load_job(
         expected_public_values,
         statement,
         txid,
+        output_key,
     })
 }
 
@@ -2946,8 +2956,8 @@ async fn ensure_live_proof_context(
         payment.txid = %B256::from(job.txid),
         "revalidating live award and settlement window before paid proof operation"
     );
-    let (snapshot, txid_used) = contract
-        .live_swap_and_transaction_usage(job.statement.swap_id, job.txid)
+    let (snapshot, payment_used) = contract
+        .live_swap_and_payment_usage(job.statement.swap_id, job.txid, Some(job.output_key))
         .await?;
     let live = snapshot.live;
     let clock = snapshot.clock;
@@ -2966,8 +2976,8 @@ async fn ensure_live_proof_context(
         "live award terms differ from the proof witness"
     );
     ensure!(
-        !txid_used,
-        "payment txid was consumed before proof submission"
+        !payment_used,
+        "payment txid or output key was consumed before proof submission"
     );
     contract.ensure_fee_cap(&clock)?;
     let auction_end = u64::try_from(live.auction_end_timestamp)

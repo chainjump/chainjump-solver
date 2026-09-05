@@ -1660,10 +1660,11 @@ mod tests {
         swap_id: [u8; 32],
         txid: [u8; 32],
     ) -> (String, String) {
-        let mut input = keccak256("settle(bytes32,bytes32,bytes)").as_slice()[..4].to_vec();
+        let mut input = keccak256("settle(bytes32,bytes32,bytes32,bytes)").as_slice()[..4].to_vec();
         input.extend_from_slice(&swap_id);
         input.extend_from_slice(&txid);
-        input.extend_from_slice(&U256::from(96).to_be_bytes::<32>());
+        input.extend_from_slice(&[0x33; 32]);
+        input.extend_from_slice(&U256::from(128).to_be_bytes::<32>());
         input.extend_from_slice(&U256::from(4).to_be_bytes::<32>());
         input.extend_from_slice(&SP1_GROTH16_SELECTOR);
         input.extend_from_slice(&[0; 28]);
@@ -1724,6 +1725,7 @@ mod tests {
         record.payment_height = (phase >= PaymentPhase::PaymentConfirmed).then_some(21);
         record.witness_path = Some("external-settlement.witness".into());
         record.witness_sha256 = Some("61".repeat(32));
+        record.payment_output_key = Some(format!("0x{}", "33".repeat(32)));
         record.proof_stdin_uri = Some("stdins/external-settlement".into());
 
         if phase == PaymentPhase::ProofSubmitting {

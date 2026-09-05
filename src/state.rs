@@ -331,6 +331,8 @@ pub struct SwapRecord {
     pub payment_height: Option<u64>,
     pub witness_path: Option<PathBuf>,
     pub witness_sha256: Option<String>,
+    /// Selected output authenticated by the durable witness and settlement proof.
+    pub payment_output_key: Option<String>,
     /// Stable artifact URI shared by every proof attempt for this witness.
     pub proof_stdin_uri: Option<String>,
     /// Every authorized paid request. Definitely-unsent diagnostics may be
@@ -389,6 +391,7 @@ impl Default for SwapRecord {
             payment_height: None,
             witness_path: None,
             witness_sha256: None,
+            payment_output_key: None,
             proof_stdin_uri: None,
             proof_submission_attempts: Vec::new(),
             proof_submission_pending: false,
@@ -615,6 +618,13 @@ impl SwapRecord {
             self.witness_path.is_none() == self.witness_sha256.is_none(),
             "witness artifact state is incomplete"
         );
+        ensure!(
+            self.witness_path.is_none() == self.payment_output_key.is_none(),
+            "witness output-key binding is incomplete"
+        );
+        if let Some(output_key) = &self.payment_output_key {
+            ensure!(is_hash(output_key), "payment output key is malformed");
+        }
         if let Some(digest) = &self.witness_sha256 {
             ensure!(
                 is_hash_without_prefix(digest),
@@ -1324,6 +1334,12 @@ impl SolverState {
                                     .payment_txid
                                     .as_deref()
                                     .context("settlement state omitted payment txid")?,
+                            )?,
+                            parse_hash(
+                                record
+                                    .payment_output_key
+                                    .as_deref()
+                                    .context("settlement state omitted payment output key")?,
                             )?,
                         )?,
                         _ => unreachable!("fixed transaction description"),
@@ -2766,9 +2782,27 @@ mod tests {
         assert!(record.validate().is_err());
         record.witness_path = Some("swap.witness".into());
         record.witness_sha256 = Some("cc".repeat(32));
+        record.payment_output_key = Some(format!("0x{}", "33".repeat(32)));
         record.sdk_proof_path = Some("swap.proof".into());
         record.evm_proof_path = Some("swap.evm-proof.hex".into());
         record.validate().unwrap();
+
+        record.payment_output_key = None;
+        assert!(
+            record
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("output-key binding")
+        );
+        record.payment_output_key = Some("0x1234".into());
+        assert!(
+            record
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("output key is malformed")
+        );
     }
 
     #[test]

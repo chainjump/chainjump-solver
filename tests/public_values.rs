@@ -13,8 +13,9 @@ fn rust_public_values_match_foundry_fixture_byte_for_byte() {
             randomx_difficulty: 0x0102_0304_0506_0708_1112_1314_1516_1718,
         },
         txid: [0x22; 32],
+        output_key: [0x33; 32],
     }
     .abi_encode();
     assert_eq!(encoded, fixture);
-    assert_eq!(encoded.len(), 320);
+    assert_eq!(encoded.len(), 352);
 }

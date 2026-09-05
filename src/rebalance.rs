@@ -430,8 +430,9 @@ mod tests {
         let transaction_blob = rebalance_blob(source, OUTPUT_REBALANCE_FANOUT);
         let unprefixed_id =
             hex::encode(crate::monero::transaction_blob_id(&transaction_blob).unwrap());
+        // Leave room above the fee reserve for all 16 outputs, so the split runs.
         let inventory = json!({"transfers": [{
-            "amount": 1_000_000_000,
+            "amount": 2_000_000_000,
             "spent": false,
             "key_image": source_key_image,
             "unlocked": true,
@@ -449,7 +450,7 @@ mod tests {
             RpcReply::JsonRpc(
                 "sweep_single",
                 json!({
-                    "amount": 999_999_999,
+                    "amount": 1_999_999_999,
                     "fee": 1,
                     "tx_hash": unprefixed_id,
                     "tx_key": "22".repeat(32),

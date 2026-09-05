@@ -68,17 +68,17 @@ pub const CHAINJUMP_CYCLE_LIMIT: u64 = 8_000_000_000;
 /// Fixed prover-gas ceiling for this guest release.
 pub const CHAINJUMP_PGU_LIMIT: u64 = 10_000_000_000;
 /// Reviewed Chainjump protocol source consumed by this solver.
-pub const CHAINJUMP_PROTOCOL_REVISION: &str = "5f7c903ab0bed6b81cf9c48d2a678a5fa8046224";
+pub const CHAINJUMP_PROTOCOL_REVISION: &str = "f668f9cfb547499dc297dfc0295b182f85ae7b47";
 /// SHA-256 of the reviewed release guest ELF.
 pub const CHAINJUMP_ELF_SHA256: &str =
-    "f18cd4835a3e14bfc5152d9750091600c1919f8ef0d2ba93a08d3d9ff0d2024f";
+    "be153ce017264b9724a3111fa2d166d24cec7e224f8528c3503a7e975c592bac";
 /// BN254-compressed program identifier used by the Ethereum verifier contract.
 pub const CHAINJUMP_EVM_PROGRAM_VKEY: &str =
-    "0x001eca13e2d00c9ce40de0137530f493c855e9af202cb22ee6b1f4da52a6006f";
+    "0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656";
 /// Succinct Network program hash for the same reviewed guest. SP1 uses its
 /// native eight-word digest here, distinct from the BN254-compressed EVM vkey.
 pub const CHAINJUMP_NETWORK_VK_HASH: &str =
-    "0x0f6509f13403273901bc026e530f493c42af4d7900b2c8bb4d63e9b452a6006f";
+    "0x0415274347f0cfd930afde5e7359e295288d923d526e1c8941fa77244b1ad656";
 /// SP1 v6.1.0 Groth16 route selector pinned by the settlement contract.
 pub const SP1_GROTH16_SELECTOR: [u8; 4] = [0x43, 0x88, 0xa2, 0x1c];
 /// Ethereum mainnet SP1 verifier gateway pinned by the deployment script.

@@ -2180,7 +2180,7 @@ pub async fn build_witness(
         .context("payment state omitted txid")?;
     let txid = parse_bytes32(txid_text, "payment txid")?;
     let (snapshot, txid_used) = contract
-        .live_swap_and_transaction_usage(swap_id, txid)
+        .live_swap_and_payment_usage(swap_id, txid, None)
         .await?;
     let live = snapshot.live;
     ensure_live_matches_snapshot(&live, &record)?;
@@ -2222,6 +2222,7 @@ pub async fn build_witness(
         );
         record.witness_path = Some(output_path.to_path_buf());
         record.witness_sha256 = Some(digest.clone());
+        record.payment_output_key = Some(format_bytes32(prepared.public_values.output_key));
         record.payment_height = Some(prepared.payment_height);
         record.advance(PaymentPhase::WitnessBuilt)?;
         store.save()?;
@@ -2240,7 +2241,7 @@ pub async fn build_witness(
     Ok(digest)
 }
 
-/// Persist signed settlement before broadcast and confirm exact txid
+/// Persist signed settlement with its authenticated output key and confirm exact txid
 /// consumption.
 pub async fn settle(
     clients: &ProcessClients,
@@ -2284,6 +2285,13 @@ pub async fn settle(
         "payment txid",
     )?;
     let already_settled = record.phase == PaymentPhase::Settled;
+    let output_key = parse_bytes32(
+        record
+            .payment_output_key
+            .as_deref()
+            .context("payment state omitted output key")?,
+        "payment output key",
+    )?;
     let transaction = if record.phase == PaymentPhase::Settled
         || (record.phase == PaymentPhase::SettlementBroadcast && !record.settlement_nonce_consumed)
     {
@@ -2341,7 +2349,7 @@ pub async fn settle(
             "loaded verified EVM proof without logging its contents"
         );
         let transaction = contract
-            .sign_settlement(swap_id, txid, proof, local_next_nonce)
+            .sign_settlement(swap_id, txid, output_key, proof, local_next_nonce)
             .await?;
         let snapshot = contract.live_swap_snapshot(swap_id).await?;
         let live = snapshot.live;

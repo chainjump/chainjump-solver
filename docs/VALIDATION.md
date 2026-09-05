@@ -1,6 +1,44 @@
 # Local validation record
 
-This record covers offline and read-only validation performed through 2026-08-27 UTC. It is
+## Output-key nullifier compatibility (2026-09-05 UTC)
+
+The solver now persists the selected output key with its verified witness,
+requires it in the 352-byte public journal and settlement calldata, and rejects
+recovered calldata with a different key. The pre-proof canonical-block snapshot
+checks both transaction and output usage. Recipient-address reuse is unchanged.
+
+Validation against protocol revision
+`f668f9cfb547499dc297dfc0295b182f85ae7b47` completed all 258 Rust tests:
+221 core unit tests and two integration tests in the debug profile, 31 SP1
+adapter library tests in the release profile, and four CLI tests in the debug
+profile. The seven solver-owned Foundry tests also passed, including the exact
+352-byte Rust/Solidity journal fixture and settlement against the production
+contract.
+
+The initial `cargo test --release --workspace --all-targets --locked -j 2 --
+--test-threads=1` run exposed an existing rebalance fixture hang: the mock source
+amount equaled the configured fee reserve, so maintenance correctly skipped the
+split while the mock server waited for a request. The fixture now leaves room
+for the split; only test data changed. The subsequent debug workspace run passed
+the core and integration targets. Its slow SP1 key-setup test was stopped, and
+the already-built release adapter test executable passed all 31 tests instead.
+`cargo test --workspace --bins --locked -j 2 -- --test-threads=1` completed the
+four CLI tests. SP1 setup derives verification-key identities; it does not
+generate a proof.
+
+The fresh dependency audit reports one pre-existing vulnerability-class finding:
+`h2` 0.4.15, [RUSTSEC-2026-0258](https://rustsec.org/advisories/RUSTSEC-2026-0258),
+with an upstream fix in 0.4.16. It also reports 13 informational/yanked warnings.
+`Cargo.lock` is unchanged by the output-key fix; `cargo audit` exits 1 and is not
+reported as passing. The dependency finding remains a separate release concern.
+
+No paid proof request or live deployment was performed. The v0.5 guest changes
+the program identity, so the retained v0.4 proof does not close the fresh-proof
+deployment gate.
+
+## Archived validation through 2026-08-27
+
+The remainder covers offline and read-only validation through 2026-08-27 UTC. It is
 engineering evidence, not an independent audit and not a mainnet authorization. No
 Monero/Ethereum write and no SP1 proof generation or request occurred.
 

@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `4980dbc53b94183ff64b1e6465b9ba6d1ac7fae2`, and the pinned `randomx-sp1` revision.
+  `83c04fe1bd2d3ea08e3a4262de737b6728585beb`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -24,15 +24,15 @@ a gate that calls for independent evidence.
   `../chainjump/SPECIFICATION.md`, and `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography,
   RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
   privacy disclosures, and operations.
-- Reproduce the exact 421,120-byte ELF and confirm SHA-256
-  `be153ce017264b9724a3111fa2d166d24cec7e224f8528c3503a7e975c592bac`, EVM vkey
-  `0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656`, and Succinct Network VK
-  hash `0x0415274347f0cfd930afde5e7359e295288d923d526e1c8941fa77244b1ad656`.
+- Reproduce the exact 421,160-byte ELF with RandomX v0.1.1 and confirm SHA-256
+  `69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6`, EVM vkey
+  `0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d`, and Succinct Network VK
+  hash `0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d`.
 - Obtain a fresh Groth16 proof for these exact identities and the 352-byte journal, with
   SP1 6.3.1 local verification, read-only Ethereum-mainnet gateway verification, and successful
   production-settlement fork tests. The retained v0.4 proof under
   `../chainjump/evidence/current-network-proof` does not satisfy this gate.
-- Confirm the measured 6,467,336,252 cycles and 7,818,180,139 PGU fit the hardcoded release limits
+- Confirm the measured 6,467,340,508 cycles and 7,818,182,372 PGU fit the hardcoded release limits
   and configured latency, price, and total-cost caps.
 
 The v0.5 fresh-proof gate is pending. The protocol repository's isolated testing-only

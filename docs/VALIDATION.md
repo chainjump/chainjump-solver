@@ -1,5 +1,35 @@
 # Local validation record
 
+## RandomX v0.1.1 compatibility (2026-09-05 UTC)
+
+The solver pins protocol commit `83c04fe1bd2d3ea08e3a4262de737b6728585beb`,
+whose guest includes RandomX v0.1.1. The ELF hash, EVM program vkey, and native
+network VK hash are updated together. The 352-byte journal, settlement ABI,
+output-key nullifier, and 8-billion-cycle/10-billion-PGU limits are unchanged.
+
+- `cargo test --locked -p chainjump-solver -j 2`: all 221 core unit tests and
+  both integration tests passed.
+- All 31 SP1 adapter library tests passed in the release profile, including
+  derivation of both pinned verification-key identifiers from the new ELF.
+- All four CLI tests passed in the release profile, completing all 258 Rust
+  tests. The newly built test executables were run directly as they finished
+  compiling alongside the production binaries.
+- The production binaries and test targets built with
+  `cargo build --release --locked -p chainjump-solver-sp1 --bins --tests -j 2`.
+  Both production `--help` commands passed. Rust formatting and strict release
+  workspace Clippy passed.
+- All seven solver-owned Foundry tests passed with `forge test --force`.
+  Formatting and Solidity lint passed.
+
+The solver lockfile is unchanged. `cargo audit --json` still exits 1 for the
+existing `h2` 0.4.15 advisory, `RUSTSEC-2026-0258`, and reports the same 13
+informational/yanked warnings. This compatibility update does not resolve that
+separate dependency finding.
+
+No proof was generated or requested, and no Ethereum/Monero transaction was
+submitted. A fresh combined-guest proof and a new immutable deployment remain
+required. The validation sections below describe earlier guest identities.
+
 ## Output-key nullifier compatibility (2026-09-05 UTC)
 
 The solver now persists the selected output key with its verified witness,

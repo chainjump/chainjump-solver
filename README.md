@@ -65,10 +65,10 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 4980dbc53b94183ff64b1e6465b9ba6d1ac7fae2
-guest ELF SHA-256:  be153ce017264b9724a3111fa2d166d24cec7e224f8528c3503a7e975c592bac
-EVM program vkey:   0x00082a4e871fc33f65857ef2f7359e295511b247b49b872260fd3b924b1ad656
-network VK hash:    0x0415274347f0cfd930afde5e7359e295288d923d526e1c8941fa77244b1ad656
+chainjump revision: 83c04fe1bd2d3ea08e3a4262de737b6728585beb
+guest ELF SHA-256:  69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6
+EVM program vkey:   0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d
+network VK hash:    0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d
 ```
 
 These are distinct SP1 encodings of the same verifying key. The contract uses
@@ -77,7 +77,9 @@ and history filters use the native network hash. Local SP1 verification uses
 the full verifying key. Both identifiers are derived from and checked against
 the pinned ELF.
 
-This release requires the v0.5 settlement ABI and a new immutable deployment. Old guest proofs
+The guest includes RandomX v0.1.1's superscalar correction. Its public journal and settlement
+ABI remain v0.5, but its ELF and both verification-key identifiers change. This release requires
+a new immutable deployment using that guest. Old guest proofs
 and witness records without the output key cannot be reused. Finish existing swaps with their
 matching release before switching deployments. Recipient addresses remain reusable: the contract
 consumes selected output keys, independently of addresses and txids, only on successful settlement.
@@ -234,7 +236,7 @@ seconds inside
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
 the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. The current complete
-local guest run measured 6,467,336,252 cycles and 7,818,180,139 PGU; a fresh fulfilled release
+local guest run measured 6,467,340,508 cycles and 7,818,182,372 PGU; a fresh fulfilled release
 proof is still required before deployment.
 New requests always use that pair. Restart recovery may replay and history-match an exact request
 already signed by the preceding release with its former 6,500,000,000-cycle and

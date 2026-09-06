@@ -1,5 +1,39 @@
 # Local validation record
 
+## Host dependency patch (2026-09-06 UTC)
+
+The solver host lockfile updates only `h2` 0.4.15 to 0.4.16 and the yanked
+`chacha20` 0.10.1 to 0.10.2. Other package versions and dependency edges are
+unchanged. SP1 remains at 6.3.1; the sibling guest lockfiles, guest ELF, both
+program-key identifiers, proof formats, and contract behavior are unchanged.
+The protocol reference advances to
+`967bb9e4c1c070421faad56a7e7d13987609d5ef`, whose only changes are the separate
+network requester's host lockfile and documentation.
+
+- `cargo audit --deny yanked --json` passes with zero vulnerability-class
+  findings and no yanked packages. Nine upstream maintenance warnings and
+  three `lru` unsoundness warnings remain for separate review.
+- `cargo test --release --locked --offline --workspace --all-targets -j 2
+  -- --test-threads=1` passes all 260 tests: 222 core unit tests, two core
+  integration tests, 31 SP1 adapter tests, four CLI tests, and the binary
+  logging integration test. Both retained guest verification-key identities
+  are checked locally. The rebuilt solver and prover `--help` commands pass.
+- After refreshing the protocol reference, `cargo test --locked --offline
+  -p chainjump-solver -j 1 --quiet` passes all 222 core unit tests and both
+  integration tests.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 1
+  -- -D warnings` passes. Cargo retains the existing upstream
+  `proc-macro-error2` future-compatibility notice.
+- Rust formatting, all seven solver-owned Foundry tests, Solidity formatting,
+  and Solidity lint pass.
+- The retained protocol artifact checksums pass, including the ELF SHA-256
+  `69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6`.
+
+No guest was rebuilt, no proof was generated or requested, and no live
+transaction was submitted. These host-only dependency changes add no network
+proof requirement. The already-pending fresh-proof gate for the current v0.5
+guest remains unchanged. Records below describe earlier dependency versions.
+
 ## Recipient-bound output nullifier (2026-09-05 UTC)
 
 The solver pins protocol commit `19a2be86291e0ac598f016a07c574afc2574737c`.

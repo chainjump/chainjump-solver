@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `19a2be86291e0ac598f016a07c574afc2574737c`, and the pinned `randomx-sp1` revision.
+  `967bb9e4c1c070421faad56a7e7d13987609d5ef`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,

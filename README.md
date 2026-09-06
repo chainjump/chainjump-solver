@@ -65,7 +65,7 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 19a2be86291e0ac598f016a07c574afc2574737c
+chainjump revision: 967bb9e4c1c070421faad56a7e7d13987609d5ef
 guest ELF SHA-256:  69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6
 EVM program vkey:   0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d
 network VK hash:    0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d
@@ -796,7 +796,11 @@ forge test --force
 Foundry tests import the actual sibling production contract and exercise bid/settlement calldata,
 proof-to-txid binding, deadline behavior, payout accounting, and a byte-for-byte Rust/Solidity
 public-values fixture. Tests never contact Ethereum, Monero, or the SP1 prover network.
-The 2026-09-05 `cargo audit` reports the existing `h2` 0.4.15 advisory
-`RUSTSEC-2026-0258`, plus 13 informational/yanked warnings. This fix does not change the dependency
-lockfile. The audit findings and earlier dependency review are recorded in
+The 2026-09-06 host dependency patch updates `h2` to 0.4.16 and `chacha20` to
+0.10.2. `cargo audit --deny yanked` passes with no vulnerability-class findings
+or yanked packages; nine upstream maintenance warnings and three `lru`
+unsoundness warnings remain for separate review. SP1 6.3.1, the guest ELF,
+both program-key identifiers, and proof formats are unchanged, so this patch
+does not require a new network proof. The current guest's already-pending
+fresh-proof release gate is unchanged. Validation and earlier dependency reviews are recorded in
 [docs/VALIDATION.md](docs/VALIDATION.md).

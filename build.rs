@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const REVIEWED_PROTOCOL_REVISION: &str = "19a2be86291e0ac598f016a07c574afc2574737c";
+const REVIEWED_PROTOCOL_REVISION: &str = "f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f";
 
 fn main() {
     println!("cargo:rerun-if-changed=../chainjump/Cargo.toml");
@@ -14,6 +14,34 @@ fn main() {
 
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let protocol_repository = manifest.join("../chainjump");
+    // A documentation/evidence-only commit can leave every watched source
+    // unchanged. Watch the resolved Git references too, including worktrees.
+    let head_reference = git(
+        &protocol_repository,
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+    );
+    for reference in ["HEAD", head_reference.as_str(), "packed-refs"] {
+        let path = PathBuf::from(git(
+            &protocol_repository,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                reference,
+            ],
+        ));
+        if reference == "packed-refs" && !path.exists() {
+            continue;
+        }
+        // Packed branches may not have a loose reference yet. Watch the
+        // nearest existing directory for its creation, not a missing file
+        // (which would make Cargo rerun this script on every invocation).
+        let watched = path
+            .ancestors()
+            .find(|candidate| candidate.exists())
+            .expect("Git reference must have an existing parent directory");
+        println!("cargo:rerun-if-changed={}", watched.display());
+    }
     let revision = git(
         &protocol_repository,
         &["rev-parse", "--verify", "HEAD^{commit}"],
@@ -44,6 +72,8 @@ fn main() {
         status.is_empty(),
         "reviewed protocol inputs have local changes:\n{status}"
     );
+    // Export the checked pin so the library cannot advertise a different one.
+    println!("cargo:rustc-env=CHAINJUMP_PROTOCOL_REVISION={REVIEWED_PROTOCOL_REVISION}");
 }
 
 fn git(repository: &std::path::Path, arguments: &[&str]) -> String {

@@ -1,5 +1,39 @@
 # Local validation record
 
+## Verified v0.5 proof and protocol-pin guard (2026-09-06 UTC)
+
+The solver now pins protocol commit
+`f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f`, which retains the fresh combined
+v0.5 network proof and its local SP1, two-provider Ethereum gateway, and
+production-settlement fork verification. The ELF, both program keys, journal,
+contract runtime, dependencies, and solver payment behavior are unchanged.
+The standalone proof gate is closed; the solver-driven deployment test and
+independent reviews remain separate requirements.
+
+A fresh build exposed a stale duplicate protocol revision in `build.rs` from
+before the host dependency patch. The build script now exports its checked
+revision to the library, so there is only one authoritative pin. It also
+watches resolved Git references, ensuring that a source-identical commit
+invalidates Cargo's cached revision check. Missing loose or packed references
+are handled without registering nonexistent paths that force perpetual reruns.
+
+- `cargo test --locked --offline -p chainjump-solver -j 1 --quiet` passes all
+  222 core unit tests and three integration tests. The new guard regression
+  uses an isolated local clone to check loose, packed, and detached HEADs,
+  the exported revision, rejection of a source-identical unreviewed commit,
+  rejection of dirty protocol inputs, and existence of every watched path.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 1
+  -- -D warnings` passes, retaining only Cargo's existing upstream
+  `proc-macro-error2` future-compatibility notice.
+- All seven solver-owned Foundry tests, Rust/Solidity formatting, and Solidity
+  lint pass. Solidity retains the existing ignored-return-value warning for
+  the contract's intentionally best-effort previous-bid refund.
+- Current and archived proof-bundle checksums and protocol artifact checksums
+  pass. No guest was rebuilt, and these consumer changes requested no
+  additional proof or Ethereum/Monero transaction.
+
+The historical records below describe earlier pins and gate status.
+
 ## Host dependency patch (2026-09-06 UTC)
 
 The solver host lockfile updates only `h2` 0.4.15 to 0.4.16 and the yanked

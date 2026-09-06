@@ -10,7 +10,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `967bb9e4c1c070421faad56a7e7d13987609d5ef`, and the pinned `randomx-sp1` revision.
+  `f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -28,15 +28,20 @@ a gate that calls for independent evidence.
   `69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6`, EVM vkey
   `0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d`, and Succinct Network VK
   hash `0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d`.
-- Obtain a fresh Groth16 proof for these exact identities and the 352-byte journal, with
+- Verify the retained fresh Groth16 proof for these exact identities and the 352-byte journal, with
   SP1 6.3.1 local verification, read-only Ethereum-mainnet gateway verification, and successful
-  production-settlement fork tests. The retained v0.4 proof under
-  `../chainjump/evidence/current-network-proof` does not satisfy this gate.
+  production-settlement fork tests. Current evidence is under
+  `../chainjump/evidence/current-network-proof`; the archived v0.4 proof under
+  `../chainjump/evidence/v0.4-network-proof` does not satisfy this gate.
 - Confirm the measured 6,467,340,508 cycles and 7,818,182,372 PGU fit the hardcoded release limits
   and configured latency, price, and total-cost caps.
 
-The v0.5 fresh-proof gate is pending. The protocol repository's isolated testing-only
-requester can obtain the release evidence; it is not part of this production solver.
+The v0.5 fresh-proof gate passed on 2026-09-06. Request
+`0x1cccc0d3eee0353b6c6b0373a9793080dfebcc02557aa03f0cdcccddc848ca22`
+passed local SP1 verification and gateway/production-settlement fork checks
+through two Ethereum providers. Recheck retained evidence before deployment;
+no new paid proof is needed for these unchanged guest identities. The protocol
+repository's isolated testing-only requester is not part of this production solver.
 
 ## 3. Deploy and bind the immutable contract
 

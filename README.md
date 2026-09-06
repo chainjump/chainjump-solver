@@ -7,8 +7,9 @@ the fixed guest witness, submits a resumable SP1 Groth16 request, and settles th
 Ethereum contract.
 
 This implementation is not yet an approval to use real funds. The current offline Rust and
-solver-owned Solidity suites pass. A fresh fulfilled proof for the v0.5 ELF and key identities
-remains a deployment gate; retained v0.4 proofs do not cover the new journal. Independent
+solver-owned Solidity suites pass. The pinned v0.5 guest's fresh proof passed local SP1,
+two-provider mainnet gateway, and production-settlement fork verification on 2026-09-06.
+The solver-driven deployment test remains separate. Independent
 cryptographic, Solidity, economic, privacy, and operational review remains required. See
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
 [docs/VALIDATION.md](docs/VALIDATION.md) for local evidence. The solver-facing specification mapping
@@ -65,7 +66,7 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 967bb9e4c1c070421faad56a7e7d13987609d5ef
+chainjump revision: f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f
 guest ELF SHA-256:  69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6
 EVM program vkey:   0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d
 network VK hash:    0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d
@@ -801,6 +802,7 @@ The 2026-09-06 host dependency patch updates `h2` to 0.4.16 and `chacha20` to
 or yanked packages; nine upstream maintenance warnings and three `lru`
 unsoundness warnings remain for separate review. SP1 6.3.1, the guest ELF,
 both program-key identifiers, and proof formats are unchanged, so this patch
-does not require a new network proof. The current guest's already-pending
-fresh-proof release gate is unchanged. Validation and earlier dependency reviews are recorded in
+does not require a new network proof. The current guest's previously pending
+proof gate was subsequently closed by the retained protocol evidence.
+Validation and earlier dependency reviews are recorded in
 [docs/VALIDATION.md](docs/VALIDATION.md).

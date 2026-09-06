@@ -120,11 +120,13 @@ const fn default_stderr_logging() -> bool {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EthereumConfig {
-    /// Primary endpoint. Each coherent read operation selects this or a
-    /// secondary independently; signed transactions are always offered to all.
+    /// Primary read endpoint. Signed transactions are never sent here unless
+    /// it is also explicitly listed in `submission_rpc_urls`.
     pub rpc_url: Url,
-    /// Independent failover/read and raw-transaction submission endpoints.
+    /// Independent failover/read endpoints.
     pub secondary_rpc_urls: Vec<Url>,
+    /// Explicit private raw-transaction endpoints; never falls back to reads.
+    pub submission_rpc_urls: Vec<Url>,
     /// Per-request network deadline for an Ethereum provider.
     pub rpc_timeout_seconds: u64,
     /// Reject a provider whose latest block is older than this host-time bound.
@@ -455,6 +457,24 @@ impl Config {
             std::iter::once(&self.ethereum.rpc_url).chain(self.ethereum.secondary_rpc_urls.iter()),
             "Ethereum RPC providers",
         )?;
+        ensure!(
+            self.ethereum.submission_rpc_urls.len() >= 2,
+            "at least two independent private Ethereum submission RPCs are required"
+        );
+        for url in &self.ethereum.submission_rpc_urls {
+            validate_sensitive_rpc_url(url, "Ethereum submission RPC")?;
+        }
+        ensure_distinct_hosts(
+            self.ethereum.submission_rpc_urls.iter(),
+            "Ethereum submission providers",
+        )?;
+        ensure!(
+            self.ethereum
+                .submission_rpc_urls
+                .iter()
+                .any(|url| ethereum_rpcs.contains(url)),
+            "at least one private Ethereum submission RPC must also be a read RPC for confidential exact-block simulations"
+        );
         ensure!(
             self.ethereum.rpc_timeout_seconds != 0,
             "Ethereum RPC timeout must be positive"
@@ -1257,6 +1277,7 @@ mod tests {
     fn permits_cleartext_only_for_loopback_rpcs() {
         let mut config = valid_config();
         config.ethereum.rpc_url = "http://127.0.0.1:8545".parse().unwrap();
+        config.ethereum.submission_rpc_urls[0] = config.ethereum.rpc_url.clone();
         config.monero.daemon_url = "http://127.0.0.1:18081".parse().unwrap();
         config.monero.wallet_rpc_url = "http://localhost:18084".parse().unwrap();
         config.proof.network_rpc_url = "http://[::1]:50051".parse().unwrap();
@@ -1323,6 +1344,51 @@ mod tests {
         let mut config = valid_config();
         config.policy.maximum_difficulty_multiplier = u128::MAX;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn requires_explicit_independent_private_submission_providers() {
+        let mut config = valid_config();
+        config.ethereum.submission_rpc_urls.clear();
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.submission_rpc_urls.truncate(1);
+        assert!(config.validate().is_err());
+
+        for url in [
+            "https://ethereum.example.invalid/another-path",
+            "http://192.0.2.3:8545",
+            "https://user:password@ethereum-private-b.example.invalid",
+        ] {
+            let mut config = valid_config();
+            config.ethereum.submission_rpc_urls[1] = url.parse().unwrap();
+            assert!(
+                config.validate().is_err(),
+                "accepted invalid submission endpoint"
+            );
+        }
+
+        // Operators may explicitly approve read endpoints for submission too.
+        let mut config = valid_config();
+        config.ethereum.submission_rpc_urls = std::iter::once(config.ethereum.rpc_url.clone())
+            .chain(config.ethereum.secondary_rpc_urls.iter().cloned())
+            .collect();
+        config.validate().unwrap();
+
+        // An old config must not silently turn its public read RPCs into writers.
+        let mut value: toml::Value =
+            toml::from_str(include_str!("../config/example.toml")).unwrap();
+        value["ethereum"]
+            .as_table_mut()
+            .unwrap()
+            .remove("submission_rpc_urls");
+        assert!(value.try_into::<Config>().is_err());
+
+        let mut config = valid_config();
+        config.ethereum.submission_rpc_urls[0] =
+            "https://private-only.example.invalid".parse().unwrap();
+        assert!(config.validate().is_err());
     }
 
     #[test]

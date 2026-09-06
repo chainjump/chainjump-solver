@@ -15,10 +15,13 @@
    Before new exposure, responsive endpoints also pass the configured skew and same-height-hash
    circuit breaker. That admission gate never strands an existing commitment.
    Provider hostnames must be distinct and every non-loopback RPC URL must use HTTPS. Separately
-   confirm that every provider offers private, MEV-protected
+   configure at least two independent `ethereum.submission_rpc_urls` and confirm each offers private, MEV-protected
    `eth_sendRawTransaction` submission, including exact-byte retries, with no public-mempool fallback
    or pre-inclusion disclosure outside its protected builder/validator path. A single public endpoint
-   invalidates this property.
+   in the submission list invalidates this property. Read endpoints are never submission fallbacks;
+   an endpoint used for both roles must be explicitly listed in both sets.
+   At least one endpoint must serve both roles and keep pre-signing `eth_call` calldata private.
+   Transaction simulation uses only that intersection, retaining the exact-block safety rules.
 5. Confirm the one trusted Monero daemon is mainnet and synchronized. Confirm every untrusted relay
    daemon is independently hosted, mainnet, synchronized, and within the configured tip skew.
    Relay failure or excessive skew halts new bids with an error; already committed swaps continue.

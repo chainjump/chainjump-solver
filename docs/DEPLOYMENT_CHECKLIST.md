@@ -59,11 +59,15 @@ repository's isolated testing-only requester is not part of this production solv
 - Configure a distinct primary Ethereum RPC and at least one independent secondary. Verify each
   supports EIP-1898 block-hash selectors with `requireCanonical`, and rehearse admission rejection
   for excessive responsive-tip skew or different same-height hashes.
-- Obtain and record an operator-reviewed guarantee that every configured primary and secondary
+- Configure at least two independent `ethereum.submission_rpc_urls`. Obtain and record an
+  operator-reviewed guarantee that every submission endpoint
   protects both initial and repeated `eth_sendRawTransaction` submissions from the public mempool
   and from pre-inclusion disclosure outside its protected builder/validator delivery path. Do not
-  configure a public fallback: the solver sends each persisted transaction to every listed provider,
-  and one unprotected endpoint defeats the deployment assumption.
+  configure a public fallback: the solver sends each persisted transaction to every submission
+  provider, and one unprotected endpoint defeats the deployment assumption. Read endpoints do not
+  receive signed transactions unless explicitly listed for submission too.
+  At least one endpoint must be in both lists and keep pre-signing `eth_call` calldata confidential;
+  simulations use only that intersection and retain exact-block attestation/fail-closed behavior.
 - Put that exact address and runtime hash in solver configuration. Because constructor immutables
   are part of the runtime bytes, this pins the reviewed bond rate, auction duration, and settlement
   bounds without duplicating them as settings. `check-config` validates syntax; `preflight`

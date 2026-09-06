@@ -571,9 +571,10 @@ impl EthereumRpc {
 /// an owner-only file and never sent to an RPC endpoint.
 #[derive(Clone)]
 pub struct ChainjumpContract {
-    /// Every configured endpoint is independently eligible for exact-block
-    /// reads and receives every persisted raw transaction broadcast.
+    /// Independently eligible exact-block read endpoints.
     rpcs: Vec<EthereumRpc>,
+    /// Explicit private submission endpoints, with no read-provider fallback.
+    submission_rpcs: Vec<EthereumRpc>,
     expected_code_hash: B256,
     maximum_block_age: Duration,
     maximum_block_future: Duration,
@@ -606,6 +607,24 @@ impl ChainjumpContract {
             rpcs.len() >= 2,
             "Ethereum failover requires a primary and a secondary RPC"
         );
+        ensure!(
+            config.submission_rpc_urls.len() >= 2,
+            "Ethereum submission requires two private RPCs"
+        );
+        let submission_rpcs = config
+            .submission_rpc_urls
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, url)| {
+                // Reuse the per-endpoint request gate when one service has
+                // explicitly been selected for both reads and submissions.
+                if let Some(rpc) = rpcs.iter().find(|rpc| rpc.url == url) {
+                    return Ok(rpc.clone());
+                }
+                EthereumRpc::new(url, index, Duration::from_secs(config.rpc_timeout_seconds))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let address = Address::from_str(&config.contract_address)
             .context("parsing settlement contract address")?;
         let expected_code_hash = B256::from_str(&config.contract_code_keccak)
@@ -617,6 +636,7 @@ impl ChainjumpContract {
         };
         let contract = Self {
             rpcs,
+            submission_rpcs,
             expected_code_hash,
             maximum_block_age: Duration::from_secs(config.maximum_block_age_seconds),
             maximum_block_future: Duration::from_secs(config.maximum_block_future_seconds),
@@ -636,6 +656,7 @@ impl ChainjumpContract {
             ethereum.chain_id = contract.chain_id,
             contract.address = %contract.address,
             provider.count = contract.rpcs.len(),
+            submission_provider.count = contract.submission_rpcs.len(),
             provider.rpc_timeout_seconds = config.rpc_timeout_seconds,
             provider.maximum_block_age_seconds = contract.maximum_block_age.as_secs(),
             provider.maximum_block_future_seconds = contract.maximum_block_future.as_secs(),
@@ -669,6 +690,13 @@ impl ChainjumpContract {
     /// results and may restart through another candidate only at that first
     /// candidate's exact canonical block; semantic call errors stop.
     async fn read_candidates(&self) -> Result<Vec<EthereumReadOperation>> {
+        self.read_candidates_from(&self.rpcs).await
+    }
+
+    async fn read_candidates_from(
+        &self,
+        rpcs: &[EthereumRpc],
+    ) -> Result<Vec<EthereumReadOperation>> {
         let started = Instant::now();
         let host_timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -677,7 +705,7 @@ impl ChainjumpContract {
         let oldest_accepted = host_timestamp.saturating_sub(self.maximum_block_age.as_secs());
         let newest_accepted = host_timestamp.saturating_add(self.maximum_block_future.as_secs());
         let mut requests = tokio::task::JoinSet::new();
-        for rpc in self.rpcs.iter().cloned() {
+        for rpc in rpcs.iter().cloned() {
             let address = self.address;
             let expected_code_hash = self.expected_code_hash;
             requests.spawn(async move {
@@ -705,7 +733,7 @@ impl ChainjumpContract {
             });
         }
 
-        let mut candidates = Vec::with_capacity(self.rpcs.len());
+        let mut candidates = Vec::with_capacity(rpcs.len());
         let mut failures = Vec::new();
         while let Some(joined) = requests.join_next().await {
             let (index, host, result) = joined.context("joining Ethereum provider probe")?;
@@ -754,7 +782,7 @@ impl ChainjumpContract {
             provider.eligible_indices = ?candidates.iter().map(|candidate| candidate.rpc.index).collect::<Vec<_>>(),
             provider.eligible_count = candidates.len(),
             provider.failed_count = failures.len(),
-            provider.configured_count = self.rpcs.len(),
+            provider.configured_count = rpcs.len(),
             block.freshest = candidates[0].clock.number,
             host.timestamp = host_timestamp,
             block.oldest_accepted_timestamp = oldest_accepted,
@@ -770,7 +798,20 @@ impl ChainjumpContract {
         F: Fn(EthereumReadOperation) -> Fut,
         Fut: Future<Output = ReadAttempt<T>>,
     {
-        let candidates = self.read_candidates().await?;
+        self.execute_read_from(&self.rpcs, name, operation).await
+    }
+
+    async fn execute_read_from<T, F, Fut>(
+        &self,
+        rpcs: &[EthereumRpc],
+        name: &'static str,
+        operation: F,
+    ) -> Result<T>
+    where
+        F: Fn(EthereumReadOperation) -> Fut,
+        Fut: Future<Output = ReadAttempt<T>>,
+    {
+        let candidates = self.read_candidates_from(rpcs).await?;
         let selected_clock = candidates[0].clock.clone();
         let mut failures = Vec::new();
         for (attempt_index, candidate) in candidates.into_iter().enumerate() {
@@ -1723,44 +1764,62 @@ impl ChainjumpContract {
             "simulating exact contract call and reading confirmed nonce in one exact-block operation"
         );
         let operation_calldata = calldata.clone();
-        let (clock, provider_nonce) = self
-            .execute_read("transaction signing preflight", move |operation| {
-                let calldata = operation_calldata.clone();
-                async move {
-                    operation
-                        .call_at(
-                            address,
-                            calldata,
-                            Some(signer_address),
-                            Some(value),
-                            Some(gas_limit),
-                            None,
-                        )
-                        .await
-                        .map_err(|error| {
-                            error.context("pre-broadcast eth_call simulation failed")
-                        })?;
-                    let provider_nonce = if local_next_nonce.is_none() {
-                        let nonce: String = operation
-                            .rpc
-                            .request(
-                                "eth_getTransactionCount",
-                                json!([
-                                    format!("{signer_address:#x}"),
-                                    operation.block_parameter()
-                                ]),
-                            )
-                            .await?;
-                        Some(
-                            parse_quantity_u64(&nonce)
-                                .context("parsing confirmed Ethereum signer nonce")?,
-                        )
-                    } else {
-                        None
-                    };
-                    Ok((operation.clock, provider_nonce))
-                }
+        // Simulations disclose the full bid/proof before signing. Only an
+        // endpoint explicitly approved for both exact-block reads and private
+        // submission may receive this calldata; ordinary readers are never
+        // a fallback, including when every private simulation fails.
+        let private_read_rpcs: Vec<_> = self
+            .rpcs
+            .iter()
+            .filter(|read| {
+                self.submission_rpcs
+                    .iter()
+                    .any(|private| private.url == read.url)
             })
+            .cloned()
+            .collect();
+        let (clock, provider_nonce) = self
+            .execute_read_from(
+                &private_read_rpcs,
+                "private transaction signing preflight",
+                move |operation| {
+                    let calldata = operation_calldata.clone();
+                    async move {
+                        operation
+                            .call_at(
+                                address,
+                                calldata,
+                                Some(signer_address),
+                                Some(value),
+                                Some(gas_limit),
+                                None,
+                            )
+                            .await
+                            .map_err(|error| {
+                                error.context("pre-broadcast eth_call simulation failed")
+                            })?;
+                        let provider_nonce = if local_next_nonce.is_none() {
+                            let nonce: String = operation
+                                .rpc
+                                .request(
+                                    "eth_getTransactionCount",
+                                    json!([
+                                        format!("{signer_address:#x}"),
+                                        operation.block_parameter()
+                                    ]),
+                                )
+                                .await?;
+                            Some(
+                                parse_quantity_u64(&nonce)
+                                    .context("parsing confirmed Ethereum signer nonce")?,
+                            )
+                        } else {
+                            None
+                        };
+                        Ok((operation.clock, provider_nonce))
+                    }
+                },
+            )
             .await?;
         self.ensure_fee_cap(&clock)?;
         tracing::debug!(
@@ -1835,9 +1894,9 @@ impl ChainjumpContract {
         Ok(signed)
     }
 
-    /// Offer an already persisted raw transaction to every configured
-    /// provider. Provider-specific errors are tolerated only when at least one
-    /// provider accepts or can retrieve the exact local hash. This is a
+    /// Offer an already persisted raw transaction to every explicit private
+    /// submission provider, never to a read-only provider. Errors are tolerated
+    /// only when at least one provider accepts or can retrieve the exact local hash. This is a
     /// liveness operation over immutable bytes, not an integrity vote.
     pub async fn broadcast(&self, transaction: &SignedTransaction) -> Result<B256> {
         let started = Instant::now();
@@ -1846,11 +1905,11 @@ impl ChainjumpContract {
             transaction.hash = %transaction.hash,
             transaction.nonce = transaction.nonce,
             transaction.raw_bytes = transaction.raw.len(),
-            provider.count = self.rpcs.len(),
-            "offering exact persisted Ethereum transaction to every configured provider"
+            provider.count = self.submission_rpcs.len(),
+            "offering exact persisted Ethereum transaction to every private submission provider"
         );
         let mut attempts = tokio::task::JoinSet::new();
-        for (index, rpc) in self.rpcs.iter().cloned().enumerate() {
+        for (index, rpc) in self.submission_rpcs.iter().cloned().enumerate() {
             let raw = transaction.raw.clone();
             let expected = transaction.hash;
             attempts
@@ -1894,7 +1953,7 @@ impl ChainjumpContract {
                 transaction.hash = %transaction.hash,
                 provider.accepted_count = accepted,
                 provider.failed_count = failures.len(),
-                provider.configured_count = self.rpcs.len(),
+                provider.configured_count = self.submission_rpcs.len(),
                 elapsed_ms = started.elapsed().as_millis(),
                 "persisted Ethereum transaction reached at least one but not every provider"
             );
@@ -1903,7 +1962,7 @@ impl ChainjumpContract {
                 event = "ethereum_broadcast_completed",
                 transaction.hash = %transaction.hash,
                 provider.accepted_count = accepted,
-                provider.configured_count = self.rpcs.len(),
+                provider.configured_count = self.submission_rpcs.len(),
                 elapsed_ms = started.elapsed().as_millis(),
                 "persisted Ethereum transaction reached every configured provider"
             );
@@ -4370,6 +4429,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signing_simulation_never_discloses_calldata_to_public_readers() {
+        for succeeds in [true, false] {
+            let public_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            public_listener.set_nonblocking(true).unwrap();
+            let public_url = format!("http://{}", public_listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let signer = PrivateKeySigner::from_str(&format!("0x{}", "01".repeat(32))).unwrap();
+            let calldata = IEthXmrIntentSwap::settleCall {
+                swapId: B256::repeat_byte(0x11),
+                txid: B256::repeat_byte(0x22),
+                outputKey: B256::repeat_byte(0x33),
+                proof: Bytes::from(SP1_GROTH16_SELECTOR.to_vec()),
+            }
+            .abi_encode();
+            let (private_url, server) = serve_rpc(vec![RpcExpectation {
+                method: "eth_call",
+                params: json!([{
+                    "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                    "data": format!("0x{}", hex::encode(&calldata)),
+                    "from": format!("{:#x}", signer.address()),
+                    "value": "0x0",
+                    "gas": "0x1e8480",
+                }, canonical_block(B256::repeat_byte(0xee))]),
+                result: if succeeds { json!("0x") } else { Value::Null },
+            }]);
+            let mut contract = test_contract_with_urls(vec![public_url, private_url], 2);
+            contract.submission_rpcs = vec![contract.rpcs[1].clone()];
+            contract.signer = Some(signer);
+            let result = contract
+                .sign_settlement(
+                    [0x11; 32],
+                    [0x22; 32],
+                    [0x33; 32],
+                    SP1_GROTH16_SELECTOR.to_vec(),
+                    Some(7),
+                )
+                .await;
+            assert_eq!(result.is_ok(), succeeds);
+            if let Ok(signed) = result {
+                assert_eq!(signed.nonce, 7);
+                assert_eq!(signed.input, calldata);
+            }
+            server.join().unwrap();
+            assert_eq!(
+                public_listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_never_uses_read_endpoints_even_when_private_submission_fails() {
+        for accepted in [true, false] {
+            let read_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            read_listener.set_nonblocking(true).unwrap();
+            let read_url = format!("http://{}", read_listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let raw = vec![0x02, 0xaa, 0xbb];
+            let hash = keccak256(&raw);
+            let mut expectations = vec![RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([format!("0x{}", hex::encode(&raw))]),
+                result: if accepted {
+                    json!(format!("{hash:#x}"))
+                } else {
+                    Value::Null
+                },
+            }];
+            if !accepted {
+                expectations.push(RpcExpectation {
+                    method: "eth_getTransactionByHash",
+                    params: json!([format!("{hash:#x}")]),
+                    result: Value::Null,
+                });
+            }
+            let (private_url, server) = serve_rpc(expectations);
+            let mut contract = test_contract(read_url, 2);
+            contract.submission_rpcs =
+                vec![EthereumRpc::new(private_url, 0, Duration::from_secs(2)).unwrap()];
+            let transaction = SignedTransaction {
+                hash,
+                nonce: 0,
+                chain_id: Some(1),
+                to: Some(Address::repeat_byte(0x88)),
+                signer: Address::repeat_byte(0x77),
+                value: U256::ZERO,
+                input: Vec::new(),
+                raw,
+            };
+            assert_eq!(contract.broadcast(&transaction).await.is_ok(), accepted);
+            server.join().unwrap();
+            assert_eq!(
+                read_listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn raw_broadcast_fans_out_and_survives_primary_rejection() {
         let raw = vec![0x02, 0xaa, 0xbb];
         let transaction_hash = keccak256(&raw);
@@ -4583,6 +4743,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
         ChainjumpContract {
+            submission_rpcs: rpcs.clone(),
             rpcs,
             expected_code_hash: B256::ZERO,
             maximum_block_age: Duration::from_secs(u64::MAX),

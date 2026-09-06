@@ -1,5 +1,30 @@
 # Local validation record
 
+## Separate private submission and confidential simulation routing (2026-09-06 UTC)
+
+Deployment preparation found that independently usable exact-block readers and
+private transaction gateways are not necessarily the same services. The solver
+now requires an explicit, independently hosted private submission list. Initial
+and repeated raw transactions use only that list, never public-read fallback.
+Pre-signing simulations also disclose bid/proof calldata, so they use only the
+explicit read/private intersection and retain exact-block attestation and
+fail-closed retry rules. The privacy guarantee remains an operator-reviewed
+external-service assumption. No protocol, guest, proof identity, dependency,
+journal, or durable-state format changed.
+
+- `cargo test --release --locked --offline -p chainjump-solver -j 1 --quiet`:
+  225 unit tests and three integration tests passed. New regressions cover
+  missing/invalid private endpoint configuration, exact-byte private broadcast
+  routing, and confidential signing simulation with no public fallback even
+  when all eligible private endpoints fail.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 1
+  -- -D warnings`: passed, including the SP1 adapter; the existing upstream
+  `proc-macro-error2` 2.0.1 future-compatibility notice remains.
+- Rust/Foundry formatting, `forge lint`, and `git diff --check`: passed.
+- All seven solver-owned Foundry tests passed against the pinned protocol.
+- Final release binary rebuilding and full cross-repository/live validation
+  remain the deployment harness's separately attested preparation gates.
+
 ## Verified v0.5 proof and protocol-pin guard (2026-09-06 UTC)
 
 The solver now pins protocol commit

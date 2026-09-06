@@ -373,16 +373,23 @@ Before new bid exposure only, responsive providers must remain within
 `maximum_provider_block_skew` and must not report different hashes at the same height. This admission
 circuit breaker does not gate a durable swap. A new state domain initializes the dedicated signer's
 nonce at the same exact block used for simulation; later nonces come from durable local state.
-Every persisted raw transaction is still offered to every configured endpoint, and one acceptance
-or exact-hash lookup is sufficient.
-Every one of those primary and secondary endpoints must provide private, MEV-protected
+Every persisted raw transaction is offered only to the explicit `ethereum.submission_rpc_urls`,
+and one acceptance or exact-hash lookup is sufficient. This required list contains at least two
+independently hosted endpoints. Read endpoints never receive signed raw transactions unless also
+explicitly listed for submission; submission-only endpoints need not support EIP-1898 reads.
+At least one endpoint must be in both lists. Pre-signing `eth_call` simulations disclose the full
+bid/proof calldata, so they use only that private/read intersection with the same exact-block
+attestation and failover rules. They never fall back to an ordinary read endpoint. The privacy
+guarantee must cover these simulations as well as signed submissions.
+Every submission endpoint must provide private, MEV-protected
 `eth_sendRawTransaction` submission for initial broadcasts and exact-byte recovery rebroadcasts. It
 must keep the transaction out of the public mempool and withhold its bytes and calldata from third
 parties outside a protected builder/validator delivery path which prevents copying or front-running
 before inclusion. This is an operator-verified service property, not something the solver can derive
 from an HTTPS URL, and a public-broadcast fallback is outside the supported deployment.
-Primary and secondary Ethereum providers, the trusted Monero daemon, and every Monero relay must
-use distinct hostnames—not merely distinct URL paths or API keys on one host.
+Ethereum read providers must use distinct hostnames, as must Ethereum submission providers within
+their own list. Read/submission lists may overlap. The trusted Monero daemon and every Monero relay
+must also use distinct hostnames—not merely distinct URL paths or API keys on one host.
 `monero.daemon_url` is the sole trusted Monero data source.
 `monero.rebroadcast_daemon_urls` contains untrusted propagation-only nodes. During fresh-bid
 preflight, every relay must report a synchronized mainnet height within

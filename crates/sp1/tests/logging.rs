@@ -1,6 +1,27 @@
 use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
 
 #[test]
+fn account_diagnostic_does_not_initialize_ethereum_or_swap_state() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::create_dir(directory.path().join("state")).unwrap();
+    let config = format!("{}/../../config/example.toml", env!("CARGO_MANIFEST_DIR"));
+
+    // No Ethereum key, deployment, wallet credentials, or guest is present.
+    // Account must reach SP1's fail-closed ELF check without initializing the
+    // unrelated Ethereum/Monero clients or opening mutable swap state.
+    let output = Command::new(env!("CARGO_BIN_EXE_chainjump-prover"))
+        .current_dir(directory.path())
+        .args(["--config", &config, "account"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("reading guest ELF"), "{stderr}");
+    assert!(!stderr.contains("process_clients_initializing"), "{stderr}");
+    assert!(!directory.path().join("state/solver-state.json").exists());
+}
+
+#[test]
 fn solver_binary_emits_private_parseable_json_log() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("state")).unwrap();

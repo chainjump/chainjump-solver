@@ -1,5 +1,13 @@
 # Operations and recovery runbook
 
+`chainjump-prover --config <path> account` is a read-only SP1 requester and
+request-cost check. It validates the reviewed guest, requester, live auction
+parameters, and configured price/cost limits without requiring an Ethereum
+deployment, Ethereum signing key, wallet credentials, or mutable swap state.
+It does not register a program or submit a proof request. The complete config
+must still pass structural validation. Proof submission/resumption and the
+solver retain their deployment attestations.
+
 ## Before bidding
 
 1. Confirm that every adopted assumption in [ASSUMPTIONS.md](ASSUMPTIONS.md) is true for this

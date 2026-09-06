@@ -63,7 +63,9 @@ async fn main() -> Result<()> {
         match cli.command {
             Command::Account => {
                 let service = Sp1ProofService::new()?;
-                let _clients = ProcessClients::new(&config).await?;
+                // This read-only SP1 diagnostic must also work before the
+                // Ethereum contract exists. Submission and resume below still
+                // attest the deployment before touching a managed swap.
                 let quote = account(&config, &service).await?;
                 println!("requester: {}", quote.requester);
                 println!("balance (PROVE): {}", format_prove(quote.balance_wei));

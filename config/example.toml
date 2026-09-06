@@ -440,6 +440,9 @@ maximum_market_price_age_seconds = 120
 # converted to the per-PGU cap signed into each request and must be nonzero,
 # align with the network tick, and resolve to an integer PROVE base unit per
 # PGU (effective precision: 9 decimals in this per-billion setting).
+# This explicit cap may be below the RPC's suggested default maximum; that
+# emits a warning, not a rejection. The market-price and total-cost checks
+# still apply, and an auction is not guaranteed to find a prover at this cap.
 maximum_price_per_billion_pgu_prove = "1"
 
 # Hard maximum PROVE cost of one request, including the quoted base fee and

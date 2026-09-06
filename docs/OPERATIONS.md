@@ -536,7 +536,11 @@ request costs for the new bid and every existing swap which can still need a pro
 `proof.requester_balance_cushion_prove`. The cushion must be at
 least one additional `proof.maximum_total_cost_prove` request. The price cap is configured as an
 exact nominal decimal in `proof.maximum_price_per_billion_pgu_prove`; internal SP1 base units are
-not operator inputs. No
+not operator inputs. The RPC's `max_price_per_pgu` is a suggested default maximum, not a
+mandatory minimum: the explicit operator cap may be lower and is never automatically raised.
+That situation emits a warning because the auction may find no taker. Nonzero tick alignment,
+the separate market-price check, the quoted base fee, the hard total-cost limit, and aggregate
+requester reservations remain enforced. No
 cached readiness result can authorize exposure. The irreversible request signs the exact base fee
 and per-PGU cap which passed the total-cost check instead of allowing the SDK to refresh either
 value. These are

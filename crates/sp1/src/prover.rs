@@ -3068,19 +3068,11 @@ async fn query_quote(
         params.domain.len() == crate::PROOF_REQUEST_DOMAIN_BYTES,
         "SP1 request domain is not 32 bytes"
     );
-    ensure!(
-        params.tick_size != 0,
-        "SP1 network returned a zero price tick"
-    );
-    ensure!(
-        maximum_price_per_pgu_wei.is_multiple_of(params.tick_size),
-        "configured proof price cap is not aligned to the network tick"
-    );
-    let rpc_price = parse_u64(&params.max_price_per_pgu, "RPC max price per PGU")?;
-    ensure!(
-        maximum_price_per_pgu_wei >= rpc_price,
-        "configured proof price cap is below the current RPC quote"
-    );
+    let rpc_suggested_price = validate_network_price_cap(
+        maximum_price_per_pgu_wei,
+        params.tick_size,
+        &params.max_price_per_pgu,
+    )?;
     let base_fee = parse_u64(&params.base_fee, "Groth16 base fee")?;
     let maximum_cost = maximum_proof_request_cost(
         base_fee,
@@ -3121,6 +3113,7 @@ async fn query_quote(
         market_price_as_of = quote.market_price_as_of,
         market_price_age_seconds,
         rpc_base_fee.wei = quote.base_fee_wei,
+        rpc_suggested_price_per_pgu.wei = rpc_suggested_price,
         configured_price_per_pgu.wei = quote.configured_price_per_pgu_wei,
         network_tick_size.wei = params.tick_size,
         pgu_limit = quote.pgu_limit,
@@ -3201,6 +3194,36 @@ fn parse_u64(value: &str, description: &str) -> Result<u64> {
     value
         .parse()
         .with_context(|| format!("parsing {description}: {value}"))
+}
+
+fn validate_network_price_cap(
+    maximum_price_per_pgu_wei: u64,
+    tick_size: u64,
+    rpc_max_price_per_pgu: &str,
+) -> Result<u64> {
+    ensure!(
+        maximum_price_per_pgu_wei != 0,
+        "proof price cap must be nonzero"
+    );
+    ensure!(tick_size != 0, "SP1 network returned a zero price tick");
+    ensure!(
+        maximum_price_per_pgu_wei.is_multiple_of(tick_size),
+        "configured proof price cap is not aligned to the network tick"
+    );
+    let suggested_price = parse_u64(rpc_max_price_per_pgu, "RPC suggested max price per PGU")?;
+    // SP1 SDK 6.3.1 uses this server value only when no explicit cap is supplied.
+    // It is a suggested maximum, not a minimum bid or a mandatory clearing price.
+    // Keep the operator's exact signed cap; the market and total-cost checks
+    // remain authoritative and a lower cap can still leave an auction unfilled.
+    if maximum_price_per_pgu_wei < suggested_price {
+        tracing::warn!(
+            event = "sp1_price_cap_below_rpc_suggestion",
+            configured_price_per_pgu.wei = maximum_price_per_pgu_wei,
+            rpc_suggested_price_per_pgu.wei = suggested_price,
+            "using the explicit proof price cap below the RPC suggestion; auction fulfillment is not guaranteed"
+        );
+    }
+    Ok(suggested_price)
 }
 
 fn maximum_proof_request_cost(
@@ -3305,6 +3328,7 @@ mod tests {
         maximum_proof_request_cost, merge_candidate, new_proof_candidate,
         proof_request_attempt_count, proof_request_limits_are_recoverable,
         read_local_artifact_bounded, reconcile_pending_submission_after_verified_candidate,
+        validate_network_price_cap,
     };
     use crate::{
         CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_EVM_PROGRAM_VKEY, CHAINJUMP_NETWORK_VK_HASH,
@@ -3706,6 +3730,40 @@ mod tests {
             std::slice::from_ref(&attempt),
             started_at,
         ));
+    }
+
+    #[test]
+    fn explicit_price_cap_may_be_below_the_rpc_suggested_default() {
+        let config = config();
+        let cap = config.proof.maximum_price_per_pgu_wei().unwrap();
+        assert_eq!(cap, 1_000_000_000);
+        for suggestion in ["660000000", "1000000000", "2000000000"] {
+            assert_eq!(
+                validate_network_price_cap(cap, 10_000_000, suggestion).unwrap(),
+                suggestion.parse::<u64>().unwrap()
+            );
+        }
+        // Reserve the configured price, never the server's higher suggestion.
+        assert_eq!(
+            maximum_proof_request_cost(
+                300_000_000_000_000_000,
+                cap,
+                CHAINJUMP_PGU_LIMIT,
+                config.proof.maximum_total_cost_wei().unwrap(),
+            )
+            .unwrap(),
+            10_300_000_000_000_000_000
+        );
+    }
+
+    #[test]
+    fn explicit_price_cap_retains_tick_and_parameter_validation() {
+        assert!(validate_network_price_cap(0, 10_000_000, "2000000000").is_err());
+        assert!(validate_network_price_cap(1_000_000_000, 0, "2000000000").is_err());
+        assert!(validate_network_price_cap(1_000_000_001, 10_000_000, "2000000000").is_err());
+        for malformed in ["", "invalid", "-1", "18446744073709551616"] {
+            assert!(validate_network_price_cap(1_000_000_000, 10_000_000, malformed).is_err());
+        }
     }
 
     #[test]

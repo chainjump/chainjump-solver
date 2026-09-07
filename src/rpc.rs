@@ -1288,6 +1288,9 @@ struct FrozenOutput {
 
 #[derive(Deserialize)]
 struct IncomingTransfers {
+    // Official monero-wallet-rpc omits this field when the selected transfer
+    // set is empty, including while a just-relayed sweep is still in the pool.
+    #[serde(default)]
     transfers: Vec<IncomingTransfer>,
 }
 
@@ -1750,6 +1753,51 @@ mod tests {
                 "thaw" => wallet.thaw_output(&key_image).await.unwrap(),
                 _ => unreachable!("fixed method list"),
             }
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_accepts_omitted_or_empty_available_transfer_list() {
+        for result in [json!({}), json!({"transfers": []})] {
+            let (url, server) = serve_once(move |request| {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["method"], "incoming_transfers");
+                assert_eq!(body["params"]["transfer_type"], "available");
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string()
+            });
+            let wallet = MoneroWallet::new(url, None).unwrap();
+            assert!(
+                wallet
+                    .frozen_unspent_output_key_images()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_rejects_malformed_available_transfer_list() {
+        for result in [
+            json!({"transfers": null}),
+            json!({"transfers": {}}),
+            json!({"transfers": [{}]}),
+        ] {
+            let (url, server) = serve_once(move |request| {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string()
+            });
+            assert!(
+                MoneroWallet::new(url, None)
+                    .unwrap()
+                    .unspent_outputs()
+                    .await
+                    .is_err()
+            );
             server.join().unwrap();
         }
     }

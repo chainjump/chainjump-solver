@@ -24,6 +24,7 @@ use crate::{
     config::format_xmr,
     ethereum::{
         ChainjumpContract, ConfirmedReceipt, LiveSwap, LiveSwapSnapshot, SignedTransaction,
+        ensure_bid_signing_window,
     },
     monero::{
         WitnessBuilder, create_payment_out_proof, payment_proof_message, transaction_blob_fee,
@@ -490,17 +491,26 @@ async fn place_bid_inner(
                 )
                 .await?;
             let transaction = contract
-                .sign_bid(swap_id, bid, bond, local_next_nonce)
+                .sign_bid(
+                    swap_id,
+                    bid,
+                    bond,
+                    live.auction_end_timestamp,
+                    local_next_nonce,
+                )
                 .await?;
 
             // Signing performs provider reads and simulation. Revalidate every
             // volatile input before making the signature durable.
             fiat_quote.ensure_fresh()?;
-            let current = contract.live_swap(swap_id).await?;
+            let current = contract.live_swap_snapshot(swap_id).await?;
             ensure!(
-                current == live,
+                current.live == live,
                 "intent terms changed while signing the bid"
             );
+            // An unchanged getSwap result does not mean the auction is still
+            // open. Slow RPC reads must not make a now-late signature durable.
+            ensure_bid_signing_window(live.auction_end_timestamp, current.clock.timestamp)?;
             let mut store = open_state(state)?;
             store
                 .state

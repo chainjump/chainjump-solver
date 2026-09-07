@@ -11,7 +11,7 @@ use crate::{
     MONERO_BLOCK_SECONDS,
     clients::ProcessClients,
     config::{Config, format_xmr},
-    ethereum::{ChainjumpContract, LiveSwap},
+    ethereum::{ChainjumpContract, LiveSwap, ensure_bid_signing_window},
     monero::{AddressKind, validate_mainnet_address},
     pricing::FiatQuote,
     rpc::{MoneroDaemon, MoneroWallet, WalletAddressValidation},
@@ -108,6 +108,7 @@ pub(crate) async fn preflight_with_quote(
     let swap = snapshot.live;
     let clock = snapshot.clock;
     contract.ensure_fee_cap(&clock)?;
+    ensure_bid_signing_window(swap.auction_end_timestamp, clock.timestamp)?;
     let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(&config.pricing, swap.eth_principal)?;
     let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr()?;
     let intent = validate_intent_policy(

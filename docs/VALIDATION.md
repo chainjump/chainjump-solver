@@ -1,5 +1,37 @@
 # Local validation record
 
+## Fresh-bid auction deadline guard (2026-09-07 UTC)
+
+The live deployment test exposed a fresh bid signed after wall-clock auction
+close while its exact canonical head still had an earlier timestamp. Repeated
+RPC 429s and log-query timeouts delayed the workflow. An unchanged `getSwap`
+result did not prove that its auction was still open; the bid later reverted.
+
+Fresh bidding now requires more than one Ethereum block (12 seconds) before
+auction close according to both the selected chain clock and the host clock.
+The guard runs during preflight, before private simulation, after simulation
+and nonce reads, and after the final live snapshot before persistence. It does
+not change durable-bid rebroadcast, nonce recovery, settlement signing, proof
+identity, endpoint privacy policy, spending caps, or the state format. The
+inclusion margin is not a guarantee that a relay will include the transaction.
+
+- `cargo test --release --locked --workspace --all-targets`: all 272 tests
+  passed (230 core unit, three core integration, 33 SP1 adapter, and six
+  adapter binary/integration tests). New regressions cover both clock bounds,
+  exact inclusion-margin boundaries, timestamp overflow, rejection before any
+  RPC for a closed auction, a valid fresh signature, and refusal after an
+  eight-second successful simulation consumes the remaining margin.
+- `cargo clippy --release --locked --workspace --all-targets -- -D warnings`:
+  passed; only the existing `proc-macro-error2` future-compatibility notice
+  remains.
+- `cargo fmt --all --check` and `git diff --check`: passed.
+
+These are local code-validation results. The full live test has not passed.
+Its original deployment, conditioning, first reverted bid, and custody history
+must be retained. The stopped live journal has not adopted this release; normal
+production binaries must be rebuilt and explicitly reattested before a guarded
+continuation with adequate approved RPC access.
+
 ## Separate private submission and confidential simulation routing (2026-09-06 UTC)
 
 Deployment preparation found that independently usable exact-block readers and

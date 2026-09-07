@@ -32,8 +32,8 @@ use tokio::{
 use url::Url;
 
 use crate::{
-    CHAINJUMP_EVM_PROGRAM_VKEY, ETHEREUM_CHAIN_ID, ETHEREUM_SP1_GATEWAY, SP1_GROTH16_SELECTOR,
-    config::EthereumConfig,
+    CHAINJUMP_EVM_PROGRAM_VKEY, ETHEREUM_BLOCK_SECONDS, ETHEREUM_CHAIN_ID, ETHEREUM_SP1_GATEWAY,
+    SP1_GROTH16_SELECTOR, config::EthereumConfig,
 };
 
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -131,6 +131,39 @@ pub struct ChainClock {
 pub struct LiveSwapSnapshot {
     pub live: LiveSwap,
     pub clock: ChainClock,
+}
+
+/// A canonical head can legitimately lag wall time while an auction expires.
+/// Use both clocks for fresh exposure, leaving a full block for inclusion. This
+/// is only an admission guard, never a reason to abandon a durable signature.
+pub(crate) fn ensure_bid_signing_window(
+    auction_end_timestamp: U256,
+    chain_timestamp: u64,
+) -> Result<()> {
+    let host_timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("host clock is before Unix epoch")?
+        .as_secs();
+    ensure_bid_signing_window_at(auction_end_timestamp, chain_timestamp, host_timestamp)
+}
+
+fn ensure_bid_signing_window_at(
+    auction_end_timestamp: U256,
+    chain_timestamp: u64,
+    host_timestamp: u64,
+) -> Result<()> {
+    let auction_end = u64::try_from(auction_end_timestamp)
+        .context("auction timestamp does not fit host clock")?;
+    let current_timestamp = chain_timestamp.max(host_timestamp);
+    ensure!(
+        current_timestamp < auction_end,
+        "auction is closed; refusing a fresh bid"
+    );
+    ensure!(
+        auction_end - current_timestamp > ETHEREUM_BLOCK_SECONDS,
+        "auction has no full Ethereum block left for bid inclusion"
+    );
+    Ok(())
 }
 
 /// Locally signed raw transaction. Persist this value before broadcasting it.
@@ -1683,6 +1716,7 @@ impl ChainjumpContract {
         swap_id: [u8; 32],
         bid_xmr_amount: u64,
         bond: U256,
+        auction_end_timestamp: U256,
         local_next_nonce: Option<u64>,
     ) -> Result<SignedTransaction> {
         tracing::info!(
@@ -1698,8 +1732,14 @@ impl ChainjumpContract {
             bidXmrAmount: bid_xmr_amount,
         }
         .abi_encode();
-        self.sign_contract_call(calldata, bond, self.bid_gas_limit, local_next_nonce)
-            .await
+        self.sign_contract_call(
+            calldata,
+            bond,
+            self.bid_gas_limit,
+            local_next_nonce,
+            Some(auction_end_timestamp),
+        )
+        .await
     }
 
     /// Sign but do not broadcast settlement. The proof must already contain
@@ -1736,6 +1776,7 @@ impl ChainjumpContract {
             U256::ZERO,
             self.settle_gas_limit,
             local_next_nonce,
+            None,
         )
         .await
     }
@@ -1746,8 +1787,12 @@ impl ChainjumpContract {
         value: U256,
         gas_limit: u64,
         local_next_nonce: Option<u64>,
+        bid_auction_end_timestamp: Option<U256>,
     ) -> Result<SignedTransaction> {
         let started = Instant::now();
+        if let Some(auction_end) = bid_auction_end_timestamp {
+            ensure_bid_signing_window(auction_end, 0)?;
+        }
         let signer = self
             .signer
             .as_ref()
@@ -1785,6 +1830,10 @@ impl ChainjumpContract {
                 move |operation| {
                     let calldata = operation_calldata.clone();
                     async move {
+                        if let Some(auction_end) = bid_auction_end_timestamp {
+                            ensure_bid_signing_window(auction_end, operation.clock.timestamp)
+                                .map_err(ReadOperationError::Integrity)?;
+                        }
                         operation
                             .call_at(
                                 address,
@@ -1822,6 +1871,11 @@ impl ChainjumpContract {
             )
             .await?;
         self.ensure_fee_cap(&clock)?;
+        // The exact-block simulation and nonce read may outlast the auction.
+        // Recheck wall time immediately before creating any new signature.
+        if let Some(auction_end) = bid_auction_end_timestamp {
+            ensure_bid_signing_window(auction_end, clock.timestamp)?;
+        }
         tracing::debug!(
             event = "ethereum_transaction_simulation_succeeded",
             transaction.value_wei = %value,
@@ -2842,6 +2896,107 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    fn fresh_bid_window_uses_both_clocks_and_reserves_an_inclusion_block() {
+        let end = U256::from(1_000);
+        for (chain, host) in [(900, 900), (987, 900), (900, 987)] {
+            ensure_bid_signing_window_at(end, chain, host).unwrap();
+        }
+        for (chain, host) in [
+            (1_000, 900),
+            (900, 1_000),
+            (1_001, 900),
+            (900, 1_001),
+            (988, 900),
+            (900, 988),
+            (999, 900),
+            (900, 999),
+        ] {
+            assert!(ensure_bid_signing_window_at(end, chain, host).is_err());
+        }
+        assert!(ensure_bid_signing_window_at(U256::MAX, 0, 0).is_err());
+        assert!(ensure_bid_signing_window_at(U256::ZERO, 0, 0).is_err());
+        // A fresh exact-block snapshot can remain unchanged while wall time
+        // advances during simulation or the final pre-persistence read.
+        ensure_bid_signing_window_at(end, 980, 987).unwrap();
+        assert!(ensure_bid_signing_window_at(end, 980, 988).is_err());
+        assert!(ensure_bid_signing_window_at(end, 980, 1_004).is_err());
+        ensure_bid_signing_window_at(U256::from(u64::MAX), u64::MAX - 13, 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_bid_is_rejected_before_any_provider_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let mut contract = test_contract(url, 2);
+        contract.signer =
+            Some(PrivateKeySigner::from_str(&format!("0x{}", "01".repeat(32))).unwrap());
+        let error = contract
+            .sign_bid([0x11; 32], 1, U256::from(1), U256::from(1_000), Some(7))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("auction is closed"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_bid_window_is_checked_after_successful_slow_simulation() {
+        for slow in [false, true] {
+            let signer = PrivateKeySigner::from_str(&format!("0x{}", "01".repeat(32))).unwrap();
+            let calldata = IEthXmrIntentSwap::placeBidCall {
+                swapId: B256::repeat_byte(0x11),
+                bidXmrAmount: 1,
+            }
+            .abi_encode();
+            let (url, server) = serve_rpc_with_call_delay(
+                vec![RpcExpectation {
+                    method: "eth_call",
+                    params: json!([{
+                        "to": format!("{:#x}", Address::repeat_byte(0x88)),
+                        "data": format!("0x{}", hex::encode(&calldata)),
+                        "from": format!("{:#x}", signer.address()),
+                        "value": "0x1",
+                        "gas": "0x493e0",
+                    }, canonical_block(B256::repeat_byte(0xee))]),
+                    result: json!("0x"),
+                }],
+                if slow {
+                    Duration::from_secs(8)
+                } else {
+                    Duration::ZERO
+                },
+            );
+            let mut contract = test_contract(url, 2);
+            contract.signer = Some(signer);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let result = contract
+                .sign_bid([0x11; 32], 1, U256::from(1), U256::from(now + 20), Some(7))
+                .await;
+            if slow {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("full Ethereum block")
+                );
+            } else {
+                let signed = result.unwrap();
+                assert_eq!(signed.nonce, 7);
+                assert_eq!(signed.input, calldata);
+            }
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn exact_contract_calldata_matches_solidity_abi() {
@@ -4762,6 +4917,13 @@ mod tests {
     }
 
     fn serve_rpc(expectations: Vec<RpcExpectation>) -> (Url, thread::JoinHandle<()>) {
+        serve_rpc_with_call_delay(expectations, Duration::ZERO)
+    }
+
+    fn serve_rpc_with_call_delay(
+        expectations: Vec<RpcExpectation>,
+        call_delay: Duration,
+    ) -> (Url, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -4797,6 +4959,9 @@ mod tests {
                     );
                     expectation.result
                 };
+                if request["method"] == "eth_call" && !call_delay.is_zero() {
+                    thread::sleep(call_delay);
+                }
                 let response = if let Some(error) = result.get("__chainjump_test_rpc_error") {
                     json!({
                         "jsonrpc": "2.0",

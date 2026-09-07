@@ -21,6 +21,9 @@ serves a deployment outside that model.
 The solver is fail-closed around money-moving actions:
 
 - a signed EVM transaction is stored before it is broadcast, so retries resend the same bytes;
+- a fresh bid must leave more than one Ethereum block (12 seconds) before auction close on
+  both the canonical-chain and host clocks, rechecked after simulation and before persistence;
+  this admission margin does not guarantee inclusion or cancel an already durable transaction;
 - every Ethereum read operation uses one freshly selected provider and pins applicable state reads
   to one canonical block hash with EIP-1898; every failover retains that same hash, while EVM
   reverts and providers unable to serve the selected block fail closed;

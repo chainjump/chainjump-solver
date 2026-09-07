@@ -297,6 +297,11 @@ pub struct SwapRecord {
     pub intent_deadline_timestamp: Option<u64>,
     pub bid_transaction_hash: Option<String>,
     pub bid_raw_transaction: Option<String>,
+    /// A private writer acknowledged these exact durable bytes. This permits
+    /// later nonce allocations while inclusion is pending; it is never receipt
+    /// or award evidence. Older snapshots default to requiring exact replay.
+    #[serde(default)]
+    pub bid_broadcast_acknowledged: bool,
     /// A canonical receipt proved that the bid transaction consumed its EVM
     /// nonce. The receipt may be reverted only during terminal nonce cleanup.
     pub bid_nonce_consumed: bool,
@@ -375,6 +380,7 @@ impl Default for SwapRecord {
             intent_deadline_timestamp: None,
             bid_transaction_hash: None,
             bid_raw_transaction: None,
+            bid_broadcast_acknowledged: false,
             bid_nonce_consumed: false,
             award_anchor_block_number: None,
             award_anchor_block_hash: None,
@@ -510,6 +516,10 @@ impl SwapRecord {
         ensure!(
             !self.bid_nonce_consumed || self.bid_raw_transaction.is_some(),
             "bid nonce is marked consumed without a signed transaction"
+        );
+        ensure!(
+            !self.bid_broadcast_acknowledged || self.bid_raw_transaction.is_some(),
+            "bid broadcast is acknowledged without a signed transaction"
         );
         if self.phase > PaymentPhase::BidBroadcast
             && self.phase != PaymentPhase::Expired
@@ -1107,10 +1117,11 @@ impl SolverState {
     /// Work is earliest-settlement-deadline first among swaps in the highest
     /// priority class ready for that resource. A committed Monero relay ranks
     /// ahead of uncommitted reservation cleanup; ambiguous prover operations
-    /// and signed Ethereum transactions retain their recovery ordering. A swap
+    /// and unacknowledged Ethereum transactions retain their recovery ordering. A swap
     /// merely waiting for chain data or a proof never blocks an unrelated
     /// resource operation. Ethereum transactions already signed to durable
-    /// state are additionally ordered by nonce.
+    /// state are additionally ordered by nonce until a writer acknowledges them;
+    /// an acknowledged bid's receipt wait does not hold the signing stage.
     #[doc(hidden)]
     pub fn ensure_shared_stage_turn(&self, swap_id: &str, stage: SharedStage) -> Result<()> {
         let selected = match stage {
@@ -1210,7 +1221,10 @@ impl SolverState {
         let mut lowest: Option<(u64, &str)> = None;
         for (swap_id, record) in &self.swaps {
             let raw = match record.phase {
-                PaymentPhase::BidBroadcast if !record.bid_nonce_consumed => {
+                PaymentPhase::BidBroadcast
+                    if !record.bid_nonce_consumed
+                        && (!record.bid_broadcast_acknowledged || record.recovery_required) =>
+                {
                     record.bid_raw_transaction.as_deref()
                 }
                 PaymentPhase::SettlementBroadcast if !record.settlement_nonce_consumed => {
@@ -1554,11 +1568,12 @@ impl SolverState {
             !self.swaps.iter().any(|(swap_id, record)| {
                 excluded_swap != Some(swap_id.as_str())
                     && (record.proof_submission_pending
+                        || (record.phase == PaymentPhase::BidBroadcast
+                            && !record.bid_broadcast_acknowledged)
                         || matches!(
                             record.phase,
                             PaymentPhase::PaymentPreparing
                                 | PaymentPhase::PaymentPrepared
-                                | PaymentPhase::BidBroadcast
                                 | PaymentPhase::ProofSubmitting
                                 | PaymentPhase::SettlementBroadcast
                         ))
@@ -2695,6 +2710,134 @@ mod tests {
         state
             .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::EthereumSigner)
             .unwrap();
+    }
+
+    #[test]
+    fn four_acknowledged_bids_can_queue_without_waiting_for_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        for index in 0..4_u64 {
+            let swap_id = format!("0x{:064x}", index + 100);
+            let mut store = StateStore::open(&path, &domain()).unwrap();
+            store.state.ensure_new_bid_allowed().unwrap();
+            store
+                .state
+                .ensure_shared_stage_turn(&swap_id, SharedStage::EthereumSigner)
+                .unwrap();
+            let record = store.state.record_mut(&swap_id).unwrap();
+            populate_bid_for(record, &swap_id, 42 + index, 7 + index);
+            record.bid_nonce_consumed = false;
+            record.phase = PaymentPhase::BidBroadcast;
+            store.save().unwrap();
+            assert_eq!(store.state.next_evm_nonce, Some(8 + index));
+            assert!(store.state.ensure_new_bid_allowed().is_err());
+            assert!(
+                store
+                    .state
+                    .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::EthereumSigner)
+                    .is_err()
+            );
+            // A crash before the positive response is durable must replay.
+            drop(store);
+            let mut store = StateStore::open(&path, &domain()).unwrap();
+            assert!(store.state.ensure_new_bid_allowed().is_err());
+            store
+                .state
+                .record_mut(&swap_id)
+                .unwrap()
+                .bid_broadcast_acknowledged = true;
+            store.save().unwrap();
+        }
+        let store = StateStore::open(&path, &domain()).unwrap();
+        store.state.ensure_new_bid_allowed().unwrap();
+        assert_eq!(store.state.next_evm_nonce, Some(11));
+        assert_eq!(store.state.swaps.len(), 4);
+        assert!(store.state.swaps.values().all(|record| {
+            record.phase == PaymentPhase::BidBroadcast
+                && record.bid_broadcast_acknowledged
+                && !record.bid_nonce_consumed
+                && record.payment_inputs_reserved
+        }));
+    }
+
+    #[test]
+    fn old_bid_snapshots_require_acknowledgement_after_exact_replay() {
+        let mut record = SwapRecord::default();
+        populate_bid(&mut record, 7);
+        record.phase = PaymentPhase::BidBroadcast;
+        record.bid_nonce_consumed = false;
+        record.bid_broadcast_acknowledged = true;
+        let mut encoded = serde_json::to_value(&record).unwrap();
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("bid_broadcast_acknowledged");
+        let restored: SwapRecord = serde_json::from_value(encoded).unwrap();
+        restored.validate().unwrap();
+        assert!(!restored.bid_broadcast_acknowledged);
+        assert!(!restored.bid_nonce_consumed);
+        let mut state = SolverState::new(&domain());
+        state.swaps.insert(SWAP.into(), restored);
+        assert!(state.ensure_new_bid_allowed().is_err());
+    }
+
+    #[test]
+    fn broadcast_acknowledgement_is_never_receipt_or_award_evidence() {
+        let invalid = SwapRecord {
+            bid_broadcast_acknowledged: true,
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+        let mut record = SwapRecord::default();
+        populate_bid(&mut record, 7);
+        record.phase = PaymentPhase::BidBroadcast;
+        record.bid_nonce_consumed = false;
+        record.bid_broadcast_acknowledged = true;
+        record.validate().unwrap();
+        assert!(record.clone().advance(PaymentPhase::BidConfirmed).is_err());
+        assert!(record.advance(PaymentPhase::Awarded).is_err());
+    }
+
+    #[test]
+    fn acknowledged_bid_with_a_recovery_error_still_halts_new_exposure() {
+        let mut state = SolverState::new(&domain());
+        let record = state.record_mut(SWAP).unwrap();
+        populate_bid(record, 7);
+        record.phase = PaymentPhase::BidBroadcast;
+        record.bid_nonce_consumed = false;
+        record.bid_broadcast_acknowledged = true;
+        state.ensure_new_bid_allowed().unwrap();
+        state.swaps.get_mut(SWAP).unwrap().recovery_required = true;
+        assert!(state.ensure_new_bid_allowed().is_err());
+        assert!(
+            state
+                .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::EthereumSigner)
+                .is_err()
+        );
+        state
+            .ensure_shared_stage_turn(SWAP, SharedStage::EthereumSigner)
+            .unwrap();
+    }
+
+    #[test]
+    fn acknowledged_bid_receipt_wait_does_not_delay_a_ready_settlement() {
+        let mut state = SolverState::new(&domain());
+        let record = state.record_mut(SWAP).unwrap();
+        populate_bid(record, 7);
+        record.phase = PaymentPhase::BidBroadcast;
+        record.bid_nonce_consumed = false;
+        record.bid_broadcast_acknowledged = true;
+        let ready = state.record_mut(OTHER_SWAP).unwrap();
+        populate_bid_for(ready, OTHER_SWAP, 43, 6);
+        ready.phase = PaymentPhase::ProofReady;
+        state
+            .ensure_shared_stage_turn(OTHER_SWAP, SharedStage::EthereumSigner)
+            .unwrap();
+        assert!(
+            state
+                .ensure_shared_stage_turn(SWAP, SharedStage::EthereumSigner)
+                .is_err()
+        );
     }
 
     #[test]

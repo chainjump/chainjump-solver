@@ -326,7 +326,9 @@ async fn place_bid_inner(
             "prover pre-bid readiness checks passed"
         );
     }
-    let (transaction, irreversible, already_confirmed) = if let Some(phase) = existing_phase {
+    let (transaction, irreversible, already_confirmed, admission) = if let Some(phase) =
+        existing_phase
+    {
         let irreversible = acquire_ethereum_operation().await;
         let state_snapshot = {
             let store = open_state(state)?;
@@ -369,6 +371,7 @@ async fn place_bid_inner(
             transaction,
             irreversible,
             phase >= PaymentPhase::BidConfirmed,
+            None,
         )
     } else {
         let (live, bond, bond_bps, fiat_quote) =
@@ -435,8 +438,8 @@ async fn place_bid_inner(
         }
 
         // The wallet lock is no longer held. Keep the admission gate until the
-        // signed bid is durable, then let later candidates reserve other
-        // inputs while this transaction is broadcast and confirmed.
+        // signed bid and its broadcast acknowledgement are durable, then let
+        // later candidates reserve other inputs while its receipt is pending.
         let irreversible = acquire_ethereum_operation().await;
         let commit_result = async {
             let (state_snapshot, local_next_nonce) = {
@@ -562,8 +565,7 @@ async fn place_bid_inner(
                 };
             }
         };
-        drop(admission);
-        (transaction, irreversible, false)
+        (transaction, irreversible, false, Some(admission))
     };
     tracing::debug!(
         event = "bid_broadcast_boundary_entered",
@@ -573,7 +575,27 @@ async fn place_bid_inner(
         "broadcasting exact durable bid transaction"
     );
     contract.broadcast(&transaction).await?;
+    {
+        let mut store = open_state(state)?;
+        let record = store.state.record_mut(&key)?;
+        ensure!(
+            record.bid_transaction_hash.as_deref() == Some(&format!("{:#x}", transaction.hash)),
+            "bid changed before recording its broadcast acknowledgement"
+        );
+        if !record.bid_broadcast_acknowledged {
+            record.bid_broadcast_acknowledged = true;
+            store.save()?;
+            tracing::info!(
+                event = "bid_broadcast_acknowledgement_persisted",
+                swap_id = key,
+                transaction.hash = %transaction.hash,
+                transaction.nonce = transaction.nonce,
+                "private writer accepted exact bid bytes; canonical receipt remains pending"
+            );
+        }
+    }
     drop(irreversible);
+    drop(admission);
     let receipt = contract.wait_confirmed(transaction.hash).await?;
     if !already_confirmed {
         let mut store = open_state(state)?;

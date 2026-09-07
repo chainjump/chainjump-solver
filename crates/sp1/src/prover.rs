@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     fs,
+    future::Future,
     io::{self, Read as _},
     path::Path,
     str::FromStr as _,
@@ -163,6 +164,7 @@ struct ProverClients {
     prover: Mutex<NetworkProver>,
     elf: Vec<u8>,
     proving_key: OnceCell<sp1_sdk::SP1ProvingKey>,
+    registered_program: OnceCell<()>,
 }
 
 impl ProverClients {
@@ -209,6 +211,7 @@ impl ProverClients {
             prover: Mutex::new(prover),
             elf,
             proving_key: OnceCell::new(),
+            registered_program: OnceCell::new(),
         };
         tracing::info!(
             event = "sp1_clients_initialized",
@@ -376,6 +379,25 @@ async fn ensure_context_program_registered(context: &NetworkProofContext<'_>) ->
 }
 
 async fn ensure_program_registered(clients: &ProverClients) -> Result<()> {
+    register_program_once(&clients.registered_program, || {
+        confirm_program_registration(clients)
+    })
+    .await
+}
+
+// Registration is for the immutable reviewed program, not a quote or funding
+// decision. Share only a completed success; failures and cancellation must leave
+// the next candidate free to retry. A process restart checks registration anew.
+async fn register_program_once<F, Fut>(registered: &OnceCell<()>, register: F) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    registered.get_or_try_init(register).await?;
+    Ok(())
+}
+
+async fn confirm_program_registration(clients: &ProverClients) -> Result<()> {
     let started = Instant::now();
     tracing::debug!(
         event = "sp1_program_registration_started",
@@ -3303,7 +3325,11 @@ fn ensure_release_circuit_mode_value(mode: Option<&str>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, str::FromStr as _};
+    use std::{
+        fs,
+        str::FromStr as _,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use alloy::primitives::{Address, B256};
     use prost::Message as _;
@@ -3328,7 +3354,7 @@ mod tests {
         maximum_proof_request_cost, merge_candidate, new_proof_candidate,
         proof_request_attempt_count, proof_request_limits_are_recoverable,
         read_local_artifact_bounded, reconcile_pending_submission_after_verified_candidate,
-        validate_network_price_cap,
+        register_program_once, validate_network_price_cap,
     };
     use crate::{
         CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_EVM_PROGRAM_VKEY, CHAINJUMP_NETWORK_VK_HASH,
@@ -3340,6 +3366,71 @@ mod tests {
     };
 
     const STDIN_URI: &str = "stdins/chainjump-test";
+
+    #[tokio::test]
+    async fn concurrent_admissions_share_successful_program_registration() {
+        let registered = tokio::sync::OnceCell::new();
+        let calls = AtomicUsize::new(0);
+        let check = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(())
+        };
+        let (a, b, c, d) = tokio::join!(
+            register_program_once(&registered, check),
+            register_program_once(&registered, check),
+            register_program_once(&registered, check),
+            register_program_once(&registered, check),
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        d.unwrap();
+        // A later wallet-sync retry must not repeat network registration.
+        register_program_once(&registered, check).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A new process has no registration evidence to reuse.
+        register_program_once(&tokio::sync::OnceCell::new(), check)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_program_registration_is_not_cached() {
+        let registered = tokio::sync::OnceCell::new();
+        assert!(
+            register_program_once(&registered, || async {
+                anyhow::bail!("registration not confirmed")
+            })
+            .await
+            .is_err()
+        );
+        assert!(!registered.initialized());
+        register_program_once(&registered, || async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(registered.initialized());
+    }
+
+    #[tokio::test]
+    async fn cancelled_program_registration_is_not_cached() {
+        let registered = tokio::sync::OnceCell::new();
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let check = register_program_once(&registered, || async {
+            started.send(()).unwrap();
+            std::future::pending::<anyhow::Result<()>>().await
+        });
+        tokio::select! {
+            result = check => panic!("unfinished registration completed: {result:?}"),
+            _ = observed => {},
+        }
+        assert!(!registered.initialized());
+        register_program_once(&registered, || async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(registered.initialized());
+    }
 
     fn config() -> Config {
         toml::from_str(include_str!("../../../config/example.toml")).unwrap()

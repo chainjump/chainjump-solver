@@ -19,3 +19,10 @@ load conservatively and require exact-byte replay before admission reopens.
 Unacknowledged transactions retain nonce-priority recovery; rebroadcasts never
 allocate another nonce. The existing inclusion-timeout and dedicated-EOA
 assumptions remain unchanged.
+
+SP1 program registration is confirmed once per process and shared by concurrent
+admissions and later retries. Only a successful check of the reviewed immutable
+program is reused; failed or cancelled checks remain retryable, and restarting
+the process requires confirmation again. Quotes, auction parameters, requester
+balances, wallet synchronization, and final bid-signing checks are not cached by
+this optimization.

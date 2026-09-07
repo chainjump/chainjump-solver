@@ -107,8 +107,9 @@ decodes it again before any SP1 stdin upload.
 - the pinned `chainjump` repository as a sibling;
 - one fully synchronized, non-bootstrap Monero mainnet daemon which the operator trusts for all
   chain, transaction, block, and difficulty data;
-- one primary and at least one independently operated Ethereum mainnet RPC provider, each with
-  EIP-1898 block-hash/`requireCanonical` support;
+- one primary and at least one secondary Ethereum mainnet RPC entry, each with
+  EIP-1898 block-hash/`requireCanonical` support; use independent services in production
+  (repeated URLs are accepted for testing);
 - multiple HTTPS Monero propagation-only nodes, separate from the trusted daemon;
 - authenticated `monero-wallet-rpc` bound to loopback, with the expected account open, unlocked,
   and refreshed through the trusted daemon height; and
@@ -378,8 +379,8 @@ circuit breaker does not gate a durable swap. A new state domain initializes the
 nonce at the same exact block used for simulation; later nonces come from durable local state.
 Every persisted raw transaction is offered only to the explicit `ethereum.submission_rpc_urls`,
 and one acceptance or exact-hash lookup is sufficient. This required list contains at least two
-independently hosted endpoints. Read endpoints never receive signed raw transactions unless also
-explicitly listed for submission; submission-only endpoints need not support EIP-1898 reads.
+entries; use independently hosted endpoints in production. Read endpoints never receive signed raw
+transactions unless also explicitly listed for submission; submission-only endpoints need not support EIP-1898 reads.
 At least one endpoint must be in both lists. Pre-signing `eth_call` simulations disclose the full
 bid/proof calldata, so they use only that private/read intersection with the same exact-block
 attestation and failover rules. They never fall back to an ordinary read endpoint. The privacy
@@ -390,9 +391,12 @@ must keep the transaction out of the public mempool and withhold its bytes and c
 parties outside a protected builder/validator delivery path which prevents copying or front-running
 before inclusion. This is an operator-verified service property, not something the solver can derive
 from an HTTPS URL, and a public-broadcast fallback is outside the supported deployment.
-Ethereum read providers must use distinct hostnames, as must Ethereum submission providers within
-their own list. Read/submission lists may overlap. The trusted Monero daemon and every Monero relay
-must also use distinct hostnames—not merely distinct URL paths or API keys on one host.
+Ethereum read and submission lists may repeat URLs or hostnames for testing with one service.
+All configured entries remain in the existing read/failover and submission-fanout paths; repeated
+URLs cause redundant requests, not independent redundancy or outage coverage. No separate mode is
+required. Use independently operated endpoints in production. Read/submission lists may overlap.
+The trusted Monero daemon and every Monero relay must still use distinct hostnames—not merely
+distinct URL paths or API keys on one host.
 `monero.daemon_url` is the sole trusted Monero data source.
 `monero.rebroadcast_daemon_urls` contains untrusted propagation-only nodes. During fresh-bid
 preflight, every relay must report a synchronized mainnet height within

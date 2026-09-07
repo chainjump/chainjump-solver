@@ -22,7 +22,9 @@ solver retain their deployment attestations.
    reverts fail closed.
    Before new exposure, responsive endpoints also pass the configured skew and same-height-hash
    circuit breaker. That admission gate never strands an existing commitment.
-   Provider hostnames must be distinct and every non-loopback RPC URL must use HTTPS. Separately
+   Every non-loopback RPC URL must use HTTPS. Repeated Ethereum URLs/hosts are accepted for
+   testing the existing provider lists with one service, but do not test independent-provider
+   outage recovery. Use independently operated services for production. Separately
    configure at least two independent `ethereum.submission_rpc_urls` and confirm each offers private, MEV-protected
    `eth_sendRawTransaction` submission, including exact-byte retries, with no public-mempool fallback
    or pre-inclusion disclosure outside its protected builder/validator path. A single public endpoint

@@ -441,7 +441,7 @@ impl Config {
         validate_sensitive_rpc_url(&self.ethereum.rpc_url, "Ethereum RPC")?;
         ensure!(
             !self.ethereum.secondary_rpc_urls.is_empty(),
-            "at least one independent secondary Ethereum RPC is required"
+            "at least one secondary Ethereum RPC entry is required"
         );
         for url in &self.ethereum.secondary_rpc_urls {
             validate_sensitive_rpc_url(url, "secondary Ethereum RPC")?;
@@ -450,24 +450,12 @@ impl Config {
             .chain(self.ethereum.secondary_rpc_urls.iter())
             .collect();
         ensure!(
-            ethereum_rpcs.len() == self.ethereum.secondary_rpc_urls.len() + 1,
-            "primary and secondary Ethereum RPC URLs must be distinct"
-        );
-        ensure_distinct_hosts(
-            std::iter::once(&self.ethereum.rpc_url).chain(self.ethereum.secondary_rpc_urls.iter()),
-            "Ethereum RPC providers",
-        )?;
-        ensure!(
             self.ethereum.submission_rpc_urls.len() >= 2,
-            "at least two independent private Ethereum submission RPCs are required"
+            "at least two private Ethereum submission RPC entries are required"
         );
         for url in &self.ethereum.submission_rpc_urls {
             validate_sensitive_rpc_url(url, "Ethereum submission RPC")?;
         }
-        ensure_distinct_hosts(
-            self.ethereum.submission_rpc_urls.iter(),
-            "Ethereum submission providers",
-        )?;
         ensure!(
             self.ethereum
                 .submission_rpc_urls
@@ -1217,6 +1205,7 @@ mod tests {
     fn removed_config_keys_are_not_silently_accepted() {
         let example = include_str!("../config/example.toml");
         for (section, legacy_setting) in [
+            ("[ethereum]", "allow_single_provider = true"),
             ("[ethereum]", "expected_block_seconds = 12"),
             ("[ethereum]", "max_fee_per_gas_wei = 10000000000"),
             ("[ethereum]", "max_priority_fee_per_gas_wei = 100000000"),
@@ -1347,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_explicit_independent_private_submission_providers() {
+    fn requires_explicit_private_submission_providers() {
         let mut config = valid_config();
         config.ethereum.submission_rpc_urls.clear();
         assert!(config.validate().is_err());
@@ -1357,7 +1346,6 @@ mod tests {
         assert!(config.validate().is_err());
 
         for url in [
-            "https://ethereum.example.invalid/another-path",
             "http://192.0.2.3:8545",
             "https://user:password@ethereum-private-b.example.invalid",
         ] {
@@ -1392,19 +1380,9 @@ mod tests {
     }
 
     #[test]
-    fn requires_distinct_secondary_ethereum_provider() {
+    fn requires_secondary_ethereum_provider_and_valid_read_limits() {
         let mut config = valid_config();
         config.ethereum.secondary_rpc_urls.clear();
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.ethereum.secondary_rpc_urls[0] = config.ethereum.rpc_url.clone();
-        assert!(config.validate().is_err());
-
-        let mut config = valid_config();
-        config.ethereum.secondary_rpc_urls[0] = "https://ethereum.example.invalid/other-account"
-            .parse()
-            .unwrap();
         assert!(config.validate().is_err());
 
         let mut config = valid_config();
@@ -1422,6 +1400,23 @@ mod tests {
         let mut config = valid_config();
         config.ethereum.maximum_block_future_seconds = 0;
         config.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepts_repeated_ethereum_urls_and_hosts_without_a_separate_mode() {
+        for secondary in [
+            "https://ethereum.example.invalid",
+            "https://ethereum.example.invalid/other-account",
+        ] {
+            let mut config = valid_config();
+            config.ethereum.secondary_rpc_urls = vec![secondary.parse().unwrap()];
+            config.ethereum.submission_rpc_urls =
+                vec![config.ethereum.rpc_url.clone(), secondary.parse().unwrap()];
+            config.validate().unwrap();
+            crate::ethereum::ChainjumpContract::connect(&config.ethereum, false)
+                .await
+                .unwrap();
+        }
     }
 
     #[test]

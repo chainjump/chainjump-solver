@@ -4110,6 +4110,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_url_slots_probe_and_broadcast_without_duplicate_transactions() {
+        let block_hash = B256::repeat_byte(0xb8);
+        let raw = vec![0x02, 0x12, 0x34];
+        let transaction_hash = keccak256(&raw);
+        let raw_text = format!("0x{}", hex::encode(&raw));
+        let (url, server) = serve_rpc(vec![
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, block_hash),
+            },
+            RpcExpectation {
+                method: "eth_getBlockByNumber",
+                params: json!(["latest", false]),
+                result: rpc_block(13, block_hash),
+            },
+            RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([raw_text.clone()]),
+                result: json!(format!("{transaction_hash:#x}")),
+            },
+            RpcExpectation {
+                method: "eth_sendRawTransaction",
+                params: json!([raw_text]),
+                result: rpc_error_result(-32000, "already known", None),
+            },
+            RpcExpectation {
+                method: "eth_getTransactionByHash",
+                params: json!([format!("{transaction_hash:#x}")]),
+                result: json!({"hash": format!("{transaction_hash:#x}")}),
+            },
+        ]);
+        let contract = test_contract_with_urls(vec![url.clone(), url], 2);
+        assert_eq!(contract.rpcs.len(), 2);
+        assert_eq!(contract.submission_rpcs.len(), 2);
+        let clock = contract.latest_clock().await.unwrap();
+        assert_eq!((clock.number, clock.hash), (13, block_hash));
+        let transaction = SignedTransaction {
+            hash: transaction_hash,
+            nonce: 7,
+            chain_id: Some(1),
+            to: Some(contract.address()),
+            signer: Address::repeat_byte(0x77),
+            value: U256::ZERO,
+            input: Vec::new(),
+            raw,
+        };
+        assert_eq!(
+            contract.broadcast(&transaction).await.unwrap(),
+            transaction_hash
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn committed_read_ignores_lagging_provider_without_ancestor_voting() {
         let lagging_hash = B256::repeat_byte(0xbf);
         let latest_hash = B256::repeat_byte(0xc0);

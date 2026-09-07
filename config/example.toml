@@ -82,11 +82,13 @@ rpc_url = "https://ethereum.example.invalid"
 # endpoint is excluded from that operation. Polling iterations probe all URLs
 # again, so a provider which later advances can become the selected provider
 # and one which stalls is left behind. Providers are assumed honest but may lag
-# or fail; ordinary reads do not vote across providers. Every read URL must
-# have a distinct host.
+# or fail; ordinary reads do not vote across providers. Repeated URLs or hosts
+# are permitted for testing, but provide no independent failover. Use separately
+# operated services in production.
 secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 
-# At least two independent private, MEV-protected raw-transaction endpoints.
+# At least two private, MEV-protected raw-transaction entries. Repeated URLs
+# are permitted for testing; use independent services in production.
 # Only these receive initial broadcasts and exact-byte recovery rebroadcasts;
 # there is no fallback to read endpoints. HTTPS alone does not establish the
 # required privacy guarantee: verify that each service withholds transaction

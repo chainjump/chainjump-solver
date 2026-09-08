@@ -2204,6 +2204,7 @@ dependencies = [
  "prost",
  "reqwest 0.13.3",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "sp1-sdk",

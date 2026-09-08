@@ -193,7 +193,11 @@ ownership for retry. Upstream wallet storage uses its own cache-file guarantees;
 becomes unreadable, repair or restore the wallet before new bidding can resume.
 
 All network clients are process-owned and created once at runner startup (the SP1 client set is
-created once on first use). Calls through the same client are serialized. A polling worker releases
+created once on first use). The public SP1 program key is embedded in the release binary,
+loaded and validated before runner readiness, and logged as `sp1_program_key_loaded`.
+No runtime key derivation or cache is needed, including after a crash restart.
+Live program registration, quote, and funding checks remain unchanged.
+Calls through the same client are serialized. A polling worker releases
 that client before sleeping, so a swap waiting for a later Ethereum or Monero block, qualifying PoW,
 or a proof result does not retain a client lock. Separate Ethereum providers and Monero relay
 endpoints have separate locks.

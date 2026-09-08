@@ -7,8 +7,8 @@ fn account_diagnostic_does_not_initialize_ethereum_or_swap_state() {
     let config = format!("{}/../../config/example.toml", env!("CARGO_MANIFEST_DIR"));
 
     // No Ethereum key, deployment, wallet credentials, or guest is present.
-    // Account must reach SP1's fail-closed ELF check without initializing the
-    // unrelated Ethereum/Monero clients or opening mutable swap state.
+    // Account loads its embedded key, then reaches SP1's fail-closed ELF check
+    // without initializing network clients or opening mutable swap state.
     let output = Command::new(env!("CARGO_BIN_EXE_chainjump-prover"))
         .current_dir(directory.path())
         .args(["--config", &config, "account"])
@@ -16,7 +16,9 @@ fn account_diagnostic_does_not_initialize_ethereum_or_swap_state() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("sp1_program_key_loaded"), "{stderr}");
     assert!(stderr.contains("reading guest ELF"), "{stderr}");
+    assert!(!stderr.contains("sp1_clients_initializing"), "{stderr}");
     assert!(!stderr.contains("process_clients_initializing"), "{stderr}");
     assert!(!directory.path().join("state/solver-state.json").exists());
 }

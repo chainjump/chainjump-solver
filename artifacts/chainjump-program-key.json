@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "sp1_sdk_version": "6.3.1",
+  "sp1_circuit_version": "v6.1.0",
+  "elf_sha256": "69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6",
+  "evm_program_vkey": "0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d",
+  "network_vk_hash": "0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d",
+  "verifying_key": {
+    "vk": {
+      "pc_start": [
+        56588,
+        30723,
+        0
+      ],
+      "initial_global_cumulative_sum": {
+        "x": [
+          220316492,
+          1436650220,
+          410729547,
+          1628923464,
+          971309202,
+          1617300262,
+          1099567184
+        ],
+        "y": [
+          7582396,
+          371302175,
+          1709218187,
+          1419380187,
+          2122419618,
+          976706076,
+          1658144075
+        ]
+      },
+      "preprocessed_commit": [
+        383231148,
+        1825330213,
+        1956795237,
+        578538291,
+        650641193,
+        396219976,
+        241366940,
+        282433431
+      ],
+      "untrusted_config": {
+        "enable_untrusted_programs": 0
+      }
+    }
+  }
+}

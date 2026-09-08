@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail, ensure};
 use chainjump_protocol::{PublicValues, Statement, Witness};
 use sha2::{Digest as _, Sha256};
 use sp1_sdk::{
-    Elf, HashableKey as _, NetworkProver, Prover as _, ProvingKey as _, SP1_CIRCUIT_VERSION,
-    SP1Proof, SP1ProofWithPublicValues, SP1PublicValues, SP1Stdin,
+    Elf, NetworkProver, Prover as _, ProvingKey as _, SP1_CIRCUIT_VERSION, SP1Proof,
+    SP1ProofWithPublicValues, SP1ProvingKey, SP1PublicValues, SP1Stdin, SP1VerifyingKey,
     network::{
         NetworkClient, NetworkMode,
         proto::{
@@ -45,6 +45,7 @@ use crate::{
     clients::ProcessClients,
     config::{PGU_PER_PROOF_PRICE_UNIT, PROVE_WEI_PER_PROVE, read_secret_file},
     operation::acquire_prover_operation,
+    program_key,
     proof_network::{
         DeterministicallyInvalidArtifact, MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient,
         OneShotProofRequest, RetryableArtifactError, SignedProofRequest,
@@ -131,28 +132,34 @@ struct ProofOutputPaths<'a> {
 
 /// Process-owned SP1 client set implementing the core proof boundary.
 pub struct Sp1ProofService {
+    verifying_key: SP1VerifyingKey,
     clients: OnceCell<ProverClients>,
 }
 
 impl Sp1ProofService {
     /// Construct the adapter without contacting the network.
     pub fn new() -> Result<Self> {
+        let started = Instant::now();
         ensure_release_circuit_mode()?;
-        tracing::debug!(
-            event = "sp1_proof_service_created",
+        let verifying_key = program_key::load()?;
+        tracing::info!(
+            event = "sp1_program_key_loaded",
             circuit.version = SP1_CIRCUIT_VERSION,
             circuit.evm_vkey = CHAINJUMP_EVM_PROGRAM_VKEY,
             network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
-            "created lazy SP1 proof service"
+            program_key.sha256 = program_key::PROGRAM_KEY_SHA256,
+            elapsed_us = started.elapsed().as_micros(),
+            "loaded and validated embedded SP1 program key; network clients remain lazy"
         );
         Ok(Self {
+            verifying_key,
             clients: OnceCell::new(),
         })
     }
 
     async fn prover(&self, config: &Config) -> Result<&ProverClients> {
         self.clients
-            .get_or_try_init(|| ProverClients::new(config))
+            .get_or_try_init(|| ProverClients::new(config, &self.verifying_key))
             .await
     }
 }
@@ -162,13 +169,12 @@ struct ProverClients {
     client: Mutex<NetworkClient>,
     one_shot: Mutex<OneShotProofClient>,
     prover: Mutex<NetworkProver>,
-    elf: Vec<u8>,
-    proving_key: OnceCell<sp1_sdk::SP1ProvingKey>,
+    proving_key: SP1ProvingKey,
     registered_program: OnceCell<()>,
 }
 
 impl ProverClients {
-    pub(crate) async fn new(config: &Config) -> Result<Self> {
+    async fn new(config: &Config, verifying_key: &SP1VerifyingKey) -> Result<Self> {
         let started = Instant::now();
         ensure_release_circuit_mode()?;
         install_crypto_provider();
@@ -191,6 +197,9 @@ impl ProverClients {
             elf.sha256 = %hex::encode(Sha256::digest(&elf)),
             "initializing SP1 clients with reviewed circuit and dedicated requester"
         );
+        // Network proving needs only the full verifying key and its matching ELF.
+        // Derivation belongs to the offline release generator, never a live bid.
+        let proving_key = SP1ProvingKey::new(verifying_key.clone(), Elf::from(elf));
         let client = NetworkClient::new(
             signer.clone(),
             config.proof.network_rpc_url.as_str(),
@@ -209,8 +218,7 @@ impl ProverClients {
             client: Mutex::new(client),
             one_shot: Mutex::new(one_shot),
             prover: Mutex::new(prover),
-            elf,
-            proving_key: OnceCell::new(),
+            proving_key,
             registered_program: OnceCell::new(),
         };
         tracing::info!(
@@ -220,36 +228,6 @@ impl ProverClients {
             "initialized SP1 mainnet clients"
         );
         Ok(clients)
-    }
-
-    async fn proving_key(&self) -> Result<&sp1_sdk::SP1ProvingKey> {
-        self.proving_key
-            .get_or_try_init(|| async {
-                let started = Instant::now();
-                tracing::debug!(
-                    event = "sp1_proving_key_setup_started",
-                    elf.bytes = self.elf.len(),
-                    "deriving SP1 proving and verifying keys from reviewed ELF"
-                );
-                let prover = self.prover.lock().await;
-                let proving_key = prover
-                    .setup(Elf::from(self.elf.clone()))
-                    .await
-                    .context("setting up reviewed Chainjump ELF")?;
-                ensure_approved_evm_vkey(&proving_key.verifying_key().bytes32())?;
-                ensure_approved_network_vk_hash(NetworkClient::get_vk_hash(
-                    proving_key.verifying_key(),
-                )?)?;
-                tracing::info!(
-                    event = "sp1_proving_key_setup_completed",
-                    circuit.evm_vkey = CHAINJUMP_EVM_PROGRAM_VKEY,
-                    network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "derived and validated reviewed SP1 program key"
-                );
-                Ok(proving_key)
-            })
-            .await
     }
 }
 
@@ -405,7 +383,7 @@ async fn confirm_program_registration(clients: &ProverClients) -> Result<()> {
         network.vk_hash = CHAINJUMP_NETWORK_VK_HASH,
         "idempotently registering reviewed SP1 program"
     );
-    let proving_key = clients.proving_key().await?;
+    let proving_key = &clients.proving_key;
     let expected = approved_network_vk_hash()?;
     let registered = {
         let prover = clients.prover.lock().await;
@@ -2674,7 +2652,7 @@ async fn locally_verify_candidate(
         );
         return Ok(None);
     }
-    let proving_key = clients.proving_key().await?;
+    let proving_key = &clients.proving_key;
     if clients
         .prover
         .lock()
@@ -3180,24 +3158,8 @@ fn load_approved_elf(path: &Path) -> Result<Vec<u8>> {
     Ok(elf)
 }
 
-fn ensure_approved_evm_vkey(vkey: &str) -> Result<()> {
-    ensure!(
-        vkey.eq_ignore_ascii_case(CHAINJUMP_EVM_PROGRAM_VKEY),
-        "derived EVM program vkey is not approved"
-    );
-    Ok(())
-}
-
 fn approved_network_vk_hash() -> Result<B256> {
     B256::from_str(CHAINJUMP_NETWORK_VK_HASH).context("parsing approved network program hash")
-}
-
-fn ensure_approved_network_vk_hash(vk_hash: B256) -> Result<()> {
-    ensure!(
-        vk_hash == approved_network_vk_hash()?,
-        "derived Succinct Network program hash is not approved"
-    );
-    Ok(())
 }
 
 fn save_sdk_proof(proof: &SP1ProofWithPublicValues, path: &Path) -> Result<()> {
@@ -3348,17 +3310,16 @@ mod tests {
         AmbiguousSubmissionAction, ArtifactRetry, CandidatePoll, LocalArtifact,
         MAX_PROOF_ARTIFACT_BYTES, PREVIOUS_RELEASE_CYCLE_LIMIT, PREVIOUS_RELEASE_PGU_LIMIT,
         ambiguous_submission_action, apply_candidate_artifact_retry,
-        clear_candidate_artifact_retry, defer_candidate_artifact_retry, ensure_approved_evm_vkey,
-        ensure_approved_network_vk_hash, ensure_release_circuit_mode_value, format_prove,
-        format_prove_per_billion_pgu, is_recovery_candidate, load_approved_elf,
-        maximum_proof_request_cost, merge_candidate, new_proof_candidate,
-        proof_request_attempt_count, proof_request_limits_are_recoverable,
+        clear_candidate_artifact_retry, defer_candidate_artifact_retry,
+        ensure_release_circuit_mode_value, format_prove, format_prove_per_billion_pgu,
+        is_recovery_candidate, load_approved_elf, maximum_proof_request_cost, merge_candidate,
+        new_proof_candidate, proof_request_attempt_count, proof_request_limits_are_recoverable,
         read_local_artifact_bounded, reconcile_pending_submission_after_verified_candidate,
         register_program_once, validate_network_price_cap,
     };
     use crate::{
         CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_EVM_PROGRAM_VKEY, CHAINJUMP_NETWORK_VK_HASH,
-        CHAINJUMP_PGU_LIMIT, Config,
+        CHAINJUMP_PGU_LIMIT, Config, program_key,
         state::{
             PaymentPhase, ProofRequestCandidate, ProofSubmissionAttempt, ProofSubmissionStatus,
             StateStore, SwapRecord,
@@ -3366,6 +3327,15 @@ mod tests {
     };
 
     const STDIN_URI: &str = "stdins/chainjump-test";
+
+    #[test]
+    fn each_service_loads_the_release_key_before_lazy_network_initialization() {
+        for _ in 0..2 {
+            let service = super::Sp1ProofService::new().unwrap();
+            assert_eq!(service.verifying_key.bytes32(), CHAINJUMP_EVM_PROGRAM_VKEY);
+            assert!(service.clients.get().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_admissions_share_successful_program_registration() {
@@ -3578,12 +3548,20 @@ mod tests {
         )))
         .unwrap();
         let prover = ProverClient::builder().light().build().await;
-        let proving_key = prover.setup(Elf::from(elf)).await.unwrap();
+        let proving_key = prover.setup(Elf::from(elf.clone())).await.unwrap();
         let derived_evm_vkey = proving_key.verifying_key().bytes32();
         let derived_network_vk_hash =
             NetworkClient::get_vk_hash(proving_key.verifying_key()).unwrap();
-        assert!(ensure_approved_evm_vkey(&derived_evm_vkey).is_ok());
-        assert!(ensure_approved_network_vk_hash(derived_network_vk_hash).is_ok());
+        assert_eq!(derived_evm_vkey, CHAINJUMP_EVM_PROGRAM_VKEY);
+        assert_eq!(
+            format!("{derived_network_vk_hash:#x}"),
+            CHAINJUMP_NETWORK_VK_HASH
+        );
+        assert_eq!(
+            program_key::encode(&elf, proving_key.verifying_key().clone()).unwrap(),
+            program_key::PROGRAM_KEY_BYTES,
+            "offline setup must reproduce every byte of the embedded release artifact"
+        );
         assert_ne!(
             B256::from_str(&derived_evm_vkey).unwrap(),
             derived_network_vk_hash,
@@ -3591,13 +3569,6 @@ mod tests {
         );
 
         assert!(load_approved_elf(std::path::Path::new("Cargo.toml")).is_err());
-        assert!(ensure_approved_evm_vkey(CHAINJUMP_EVM_PROGRAM_VKEY).is_ok());
-        assert!(ensure_approved_evm_vkey(&format!("0x{}", "00".repeat(32))).is_err());
-        assert!(
-            ensure_approved_network_vk_hash(B256::from_str(CHAINJUMP_NETWORK_VK_HASH).unwrap())
-                .is_ok()
-        );
-        assert!(ensure_approved_network_vk_hash(B256::ZERO).is_err());
     }
 
     #[test]

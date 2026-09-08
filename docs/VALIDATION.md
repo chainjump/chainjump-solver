@@ -1,5 +1,47 @@
 # Local validation record
 
+## Pregenerated public SP1 program key (2026-09-08 UTC)
+
+The production binaries embed a 1,138-byte public program-key artifact with
+SHA-256 `2f88960aff3b39f5e6a195a6b83457d2abaf2a59205afa04e314b175979ff77a`.
+The artifact binds the complete verifying key to the reviewed ELF, SP1 SDK
+6.3.1/circuit v6.1.0, and both existing program identifiers. Startup validates
+it before runner readiness; the configured ELF still has its independent
+SHA-256 check. The SDK network proving-key wrapper is reconstructed directly
+from the loaded key and approved ELF. Runtime key derivation and its lazy
+cache have been removed. Program registration and live quote/funding checks
+remain unchanged.
+
+- The offline `program-key --check` generator reproduced every artifact byte
+  in a network namespace with no network access (`unshare --net`). No signer
+  or wallet configuration was supplied.
+- A fresh rebuilt `chainjump-prover` process, also with networking disabled,
+  loaded and validated the embedded key in 429 microseconds. Its isolated
+  fixture deliberately omitted the guest and all credentials; it then rejected
+  the missing guest before initializing SP1/Ethereum/Monero clients or swap
+  state. This is a local startup measurement, not a new end-to-end bid timing.
+- `cargo test --release --locked --offline --workspace --all-targets -j 1 --
+  --test-threads=1`: all 287 tests passed (237 core unit, three core integration,
+  41 SP1 adapter, and six adapter binary/integration tests). Regressions cover
+  complete artifact integrity, mismatched release metadata and actual key,
+  byte-for-byte reproduction from the ELF, loaded-key proof verification, and
+  key loading before lazy network initialization, including the real CLI.
+- All four `program_key::tests` also passed with networking disabled. The
+  retained Groth16 proof verified against the loaded key and exact 352-byte
+  journal; changing its public values failed verification as expected.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 1 --
+  -D warnings`: passed. Only the existing upstream `proc-macro-error2`
+  future-compatibility notice remains.
+- Rust/Solidity formatting, `forge lint`, all seven solver-owned Foundry tests,
+  current proof-bundle checksums, and `git diff --check`: passed.
+
+Neither `chainjump` nor `randomx-sp1` changed. Guest bytes, identifiers, proof
+format, contract, and durable solver state are unchanged; the lockfile adds
+only a direct edge to the already-pinned `serde` package, with no package
+version changes. No paid proof, payment, live solver run, or deployment test
+was requested by this update. Completed live-run evidence retains its original
+source/binary attestations and is not evidence of a live run of these binaries.
+
 ## Fresh-bid auction deadline guard (2026-09-07 UTC)
 
 The live deployment test exposed a fresh bid signed after wall-clock auction

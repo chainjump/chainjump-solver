@@ -13,6 +13,11 @@ a gate that calls for independent evidence.
   `f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
+- Reproduce the embedded public program key with the offline `program-key --check`
+  command in [artifacts/README.md](../artifacts/README.md). Require byte-for-byte
+  agreement and the release test verifying the retained proof with the loaded key.
+  Guest or SP1 setup changes require a newly reviewed artifact and updated pins;
+  ordinary solver restarts do not generate keys.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
   RustSec, or dependency-provenance findings.
 - Obtain independent review of the solver's signing, crash recovery, amount/height/deadline policy,

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod operation;
+pub mod program_key;
 mod proof_network;
 pub mod prover;
 

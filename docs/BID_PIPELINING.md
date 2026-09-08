@@ -20,7 +20,13 @@ Unacknowledged transactions retain nonce-priority recovery; rebroadcasts never
 allocate another nonce. The existing inclusion-timeout and dedicated-EOA
 assumptions remain unchanged.
 
-SP1 program registration is confirmed once per process and shared by concurrent
+The full SP1 program key is generated offline for the exact release and embedded
+in both binaries. Startup loads and validates it before runner readiness; first
+admission and process restarts never derive it. Release validation reproduces
+the artifact from the pinned ELF and verifies the retained proof with the loaded
+key. See [the artifact instructions](../artifacts/README.md).
+
+SP1 program registration is still confirmed once per process and shared by concurrent
 admissions and later retries. Only a successful check of the reviewed immutable
 program is reused; failed or cancelled checks remain retryable, and restarting
 the process requires confirmation again. Quotes, auction parameters, requester

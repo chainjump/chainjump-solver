@@ -79,7 +79,13 @@ These are distinct SP1 encodings of the same verifying key. The contract uses
 the BN254-compressed EVM vkey; Succinct program registration, signed requests,
 and history filters use the native network hash. Local SP1 verification uses
 the full verifying key. Both identifiers are derived from and checked against
-the pinned ELF.
+the pinned ELF during offline release validation. The complete public key is
+pregenerated in [artifacts/chainjump-program-key.json](artifacts/chainjump-program-key.json)
+and embedded in the production binaries. Startup validates its exact checksum,
+SDK/circuit version, guest hash, and both identifiers before creating network
+clients. There is no runtime key derivation, writable cache, or new configuration.
+The configured guest ELF still has its own SHA-256 check. See
+[artifacts/README.md](artifacts/README.md) for offline reproduction instructions.
 
 The guest includes RandomX v0.1.1's superscalar correction. Its public journal and settlement
 ABI remain v0.5, but its ELF and both verification-key identifiers change. This release requires

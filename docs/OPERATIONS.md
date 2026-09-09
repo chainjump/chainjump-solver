@@ -32,6 +32,9 @@ solver retain their deployment attestations.
    an endpoint used for both roles must be explicitly listed in both sets.
    At least one endpoint must serve both roles and keep pre-signing `eth_call` calldata private.
    Transaction simulation uses only that intersection, retaining the exact-block safety rules.
+   Separately verify every submission path includes otherwise valid reverting transactions;
+   revert-filtering services are unsupported. Complete the [revert-inclusion qualification](#required-rpc-behavior-revert-inclusion)
+   before bidding. Neither HTTPS, a private/MEV label, nor a successful simulation establishes it.
 5. Confirm the one trusted Monero daemon is mainnet and synchronized. Confirm every untrusted relay
    daemon is independently hosted, mainnet, synchronized, and within the configured tip skew.
    Relay failure or excessive skew halts new bids with an error; already committed swaps continue.
@@ -561,11 +564,11 @@ used as a reason to abandon settlement.
 ## EVM ambiguity
 
 The raw transaction and its Keccak hash are already in state. Every retry offers those identical
-bytes to every configured provider and requires at least one to accept or retrieve the exact hash;
-integrity reads still use exact canonical block hashes and receipts validate their own canonical
-inclusion block. The running solver retries
-automatically, and restarting `run` does the same. Do not replace the nonce until the operator
-has accounted for the persisted transaction and its canonical receipt.
+bytes only to the configured `ethereum.submission_rpc_urls` and requires at least one to accept or
+retrieve the exact hash; integrity reads still use exact canonical block hashes and receipts
+validate their own canonical inclusion block. The running solver retries automatically, and
+restarting `run` does the same. A receipt timeout does not authorize replacing the signed payload,
+reusing its nonce, public rebroadcast, or deleting the durable transaction.
 
 If an auction becomes canonically terminal while its durable bid is still only `bid_broadcast`, the
 runner does not discard that transaction or release its nonce. It rebroadcasts the exact bytes and
@@ -579,6 +582,56 @@ After that, the durable local high-water mark assigns each nonce; provider mempo
 differ and are not polled for agreement. Never send from this EOA outside the solver. If that
 assumption is violated, stop the solver and investigate; it will not skip or repair the sequence
 automatically.
+
+### Required RPC behavior: revert inclusion
+
+Every configured private submission path must admit and deliver otherwise valid, sufficiently
+funded transactions even when their EVM execution reverts. "Revert protection" which rejects,
+filters, or drops such transactions is incompatible with the current solver. This requirement is
+separate from MEV protection: the required combination is **private delivery without revert
+filtering**, with canonical inclusion inside `ethereum.receipt_timeout_seconds` at the configured
+fee caps and confirmation depth. It does not require acceptance of malformed, underfunded, or
+otherwise invalid transactions.
+
+A losing bid explains the failure mode:
+
+1. A pre-signing `eth_call` succeeds and the solver durably signs a bid at nonce `n`. Before its
+   inclusion, another solver's higher bid lands first, making the original call revert with `BidTooLow`.
+2. A revert-filtering relay may never include the original transaction. An RPC acknowledgement,
+   pending-hash lookup, or rejected simulation is not a receipt and does not consume nonce `n`.
+3. Recovery rebroadcasts those exact bytes and waits for their canonical receipt, even after the
+   auction becomes terminal. The solver has no same-nonce cancellation, fee bump, or alternative
+   payload. Restarting or increasing the receipt timeout cannot make a permanently filtered
+   transaction consume its nonce.
+4. Lower pending nonces have recovery priority, and later nonces cannot execute on-chain before
+   nonce `n` is consumed, even if later bids were already acknowledged and pipelined. This can
+   prevent other swaps' settlements from landing before their deadlines after XMR has already
+   been paid, putting both those payments and their bonds at risk.
+
+An included reverted transaction instead produces a status-0 receipt, pays gas, and consumes the
+nonce. After the configured canonical confirmation checks, recovery records that nonce as consumed
+and can continue; it does not treat the failed call as a successful bid or settlement. Fresh-bid
+simulation reverts still fail closed. The endpoint requirement covers inclusion of already-signed
+transactions, not removal of those pre-signing checks. Simulations cannot rule out later state
+changes or enforce the provider's submission policy.
+
+Before approving an endpoint, record its revert-inclusion policy and qualify its actual private
+delivery route independently. Use a separate, minimally funded test account, **never the active
+solver EOA**, with approved gas limits and the intended fee caps/confirmation budget. Submit an
+always-reverting probe and a deterministic probe which succeeds at the checked head but reverts
+in a later inclusion block. Avoid relying on gas estimation for an intentionally reverting probe.
+Verify actual EVM reverts rather than out-of-gas failures, canonical status-0 receipts, nonce
+advancement, and a subsequent valid transaction. Send each probe's signed bytes only through its
+designated submission endpoint; fanout or public rebroadcast would invalidate qualification of
+that individual route. Retain endpoint identity without credentials, hashes, receipts, fee settings,
+and submission/inclusion timings; return unused test funds once all nonces are reconciled.
+
+Qualify privacy independently, including confidential simulations and initial/repeated raw
+submission with no public fallback. A revert-inclusion test does not prove MEV protection or a
+permanent inclusion guarantee. Recheck after changing providers, delivery routes, or filtering
+settings. An endpoint which filters reverts is unsupported until its private delivery behavior is
+changed or the solver gains a separately designed, durable same-nonce replacement protocol. Do not
+erase a stuck record or manually consume the dedicated solver nonce to bypass this requirement.
 
 ## Deadline loss
 

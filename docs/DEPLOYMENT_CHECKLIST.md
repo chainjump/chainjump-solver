@@ -73,6 +73,14 @@ repository's isolated testing-only requester is not part of this production solv
   receive signed transactions unless explicitly listed for submission too.
   At least one endpoint must be in both lists and keep pre-signing `eth_call` calldata confidential;
   simulations use only that intersection and retain exact-block attestation/fail-closed behavior.
+- Separately qualify every private submission endpoint for [revert inclusion](OPERATIONS.md#required-rpc-behavior-revert-inclusion).
+  Reject services whose delivery path filters otherwise valid reverting transactions, even if they
+  offer MEV protection. Record the provider policy and independently test each endpoint with a
+  separate funded test account: an always-reverting call and a successful-simulation/later-revert
+  race must yield canonical status-0 receipts, consume their nonces, and permit a subsequent valid
+  transaction. Use the intended fee caps and confirmation budget; retain hashes, receipts, and
+  timings. An RPC acknowledgement or successful simulation is insufficient. Requalify after route
+  or provider-policy changes; revert inclusion does not certify transaction privacy.
 - Put that exact address and runtime hash in solver configuration. Because constructor immutables
   are part of the runtime bytes, this pins the reviewed bond rate, auction duration, and settlement
   bounds without duplicating them as settings. `check-config` validates syntax; `preflight`

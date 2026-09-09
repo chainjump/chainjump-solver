@@ -397,6 +397,14 @@ must keep the transaction out of the public mempool and withhold its bytes and c
 parties outside a protected builder/validator delivery path which prevents copying or front-running
 before inclusion. This is an operator-verified service property, not something the solver can derive
 from an HTTPS URL, and a public-broadcast fallback is outside the supported deployment.
+
+Each private submission path must also include otherwise valid transactions whose EVM execution
+reverts. Services with "revert protection" that rejects or drops these transactions are unsupported:
+the solver retries the same signed bytes and needs a canonical receipt to consume the nonce. It has
+no same-nonce cancellation or fee replacement. Private delivery and revert inclusion are separate
+requirements; qualify both for every submission endpoint. See the
+[RPC revert-inclusion requirement](docs/OPERATIONS.md#required-rpc-behavior-revert-inclusion).
+
 Ethereum read and submission lists may repeat URLs or hostnames for testing with one service.
 All configured entries remain in the existing read/failover and submission-fanout paths; repeated
 URLs cause redundant requests, not independent redundancy or outage coverage. No separate mode is
@@ -515,8 +523,10 @@ earliest-deadline first. Output maintenance also yields to any prepared payment 
 Cleanup RPC or wallet-store failures retry only in the worker which owns that reservation and do not
 stop unrelated recovery workers. Paid proof-request creation is nonce-ordered through the dedicated
 requester, but multiple requests already present in recovery state may wait and verify concurrently.
-Only an unresolved signed-request invocation holds that nonce-ordering gate. EVM transactions use contiguous nonces:
-the lowest durable nonce confirms before another transaction is signed, and the earliest-deadline
+Only an unresolved signed-request invocation holds that nonce-ordering gate. EVM transactions use
+contiguous nonces. Unacknowledged or recovering bids and unconsumed settlements retain lowest-nonce
+priority; [acknowledged bids may be pipelined](docs/BID_PIPELINING.md) while awaiting receipts. Later
+nonces still cannot execute on-chain before earlier ones are consumed. The earliest-deadline
 settlement which is actually proof-ready takes priority over fresh bids. A non-ready earlier swap
 does not block it. One process-owned state repository serializes durable updates. Independent async
 gates serialize only signing, wallet spending, and paid proof submission, without serializing chain,

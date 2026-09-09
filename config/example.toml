@@ -97,6 +97,12 @@ secondary_rpc_urls = ["https://ethereum-independent.example.invalid"]
 # EIP-1898 methods required of read endpoints. At least one must also be in
 # the read list: pre-signing eth_call simulations contain sensitive calldata
 # and use only this intersection, with no fallback to other read endpoints.
+# Every private submission path must also include otherwise valid transactions
+# whose execution reverts, including races after a successful simulation.
+# Revert-filtering ("revert protection") is unsupported: exact-byte recovery
+# needs a canonical receipt to consume the nonce and unblock later transactions.
+# There is no same-nonce cancellation or fee replacement. Qualify each endpoint
+# separately; see docs/OPERATIONS.md#required-rpc-behavior-revert-inclusion.
 submission_rpc_urls = [
     "https://ethereum.example.invalid",
     "https://ethereum-private-b.example.invalid",

@@ -19,7 +19,7 @@ use alloy::{
     rpc::types::AccessList,
     signers::{SignerSync as _, local::PrivateKeySigner},
     sol,
-    sol_types::{SolCall as _, SolError as _, SolInterface as _, SolValue as _},
+    sol_types::{SolCall as _, SolError as _, SolEvent as _, SolInterface as _, SolValue as _},
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -39,7 +39,22 @@ use crate::{
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 sol! {
+    // The fixed IntentCreated event has nine fields. Scope the allowance to
+    // the generated ABI module, not hand-written solver functions.
+    #[allow(clippy::too_many_arguments)]
     interface IEthXmrIntentSwap {
+        event IntentCreated(
+            bytes32 indexed swapId,
+            address indexed user,
+            bytes recipientAddress,
+            uint256 ethPrincipal,
+            uint64 minXmrAmount,
+            uint64 minPaymentHeight,
+            uint128 randomxDifficulty,
+            uint256 auctionEndTimestamp,
+            uint256 deadlineTimestamp
+        );
+
         struct LiveSwapData {
             address user;
             bytes recipientAddress;
@@ -250,13 +265,14 @@ pub struct ConfirmedReceipt {
     pub succeeded: bool,
 }
 
-/// One canonical intent-discovery event. Full intent terms are always read
-/// back through `getSwap`; logs only provide the durable discovery key.
+/// One canonical intent-discovery event. Its principal ranks admission without
+/// another RPC; full intent terms are still revalidated through `getSwap`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IntentCreated {
     pub swap_id: [u8; 32],
     pub block_number: u64,
     pub block_hash: B256,
+    pub eth_principal: U256,
 }
 
 /// Canonical terminal event for one swap.
@@ -1334,9 +1350,7 @@ impl ChainjumpContract {
     /// mid-operation reorganization discards the entire result and fails over.
     pub async fn intent_events(&self, from: u64, to: u64) -> Result<Vec<IntentCreated>> {
         ensure!(from <= to, "intent log range is reversed");
-        let signature = keccak256(
-            b"IntentCreated(bytes32,address,bytes,uint256,uint64,uint64,uint128,uint256,uint256)",
-        );
+        let signature = IEthXmrIntentSwap::IntentCreated::SIGNATURE_HASH;
         let address = self.address;
         let logs = self
             .logs(
@@ -2693,23 +2707,35 @@ fn parse_intent_created(
         B256::from_str(&log.topics[0]).context("parsing intent event signature")? == signature,
         "intent log has the wrong event signature"
     );
+    let data = decode_data(&log.data)?;
+    let topics = log
+        .topics
+        .iter()
+        .map(|topic| B256::from_str(topic).context("parsing intent log topic"))
+        .collect::<Result<Vec<_>>>()?;
+    let decoded = IEthXmrIntentSwap::IntentCreated::decode_raw_log_validate(topics, &data)
+        .context("decoding IntentCreated log ABI")?;
     ensure!(
-        !decode_data(&log.data)?.is_empty(),
-        "intent log data is empty"
+        decoded.encode_data() == data,
+        "intent log data is not canonical ABI"
+    );
+    ensure!(
+        !decoded.ethPrincipal.is_zero(),
+        "intent log principal is zero"
     );
     B256::from_str(&log.transaction_hash).context("parsing intent log transaction hash")?;
     parse_quantity_u64(&log.transaction_index)?;
     parse_quantity_u64(&log.log_index)?;
-    let swap_id = B256::from_str(&log.topics[1]).context("parsing intent log swap ID")?;
     let block_number = parse_quantity_u64(&log.block_number)?;
     ensure!(
         (from..=to).contains(&block_number),
         "intent log is outside the requested block range"
     );
     Ok(IntentCreated {
-        swap_id: swap_id.0,
+        swap_id: decoded.swapId.0,
         block_number,
         block_hash: B256::from_str(&log.block_hash).context("parsing intent log block hash")?,
+        eth_principal: decoded.ethPrincipal,
     })
 }
 
@@ -3112,6 +3138,24 @@ mod tests {
         assert!(parse_quantity_u64("0x10000000000000000").is_err());
     }
 
+    fn intent_log_data(principal: U256) -> String {
+        format!(
+            "0x{}",
+            hex::encode(
+                (
+                    Bytes::from(vec![b'1'; 95]),
+                    principal,
+                    1_u64,
+                    100_u64,
+                    1_u128,
+                    U256::from(1_000),
+                    U256::from(8_200),
+                )
+                    .abi_encode_params()
+            )
+        )
+    }
+
     #[test]
     fn intent_log_parser_binds_contract_signature_and_range() {
         let contract = Address::repeat_byte(0x11);
@@ -3125,9 +3169,9 @@ mod tests {
                 topics: vec![
                     format!("{signature:#x}"),
                     format!("{swap_id:#x}"),
-                    format!("{:#x}", B256::repeat_byte(0x33)),
+                    format!("0x{}", hex::encode(Address::repeat_byte(0x33).abi_encode())),
                 ],
-                data: "0x01".to_owned(),
+                data: intent_log_data(U256::from(42)),
                 block_number: "0x64".to_owned(),
                 block_hash: format!("{:#x}", B256::repeat_byte(0x44)),
                 transaction_hash: format!("{:#x}", B256::repeat_byte(0x55)),
@@ -3143,6 +3187,7 @@ mod tests {
         .unwrap();
         assert_eq!(event.swap_id, swap_id.0);
         assert_eq!(event.block_number, 100);
+        assert_eq!(event.eth_principal, U256::from(42));
 
         let error = parse_intent_created(
             RpcLog {
@@ -3163,6 +3208,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("topic count"));
+    }
+
+    #[test]
+    fn intent_priority_decodes_full_uint256_and_rejects_malformed_abi() {
+        let contract = Address::repeat_byte(0x11);
+        let signature = IEthXmrIntentSwap::IntentCreated::SIGNATURE_HASH;
+        let parse = |data: Vec<u8>| {
+            parse_intent_created(
+                RpcLog {
+                    address: format!("{contract:#x}"),
+                    topics: vec![
+                        format!("{signature:#x}"),
+                        format!("{:#x}", B256::repeat_byte(0x22)),
+                        format!("0x{}", hex::encode(Address::repeat_byte(0x33).abi_encode())),
+                    ],
+                    data: format!("0x{}", hex::encode(data)),
+                    block_number: "0x64".into(),
+                    block_hash: format!("{:#x}", B256::repeat_byte(0x44)),
+                    transaction_hash: format!("{:#x}", B256::repeat_byte(0x55)),
+                    transaction_index: "0x0".into(),
+                    log_index: "0x0".into(),
+                    removed: false,
+                },
+                contract,
+                signature,
+                90,
+                110,
+            )
+        };
+        let principal = (U256::from(1) << 200) + U256::from(42);
+        let valid = decode_data(&intent_log_data(principal)).unwrap();
+        assert_eq!(parse(valid.clone()).unwrap().eth_principal, principal);
+
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        let mut overflowing_uint64 = valid.clone();
+        overflowing_uint64[64] = 1;
+        let mut invalid_offset = valid.clone();
+        invalid_offset[..32].fill(0xff);
+        for (description, invalid) in [
+            ("empty", vec![]),
+            ("truncated head", valid[..32].to_vec()),
+            ("truncated dynamic data", valid[..valid.len() - 32].to_vec()),
+            ("trailing data", trailing),
+            ("uint64 overflow", overflowing_uint64),
+            ("invalid dynamic offset", invalid_offset),
+            (
+                "zero principal",
+                decode_data(&intent_log_data(U256::ZERO)).unwrap(),
+            ),
+        ] {
+            assert!(parse(invalid).is_err(), "accepted {description}");
+        }
     }
 
     #[test]

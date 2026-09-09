@@ -15,7 +15,7 @@ use tracing::Instrument as _;
 
 use crate::{
     Config, ETHEREUM_BLOCK_SECONDS,
-    admission::{IntentAdmission, IntentCandidate},
+    admission::{BidAdmissionQueue, BidAdmissionTicket, IntentAdmission, IntentCandidate},
     artifacts::ArtifactPaths,
     clients::ProcessClients,
     config::format_xmr,
@@ -115,6 +115,7 @@ async fn run_inner(
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
     let mut intent_admission = IntentAdmission::default();
+    let bid_admission = BidAdmissionQueue::default();
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let poll = Duration::from_secs(config.pricing.poll_seconds);
     let mut output_maintenance_tick =
@@ -232,6 +233,9 @@ async fn run_inner(
                     );
                     for candidate in candidates {
                         if running.insert(candidate.swap_id) {
+                            // Enqueue before spawning: preflight completion order
+                            // must not decide who reserves funds first.
+                            let admission_ticket = bid_admission.enqueue();
                             let worker_config = config.clone();
                             let worker_clients = Arc::clone(&clients);
                             let worker_state = Arc::clone(&state);
@@ -243,6 +247,7 @@ async fn run_inner(
                                 swap_id = swap_label,
                                 intent.creation_block = candidate.creation_block,
                                 intent.creation_block_hash = %candidate.creation_block_hash,
+                                intent.eth_principal_wei = %candidate.eth_principal,
                                 intent.auction_end_timestamp = candidate.auction_end_timestamp,
                                 "admitted transient intent candidate"
                             );
@@ -257,7 +262,7 @@ async fn run_inner(
                                             &worker_state,
                                             worker_proof_service.as_ref(),
                                             swap_id,
-                                            Some(candidate),
+                                            Some((candidate, admission_ticket)),
                                             deployment_test_hold_after_bid,
                                         )
                                         .await,
@@ -484,6 +489,7 @@ async fn discover_intents(
             swap_id: event.swap_id,
             creation_block: event.block_number,
             creation_block_hash: event.block_hash,
+            eth_principal: event.eth_principal,
             auction_end_timestamp: auction_end,
         };
         candidates.push(candidate);
@@ -528,9 +534,10 @@ async fn run_swap(
     state: &StateStore,
     proof_service: &dyn ProofService,
     swap_id: [u8; 32],
-    candidate: Option<IntentCandidate>,
+    candidate: Option<(IntentCandidate, BidAdmissionTicket)>,
     deployment_test_hold_after_bid: bool,
 ) -> Result<WorkerExit> {
+    let (candidate, mut admission_ticket) = candidate.unzip();
     let retry_delay = Duration::from_secs(config.pricing.poll_seconds);
     let mut last_phase = None;
     let mut last_error = None;
@@ -590,8 +597,16 @@ async fn run_swap(
         );
         let (operation, exit_on_success) = match action {
             NextAction::DetermineBid => (
-                determine_and_place_bid(config, clients, state, proof_service, swap_id, candidate)
-                    .await,
+                determine_and_place_bid(
+                    config,
+                    clients,
+                    state,
+                    proof_service,
+                    swap_id,
+                    candidate,
+                    admission_ticket.take(),
+                )
+                .await,
                 false,
             ),
             NextAction::DiscardReservation => (
@@ -809,9 +824,12 @@ async fn determine_and_place_bid(
     proof_service: &dyn ProofService,
     swap_id: [u8; 32],
     candidate: Option<IntentCandidate>,
+    admission_ticket: Option<BidAdmissionTicket>,
 ) -> Result<()> {
     let contract = &clients.ethereum;
     let candidate = candidate.context("transient intent omitted its discovery metadata")?;
+    let admission_ticket =
+        admission_ticket.context("transient intent omitted its admission ticket")?;
     ensure!(
         candidate.swap_id == swap_id,
         "transient intent worker has mismatched discovery metadata"
@@ -842,6 +860,10 @@ async fn determine_and_place_bid(
             .context("auction timestamp does not fit host clock")?
             == candidate.auction_end_timestamp,
         "live auction end differs from canonical discovery metadata"
+    );
+    ensure!(
+        live.eth_principal == candidate.eth_principal,
+        "live principal differs from canonical discovery metadata"
     );
     // A rejection is cached only for this creation hash. At its own height
     // the snapshot must match it; above that height the creation is stable
@@ -879,6 +901,7 @@ async fn determine_and_place_bid(
         candidate.creation_block,
         candidate.creation_block_hash,
         proof_service,
+        admission_ticket,
     )
     .await
     .map(|_| ())

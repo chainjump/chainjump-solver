@@ -160,6 +160,11 @@ repository's isolated testing-only requester is not part of this production solv
   auction end. Verify temporary price/RPC/liquidity failures remain retryable, immutable rejections
   are scoped to the creation hash, cache expiry/eviction/restart permit revalidation, and no durable
   reservation or signed commitment loses its recovery worker.
+- Include small intents before larger ones in the same block. Verify descending ETH value is
+  applied before the candidate limit without per-intent ranking RPCs, and a faster small preflight
+  cannot reserve funds first. Exercise failed/cancelled head and middle candidates, large due
+  retries, equal-value ties, and replacement creation blocks. Verify admission priority is released
+  before the canonical bid receipt wait and never delays committed recovery or adds a confirmation.
 - Keep an uncommitted candidate failing pricing, economics, and preflight through auction end.
   Verify each failed attempt releases its worker, discovery stops readmitting the expired intent,
   and a worker observing auction close exits without another `getSwap` call, including after the

@@ -19,6 +19,7 @@ use tokio::{
 
 use crate::{
     Config,
+    admission::BidAdmissionTicket,
     artifacts::{ArtifactPaths, ensure_artifact_capacity_for_new_bid},
     clients::ProcessClients,
     config::format_xmr,
@@ -30,7 +31,7 @@ use crate::{
         WitnessBuilder, create_payment_out_proof, payment_proof_message, transaction_blob_fee,
         transaction_blob_id, transaction_blob_key_images,
     },
-    operation::{acquire_bid_admission, acquire_ethereum_operation, acquire_monero_operation},
+    operation::{acquire_ethereum_operation, acquire_monero_operation},
     preflight::{
         PreflightReport, ensure_minimum_payment_height_is_relayable,
         ensure_recipient_differs_from_wallet_primary, ensure_wallet_ready, preflight,
@@ -183,7 +184,7 @@ pub async fn place_bid(
     swap_id: [u8; 32],
     bid: u64,
 ) -> Result<ConfirmedReceipt> {
-    place_bid_inner(config, clients, state, swap_id, bid, None, None, None).await
+    place_bid_inner(config, clients, state, swap_id, bid, None, None, None, None).await
 }
 
 /// Autonomous entry point which binds discovery, calculation, and preflight to
@@ -201,6 +202,7 @@ pub(crate) async fn place_bid_with_quote(
     creation_block: u64,
     creation_block_hash: B256,
     proof_service: &dyn ProofService,
+    admission_ticket: BidAdmissionTicket,
 ) -> Result<ConfirmedReceipt> {
     place_bid_inner(
         config,
@@ -211,6 +213,7 @@ pub(crate) async fn place_bid_with_quote(
         Some(fiat_quote),
         Some((creation_block, creation_block_hash)),
         Some(proof_service),
+        Some(admission_ticket),
     )
     .await
 }
@@ -225,6 +228,7 @@ async fn place_bid_inner(
     supplied_quote: Option<&FiatQuote>,
     creation_anchor: Option<(u64, B256)>,
     proof_service: Option<&dyn ProofService>,
+    admission_ticket: Option<BidAdmissionTicket>,
 ) -> Result<ConfirmedReceipt> {
     let started = Instant::now();
     let contract = &clients.ethereum;
@@ -329,6 +333,8 @@ async fn place_bid_inner(
     let (transaction, irreversible, already_confirmed, admission) = if let Some(phase) =
         existing_phase
     {
+        // Existing commitments never wait for fresh-candidate priority.
+        drop(admission_ticket);
         let irreversible = acquire_ethereum_operation().await;
         let state_snapshot = {
             let store = open_state(state)?;
@@ -381,7 +387,13 @@ async fn place_bid_inner(
         let successor = creation_block
             .checked_add(1)
             .context("intent creation successor height overflow")?;
-        let admission = acquire_bid_admission().await;
+        // Discovery order survives concurrent preflight completion. Hold this
+        // turn through reservation/signing and the first broadcast acknowledgement,
+        // but release it before receipt or settlement recovery waits.
+        let admission = admission_ticket
+            .context("fresh bid omitted its admission ticket")?
+            .acquire()
+            .await;
         {
             let store = open_state(state)?;
             store.state.ensure_new_bid_allowed()?;

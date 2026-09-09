@@ -6,7 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     Config, ProcessClients, StateStore,
-    admission::{IntentAdmission, IntentCandidate},
+    admission::{BidAdmissionQueue, IntentAdmission, IntentCandidate},
     ethereum::{ChainjumpContract, Deployment},
     pricing::PriceOracle,
     proof::{ProofFuture, ProofService},
@@ -63,12 +63,18 @@ impl ProofService for NoProofCalls {
 struct RpcFixture {
     url: url::Url,
     timestamp: u64,
+    principals: [U256; 5],
+    swap_reads: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
 
 impl RpcFixture {
     fn new() -> Self {
+        Self::with_principals([U256::from(1); 5])
+    }
+
+    fn with_principals(principals: [U256; 5]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap())
             .parse()
@@ -79,6 +85,8 @@ impl RpcFixture {
             .as_secs();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
+        let swap_reads = Arc::new(AtomicUsize::new(0));
+        let read_count = Arc::clone(&swap_reads);
         let server = thread::spawn(move || {
             for connection in listener.incoming() {
                 let mut stream = connection.unwrap();
@@ -116,20 +124,29 @@ impl RpcFixture {
                         "topics": [
                             format!("{:#x}", keccak256(b"IntentCreated(bytes32,address,bytes,uint256,uint64,uint64,uint128,uint256,uint256)")),
                             format!("{:#x}", B256::repeat_byte(index)),
-                            format!("{:#x}", B256::ZERO),
+                            format!("0x{}", hex::encode(Address::repeat_byte(0x22).abi_encode())),
                         ],
-                        "data": "0x01", "blockNumber": "0x64", "blockHash": hash,
+                        "data": format!("0x{}", hex::encode((
+                            Bytes::from(vec![b'0'; 95]), principals[usize::from(index - 1)],
+                            1_u64, 101_u64, 1_u128,
+                            U256::from(timestamp + 61), U256::from(timestamp + 7_261),
+                        ).abi_encode_params())),
+                        "blockNumber": "0x64", "blockHash": hash,
                         "transactionHash": format!("{:#x}", B256::repeat_byte(index)),
                         "transactionIndex": format!("0x{index:x}"), "logIndex": format!("0x{index:x}"),
                     })).collect::<Vec<_>>()),
                     "eth_call" => {
+                        read_count.fetch_add(1, Ordering::Relaxed);
                         assert_eq!(request["params"][1], json!({"blockHash": hash, "requireCanonical": true}));
+                        let index = u8::from_str_radix(
+                            &request["params"][0]["data"].as_str().unwrap()[10..12], 16,
+                        ).unwrap();
                         // The contract permits a 95-byte but invalid Monero
                         // address. Rejection must happen before pricing,
                         // wallet, proof, or signing work is attempted.
                         let live = (
-                            Address::repeat_byte(0x22), Bytes::from(vec![b'0'; 95]), U256::from(1),
-                            Address::ZERO, 0_u64, 101_u64, 1_u128,
+                            Address::repeat_byte(0x22), Bytes::from(vec![b'0'; 95]), principals[usize::from(index - 1)],
+                            Address::ZERO, 1_u64, 101_u64, 1_u128,
                             U256::from(timestamp + 61), U256::from(timestamp + 7_261),
                         );
                         json!(format!("0x{}", hex::encode((live,).abi_encode_params())))
@@ -144,6 +161,8 @@ impl RpcFixture {
         Self {
             url,
             timestamp,
+            principals,
+            swap_reads,
             stop,
             server: Some(server),
         }
@@ -154,6 +173,7 @@ impl RpcFixture {
             swap_id: [index; 32],
             creation_block: 100,
             creation_block_hash: B256::repeat_byte(0xaa),
+            eth_principal: self.principals[usize::from(index - 1)],
             auction_end_timestamp: self.timestamp + 61,
         }
     }
@@ -226,6 +246,156 @@ async fn discovery_fills_two_idle_slots_instead_of_returning_two_running_duplica
 }
 
 #[tokio::test]
+async fn same_block_value_order_reaches_resource_admission_without_per_intent_rpc_reads() {
+    let rpc = RpcFixture::with_principals([1, 2, 3, 4_000, 10_000].map(U256::from));
+    let (config, clients) = clients(&rpc.url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let mut admission = IntentAdmission::default();
+    let selected = discover_intents(
+        &config,
+        &clients,
+        &state,
+        &HashSet::new(),
+        &mut admission,
+        2,
+    )
+    .await
+    .unwrap();
+    // Both large intents were logged after all three small ones.
+    assert_eq!(selected, vec![rpc.candidate(5), rpc.candidate(4)]);
+    assert_eq!(rpc.swap_reads.load(Ordering::Relaxed), 0);
+
+    let queue = BidAdmissionQueue::default();
+    let mut tickets = selected.iter().map(|_| queue.enqueue()).collect::<Vec<_>>();
+    let mut low = Box::pin(tickets.pop().unwrap().acquire());
+    let high = tickets.pop().unwrap();
+    // A faster small preflight cannot grab the wallet/signing gate first.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut low)
+            .await
+            .is_err()
+    );
+    let high = tokio::time::timeout(Duration::from_secs(1), high.acquire())
+        .await
+        .unwrap();
+    drop(high);
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), low)
+            .await
+            .unwrap(),
+    );
+
+    for candidate in selected {
+        admission.defer(candidate, Some(Instant::now()));
+    }
+    let next = discover_intents(
+        &config,
+        &clients,
+        &state,
+        &HashSet::new(),
+        &mut admission,
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next, vec![rpc.candidate(3), rpc.candidate(2)]);
+    assert_eq!(rpc.swap_reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn rejected_high_value_worker_releases_resource_priority_to_the_next_candidate() {
+    let rpc = RpcFixture::with_principals([1, 2, 3, 4, 10_000].map(U256::from));
+    let (config, clients) = clients(&rpc.url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let queue = BidAdmissionQueue::default();
+    let high = queue.enqueue();
+    let mut low = Box::pin(queue.enqueue().acquire());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut low)
+            .await
+            .is_err()
+    );
+    let candidate = rpc.candidate(5);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_swap(
+            &config,
+            &clients,
+            &state,
+            &NoProofCalls,
+            candidate.swap_id,
+            Some((candidate, high)),
+            false,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        outcome,
+        WorkerExit::CandidateDeferred {
+            candidate,
+            retry_after: None
+        }
+    );
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), low)
+            .await
+            .unwrap(),
+    );
+    assert!(state.session().unwrap().state.swaps.is_empty());
+}
+
+#[tokio::test]
+async fn principal_mismatch_is_retryable_and_cannot_poison_an_intents_rejection() {
+    let rpc = RpcFixture::new();
+    let (config, clients) = clients(&rpc.url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let candidate = IntentCandidate {
+        eth_principal: U256::from(2),
+        ..rpc.candidate(1)
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_swap(
+            &config,
+            &clients,
+            &state,
+            &NoProofCalls,
+            candidate.swap_id,
+            Some((candidate, BidAdmissionQueue::default().enqueue())),
+            false,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        WorkerExit::CandidateDeferred {
+            retry_after: Some(_),
+            ..
+        }
+    ));
+    assert!(state.session().unwrap().state.swaps.is_empty());
+}
+
+#[tokio::test]
 async fn permanently_invalid_workers_release_all_slots_and_discovery_reaches_the_next_intent() {
     let rpc = RpcFixture::new();
     let (config, clients) = clients(&rpc.url).await;
@@ -248,7 +418,7 @@ async fn permanently_invalid_workers_release_all_slots_and_discovery_reaches_the
                 &state,
                 &NoProofCalls,
                 candidate.swap_id,
-                Some(candidate),
+                Some((candidate, BidAdmissionQueue::default().enqueue())),
                 false,
             ),
         )
@@ -291,6 +461,7 @@ async fn rpc_failure_releases_a_worker_as_retryable_not_permanently_rejected() {
         swap_id: [1; 32],
         creation_block: 100,
         creation_block_hash: B256::repeat_byte(0xaa),
+        eth_principal: U256::from(1),
         auction_end_timestamp: u64::MAX,
     };
     let start = Instant::now();
@@ -302,7 +473,7 @@ async fn rpc_failure_releases_a_worker_as_retryable_not_permanently_rejected() {
             &state,
             &NoProofCalls,
             candidate.swap_id,
-            Some(candidate),
+            Some((candidate, BidAdmissionQueue::default().enqueue())),
             false,
         ),
     )
@@ -342,7 +513,7 @@ async fn replacement_tip_never_poisons_original_intents_rejection_cache() {
             &state,
             &NoProofCalls,
             candidate.swap_id,
-            Some(candidate),
+            Some((candidate, BidAdmissionQueue::default().enqueue())),
             false,
         ),
     )
@@ -364,6 +535,7 @@ fn reservation_and_committed_work_never_exit_through_candidate_rejection() {
         swap_id: [1; 32],
         creation_block: 100,
         creation_block_hash: B256::repeat_byte(0xaa),
+        eth_principal: U256::from(1),
         auction_end_timestamp: 1_061,
     };
     let errors = [

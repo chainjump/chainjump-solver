@@ -1,5 +1,53 @@
 # Local validation record
 
+## Same-block funded-value admission (2026-09-09 UTC)
+
+Each fair discovery pass now sorts by creation block, descending funded ETH
+principal within the block, and swap ID for equal-value ties, before applying
+the available-slot limit. The cursor uses the same ordering so already-due
+large failures cannot restart the pass ahead of untried smaller candidates.
+A replacement creation hash restarts that block's priority order. The principal
+comes from strict decoding of the existing `IntentCreated` event and is checked
+against the worker's live snapshot before pricing; ranking adds no RPC calls.
+
+Fresh workers register ordered admission tickets before they are spawned.
+Pricing/preflight remain concurrent, but a faster lower-priority preflight
+cannot acquire the reservation/signing boundary first. Dropping a failed or
+cancelled ticket removes only that candidate, including from the middle of the
+queue. Successful admission drops both its operation guard and ticket after
+the durable broadcast acknowledgement, before awaiting a canonical receipt.
+Durable recovery does not use the queue. Its size remains bounded by the
+existing worker limit, and it adds no confirmation block or persistent state.
+
+- `cargo test --release --locked --offline --workspace --all-targets -j 2 --
+  --test-threads=1`: all 315 tests passed (265 core unit, three core integration,
+  41 SP1 adapter, and six adapter binary/integration tests), with no ignored
+  tests. The entire run used a network namespace with only loopback enabled.
+- All 265 core unit and three core integration tests passed with only loopback
+  networking enabled. The focused `cargo test --locked --offline -p
+  chainjump-solver --lib admission -- --test-threads=1` run separately passed
+  all 25 matching tests under the same isolation.
+- The same 25 admission tests also passed five runs with eight test threads
+  (125 executions), exercising the queue with concurrent test scheduling.
+- Thirteen new regressions cover descending value and ties before limiting,
+  unchanged cross-block precedence, fair large retries, reorg cursor reset,
+  priority despite reversed preflight arrival, head/middle cancellation,
+  release before worker completion, real discovery without per-intent value
+  RPC reads, rejected-worker queue release, live-principal mismatch, and strict
+  full-uint256 ABI decoding (including malformed/zero/truncated inputs).
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 2 --
+  -D warnings`: passed. Only the existing upstream `proc-macro-error2`
+  future-compatibility notice remains. The fixed nine-field event constructor's
+  argument-count allowance is scoped to the macro-generated ABI module.
+- Rust/Solidity formatting, `forge lint`, all seven solver-owned Foundry tests,
+  and `git diff --check`: passed.
+
+Only the solver host changed. No contract, guest ELF, saved program-key artifact,
+dependency, financial limit, or durable-state format changed. This is not global
+profit ranking, reserved capacity, or displacement of an existing commitment.
+No live solver run, network proof request, payment, or deployment test was
+performed; existing live evidence retains its original source attestations.
+
 ## Rejected-intent admission starvation (2026-09-09 UTC)
 
 Discovery previously applied its available-slot limit without excluding running

@@ -448,9 +448,14 @@ Committed swaps are scheduled before transient auction candidates and then by ea
 deadline. When admission is full, additional uncommitted intents are skipped before persistence or
 bidding; this intentionally sacrifices opportunity instead of allowing an RPC burst to exhaust the
 host. Discovery excludes both durable records and already-running transient candidates before
-applying the available-slot limit. It rotates through the remaining logs rather than always giving
-the first few intents priority. Each transient worker carries the canonical auction-end timestamp
-derived during discovery. On every attempt, one freshly selected exact-block operation checks that
+applying the available-slot limit. Each fair discovery pass orders by creation block, then by
+descending funded ETH principal within that block, with swap ID as a deterministic tie-breaker.
+The cursor advances through that same order so already-due failures do not repeatedly displace
+untried smaller candidates. A replacement creation block restarts its value order. Ranking reads
+the principal from the existing `IntentCreated` log, with strict ABI decoding; it adds no RPC calls.
+The worker revalidates that principal against live state before pricing. Each transient worker
+carries the canonical auction-end timestamp derived during discovery. On every attempt, one
+freshly selected exact-block operation checks that
 timestamp before issuing `getSwap`; it exits and releases its slot at auction end even if the user's
 `expire()` call has already deleted the live contract record. A worker obtains current fiat prices,
 calculates the bid, performs preflight, constructs and reserves the exact
@@ -466,6 +471,15 @@ hash, and prunes expired entries. Cache pressure evicts the oldest creation for 
 rotation still applies. Restart discards this cache and rescans normally, without changing durable
 state. An uncommitted reservation retains its cleanup worker until safe release; a lost or reverted
 bid thaws its never-relayed inputs.
+
+Fresh candidates register admission tickets in discovery order before their workers are spawned.
+Pricing and preflight remain concurrent, but a faster lower-priority worker cannot reserve inputs
+or sign ahead of an earlier ticket. Rejection and cancellation remove only that candidate's ticket;
+successful admission releases its ticket after the durable broadcast acknowledgement, before the
+canonical receipt wait. Existing commitments never wait on this fresh-candidate queue. This is
+same-block value preference within each fair pass, not global profit ranking, reserved capacity,
+or permission to abandon earlier commitments. The configured financial, timing, and concurrency
+limits are unchanged; no additional confirmation block is required.
 
 The runner constructs one process-owned client set at startup, including one client for each
 configured endpoint; the SP1 clients are initialized once on first use. Each individual client

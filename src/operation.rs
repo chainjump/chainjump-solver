@@ -61,8 +61,9 @@ pub(crate) async fn acquire_monero_operation() -> OperationGuard {
 }
 
 /// Serialize only the short fresh-exposure transition from a priced intent to
-/// a durably input-backed signed bid. Long receipt, block, and proof waits do
-/// not hold this gate.
+/// a durably input-backed signed bid. The creation-successor wait can retain
+/// it, but receipt and proof waits do not. Fresh-candidate priority is applied
+/// before acquiring this operation gate.
 pub(crate) async fn acquire_bid_admission() -> OperationGuard {
     acquire("bid_admission", &BID_ADMISSION).await
 }

@@ -177,6 +177,13 @@ are bound to the creation block hash, are not persisted, and occupy a separate c
 and signed work cannot exit through this rejection path and retain their existing recovery rules.
 This prevents rejected-intent worker starvation; it is not an unlimited-load or free-RPC guarantee.
 
+Within each fair pass, same-block candidates are considered by descending funded ETH principal
+before the slot limit. Value comes from a strictly decoded canonical event and must match the live
+read before pricing. Discovery-order tickets prevent concurrent preflights from reversing resource
+admission. Their queue is bounded by the existing worker limit, releases on rejection/cancellation,
+and ends at broadcast acknowledgement rather than receipt or settlement. This preference adds no
+profitability guarantee, reserved capacity, or ability to displace previously committed swaps.
+
 Any error after `bid_broadcast` sets a durable recovery hold. The hold disables new bids globally,
 does not stop committed workers, and clears automatically when recovery makes progress. Restart
 adds a hold only for a phase interrupted inside an ambiguous prover-submission or EVM operation;

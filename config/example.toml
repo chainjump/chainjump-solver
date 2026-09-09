@@ -269,7 +269,8 @@ payment_poll_seconds = 15
 
 [pricing]
 # Seconds between autonomous intent-discovery iterations and the lifetime of a
-# cached healthy exchange snapshot. Worker retries use the same interval.
+# cached healthy exchange snapshot. Retryable worker failures use the same
+# interval; economic undersize is suppressed for the remaining auction.
 # Allowed range: 1..=60.
 poll_seconds = 5
 
@@ -288,8 +289,10 @@ bid_price_multiplier = "0.99"
 # Monero fee, EVM bid and settlement gas, possible proof requests, desired
 # profit, and any other operator-priced cost or risk. Zero explicitly disables
 # this manual deduction; independent wallet-fee, gas, bond, and PROVE capacity
-# checks still apply. An opportunity is rejected if the discounted amount does
-# not exceed the configured subtraction.
+# checks still apply. If the discounted amount does not exceed this subtraction,
+# admission suppresses the opportunity for the remaining auction even if prices
+# subsequently improve. Rejections use the bounded, process-local cache described
+# in README.md; no permanent swap record is created.
 bid_fixed_subtraction_xmr = "0.003"
 
 [policy]

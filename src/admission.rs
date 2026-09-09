@@ -44,7 +44,8 @@ impl IntentCandidate {
 
 struct DeferredIntent {
     candidate: IntentCandidate,
-    // None means that immutable terms cannot satisfy this process's policy.
+    // None means policy rejects this candidate for the remaining auction,
+    // including undersize even if market prices subsequently improve.
     retry_after: Option<Instant>,
 }
 

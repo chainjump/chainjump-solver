@@ -36,6 +36,19 @@ const MAX_TICKER_AGE_SECONDS: u64 = 60;
 const MAX_TICKER_FUTURE_SKEW_SECONDS: u64 = 30;
 pub const MAX_QUOTE_AGE_SECONDS: u64 = 60;
 
+/// Economic undersize is an admission policy decision, not an oracle failure.
+/// The runner suppresses it for the auction only when evaluated against the
+/// candidate's revalidated discovery snapshot and a healthy market quote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum UndersizedIntent {
+    #[error("fiat-derived bid does not cover the configured fixed XMR subtraction")]
+    FixedSubtraction,
+    #[error("principal does not cover configured fixed costs and profit")]
+    FixedCosts,
+    #[error("bid does not satisfy configured ETH cost and minimum-profit policy")]
+    MinimumProfit,
+}
+
 /// One independently validated public market snapshot. Each provider's
 /// executable ETH/XMR ratio is weighted directly, avoiding any assumption
 /// that KuCoin's USDT quote currency is identical to Kraken's USD.
@@ -75,6 +88,16 @@ impl PriceOracle {
             cache_seconds: config.poll_seconds,
             cache: Arc::new(Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_quote(config: &PricingConfig, eth: &str, xmr: &str) -> Self {
+        let mut quote = tests::quote(eth, xmr, eth, xmr);
+        quote.observed_at_unix_seconds = unix_time().unwrap();
+        Self {
+            cache: Arc::new(Mutex::new(Some(quote))),
+            ..Self::new(config).unwrap()
+        }
     }
 
     /// Return a recent fully healthy snapshot. The lock intentionally covers
@@ -307,7 +330,7 @@ impl FiatQuote {
         let discounted = numerator / denominator;
         ensure!(
             discounted > U256::from(fixed_subtraction),
-            "fiat-derived bid does not cover the configured fixed XMR subtraction"
+            UndersizedIntent::FixedSubtraction
         );
         let bid = u64::try_from(discounted - U256::from(fixed_subtraction))
             .context("fiat-derived bid exceeds the protocol uint64 amount domain")?;
@@ -793,9 +816,9 @@ mod tests {
     use alloy::primitives::U256;
 
     use super::{
-        Candle, FiatQuote, ensure_provider_ratios_agree, ensure_ratio_within_twap,
-        ensure_within_twap, one_hour_twap, parse_decimal_price, parse_kraken_candles,
-        parse_kraken_ticker, parse_kucoin_candles, parse_kucoin_ticker,
+        Candle, FiatQuote, UndersizedIntent, ensure_provider_ratios_agree,
+        ensure_ratio_within_twap, ensure_within_twap, one_hour_twap, parse_decimal_price,
+        parse_kraken_candles, parse_kraken_ticker, parse_kucoin_candles, parse_kucoin_ticker,
     };
     use crate::config::PricingConfig;
 
@@ -808,7 +831,12 @@ mod tests {
         }
     }
 
-    fn quote(kucoin_eth: &str, kucoin_xmr: &str, kraken_eth: &str, kraken_xmr: &str) -> FiatQuote {
+    pub(super) fn quote(
+        kucoin_eth: &str,
+        kucoin_xmr: &str,
+        kraken_eth: &str,
+        kraken_xmr: &str,
+    ) -> FiatQuote {
         FiatQuote {
             kucoin_eth_usdt_bid: kucoin_eth.to_owned(),
             kucoin_xmr_usdt_ask: kucoin_xmr.to_owned(),
@@ -869,6 +897,62 @@ mod tests {
                 .bid_xmr_atomic(&zero_subtraction, one_eth)
                 .unwrap(),
             19_800_000_000_000
+        );
+    }
+
+    #[test]
+    fn undersize_is_typed_at_subtraction_and_atomic_rounding_boundaries() {
+        let market = quote("1", "1", "1", "1");
+        let mut config = PricingConfig {
+            bid_price_multiplier: "1".to_owned(),
+            bid_fixed_subtraction_xmr: "0.000000000001".to_owned(),
+            ..pricing()
+        };
+        for wei in [1_u64, 999_999, 1_000_000, 1_999_999] {
+            let error = market.bid_xmr_atomic(&config, U256::from(wei)).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<UndersizedIntent>(),
+                Some(&UndersizedIntent::FixedSubtraction)
+            );
+        }
+        assert_eq!(
+            market
+                .bid_xmr_atomic(&config, U256::from(2_000_000))
+                .unwrap(),
+            1
+        );
+        config.bid_fixed_subtraction_xmr = "0".to_owned();
+        assert!(
+            market
+                .bid_xmr_atomic(&config, U256::from(999_999))
+                .unwrap_err()
+                .is::<UndersizedIntent>()
+        );
+        assert_eq!(
+            market
+                .bid_xmr_atomic(&config, U256::from(1_000_000))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn bad_market_data_and_oversize_are_not_undersize() {
+        let config = pricing();
+        let market = quote("1", "1", "1", "1");
+        for principal in [U256::ZERO, U256::MAX, U256::from(1_u128 << 100)] {
+            assert!(
+                !market
+                    .bid_xmr_atomic(&config, principal)
+                    .unwrap_err()
+                    .is::<UndersizedIntent>()
+            );
+        }
+        assert!(
+            !quote("1", "1", "2", "1")
+                .bid_xmr_atomic(&config, U256::from(1))
+                .unwrap_err()
+                .is::<UndersizedIntent>()
         );
     }
 

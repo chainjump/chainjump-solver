@@ -22,7 +22,8 @@ use crate::{
     ethereum::{ChainjumpContract, SignedTransaction, SwapTerminalEvent, SwapTerminalOutcome},
     monero::QualifyingWorkPending,
     operation::acquire_ethereum_operation,
-    preflight::validate_immutable_intent_policy,
+    preflight::{validate_immutable_intent_policy, validate_intent_policy},
+    pricing::UndersizedIntent,
     proof::ProofService,
     rebalance::maintain_output_inventory,
     state::{
@@ -42,7 +43,7 @@ const MAXIMUM_INTENT_SCAN_BLOCKS: u64 = 2_000;
 const MINIMUM_INITIAL_INTENT_LOOKBACK_BLOCKS: u64 = 64;
 
 #[derive(Debug, thiserror::Error)]
-#[error("intent cannot satisfy fixed solver policy: {0}")]
+#[error("intent rejected for the remainder of its auction: {0}")]
 struct PermanentIntentRejection(#[source] anyhow::Error);
 
 #[derive(Debug, Eq, PartialEq)]
@@ -817,6 +818,14 @@ fn rejected_candidate_exit(
     })
 }
 
+fn reject_undersize_permanently(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<UndersizedIntent>() {
+        PermanentIntentRejection(error).into()
+    } else {
+        error
+    }
+}
+
 async fn determine_and_place_bid(
     config: &Config,
     clients: &ProcessClients,
@@ -873,12 +882,26 @@ async fn determine_and_place_bid(
     ensure_bid_admission_open(state)?;
     let quote = clients.prices.quote().await?;
     ensure_bid_admission_open(state)?;
-    let bid = quote.bid_xmr_atomic(&config.pricing, live.eth_principal)?;
+    let bid = quote
+        .bid_xmr_atomic(&config.pricing, live.eth_principal)
+        .map_err(reject_undersize_permanently)?;
     ensure!(
         bid > live.best_xmr_amount,
         "fiat-derived bid {bid} does not improve current best {}",
         live.best_xmr_amount
     );
+    // Classify undersize against the same creation-bound snapshot validated
+    // above, before wallet/prover work. Do not permanently cache a failure
+    // derived from an unbound replacement snapshot later in preflight.
+    validate_intent_policy(
+        config,
+        &live,
+        snapshot.clock.timestamp,
+        bid,
+        bid,
+        quote.wei_per_atomic_xmr()?,
+    )
+    .map_err(reject_undersize_permanently)?;
     tracing::info!(
         event = "bid_amount_derived",
         bid.xmr_atomic = bid,

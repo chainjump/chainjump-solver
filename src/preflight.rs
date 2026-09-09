@@ -13,7 +13,7 @@ use crate::{
     config::{Config, format_xmr},
     ethereum::{ChainjumpContract, LiveSwap, ensure_bid_signing_window},
     monero::{AddressKind, validate_mainnet_address},
-    pricing::FiatQuote,
+    pricing::{FiatQuote, UndersizedIntent},
     rpc::{MoneroDaemon, MoneroWallet, WalletAddressValidation},
 };
 
@@ -300,7 +300,7 @@ pub(crate) fn validate_immutable_intent_policy(
 
 /// Deterministic intent policy used by the live preflight before any
 /// recipient-dependent wallet or Monero RPC call.
-fn validate_intent_policy(
+pub(crate) fn validate_intent_policy(
     config: &Config,
     swap: &LiveSwap,
     evm_timestamp: u64,
@@ -329,10 +329,7 @@ fn validate_intent_policy(
 
     intent.maximum_economic_bid = if config.policy.enable_eth_profitability_check {
         let maximum = maximum_economic_bid(config, swap.eth_principal, wei_per_atomic_xmr)?;
-        ensure!(
-            proposed_bid <= maximum,
-            "bid does not satisfy configured ETH cost and minimum-profit policy"
-        );
+        ensure!(proposed_bid <= maximum, UndersizedIntent::MinimumProfit);
         Some(maximum)
     } else {
         None
@@ -527,10 +524,7 @@ fn maximum_economic_bid(config: &Config, principal: U256, wei_per_atomic_xmr: u1
         .and_then(|value| value.checked_add(estimated_evm_cost_wei))
         .and_then(|value| value.checked_add(fee_cost))
         .context("solver fixed costs overflow")?;
-    ensure!(
-        principal > fixed_costs,
-        "principal does not cover configured fixed costs and profit"
-    );
+    ensure!(principal > fixed_costs, UndersizedIntent::FixedCosts);
     let affordable = (principal - fixed_costs) / wei_per_atomic_xmr;
     let maximum = u64::try_from(affordable)
         .unwrap_or(u64::MAX)
@@ -707,7 +701,10 @@ mod tests {
         validate_intent_policy, validate_minimum_payment_height, validate_settlement_strategy,
         validate_wallet_recipient,
     };
-    use crate::{Config, ethereum::LiveSwap, monero::AddressKind, rpc::WalletAddressValidation};
+    use crate::{
+        Config, ethereum::LiveSwap, monero::AddressKind, pricing::UndersizedIntent,
+        rpc::WalletAddressValidation,
+    };
     use alloy::primitives::{Address, U256};
 
     const MAINNET_STANDARD: &str = "4ADT1BtbxqEWeMKp9GgPr2NeyJXXtNxvoDawpyA4WpzFcGcoHUvXeijE66DNfohE9r1bQYaBiQjEtKE7CtkTdLwiDznFzra";
@@ -998,6 +995,44 @@ mod tests {
             validate_settlement_strategy(&strict_probability, &swap, 7_200, 100, 1),
             "qualification probability",
         );
+    }
+
+    #[test]
+    fn undersize_economics_are_typed_without_changing_exposure_or_competition_failures() {
+        let mut config = config();
+        config.policy.enable_eth_profitability_check = true;
+        let wei_per_atomic = 50_000_u128;
+        let fixed = config.policy.minimum_profit_wei().unwrap()
+            + config.policy.estimated_proof_cost_wei().unwrap()
+            + config.policy.estimated_evm_cost_wei().unwrap()
+            + u128::from(config.monero.fee_reserve_atomic().unwrap()) * wei_per_atomic;
+        let mut swap = live_swap();
+        for (principal, expected) in [
+            (fixed, UndersizedIntent::FixedCosts),
+            (fixed + 99 * wei_per_atomic, UndersizedIntent::MinimumProfit),
+        ] {
+            swap.eth_principal = U256::from(principal);
+            let error = validate_intent_policy(&config, &swap, 999, 100, 100, wei_per_atomic)
+                .err()
+                .unwrap();
+            assert_eq!(error.downcast_ref::<UndersizedIntent>(), Some(&expected));
+        }
+        swap.eth_principal = U256::from(fixed + 100 * wei_per_atomic);
+        validate_intent_policy(&config, &swap, 999, 100, 100, wei_per_atomic).unwrap();
+
+        for proposed in [
+            swap.best_xmr_amount,
+            config.policy.maximum_xmr_atomic().unwrap() + 1,
+        ] {
+            let error =
+                validate_intent_policy(&config, &swap, 999, proposed, u64::MAX, wei_per_atomic)
+                    .err()
+                    .unwrap();
+            assert!(!error.is::<UndersizedIntent>());
+        }
+        config.policy.enable_eth_profitability_check = false;
+        swap.eth_principal = U256::from(1);
+        validate_intent_policy(&config, &swap, 999, 100, 100, wei_per_atomic).unwrap();
     }
 
     #[test]

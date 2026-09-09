@@ -165,7 +165,11 @@ repository's isolated testing-only requester is not part of this production solv
   cannot reserve funds first. Exercise failed/cancelled head and middle candidates, large due
   retries, equal-value ties, and replacement creation blocks. Verify admission priority is released
   before the canonical bid receipt wait and never delays committed recovery or adds a confirmation.
-- Keep an uncommitted candidate failing pricing, economics, and preflight through auction end.
+- Reject an undersized candidate at the fixed XMR subtraction or enabled ETH cost/profit boundary.
+  Verify it releases its worker and priority ticket, is not readmitted after the retry cooldown
+  or a price improvement, and consumes no wallet/prover work. Keep oversize, outbid, oracle, and
+  liquidity failures retryable; a changed creation snapshot must not poison another observation.
+- Keep an uncommitted candidate failing retryable pricing/RPC/preflight checks through auction end.
   Verify each failed attempt releases its worker, discovery stops readmitting the expired intent,
   and a worker observing auction close exits without another `getSwap` call, including after the
   user's `expire()` has deleted the live record.

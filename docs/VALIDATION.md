@@ -1,5 +1,39 @@
 # Local validation record
 
+## Undersize rejection for the remaining auction (2026-09-09 UTC)
+
+Economic undersize no longer receives a five-second/default retry cooldown.
+Typed failures cover a bid which cannot exceed the fixed XMR subtraction and
+the enabled ETH fixed-cost/minimum-profit checks. The runner evaluates these
+against its creation-bound snapshot and healthy quote before wallet/prover work,
+then applies the existing permanent-candidate rejection path. A later price
+improvement does not readmit that candidate. Outbid, oversize, oracle, liquidity,
+and RPC failures remain retryable; durable reservations and commitments retain
+their cleanup/recovery workers. Error text alone cannot mark an intent undersized,
+and an unbound later preflight observation cannot poison its rejection cache.
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets --
+  --test-threads=1`: all 270 core unit and three integration tests passed with
+  only loopback networking enabled; none failed or were ignored.
+- Five new tests cover atomic rounding/subtraction boundaries, exact economic
+  thresholds, optional profitability checks, non-undersize errors, contextual
+  typed classification, and real worker/discovery/priority release. The latter
+  verifies all three undersize reasons stop after one bound swap read without
+  wallet/prover work, remain excluded past the cooldown, and stay excluded after
+  a newly viable market quote. Existing recovery and reorg/cache tests also pass.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 2 --
+  -D warnings`: passed for the core and SP1 adapter. Only the existing upstream
+  `proc-macro-error2` future-compatibility notice remains.
+- Rust/Solidity formatting, `forge lint`, all seven solver-owned Foundry tests,
+  and `git diff --check`: passed.
+
+Suppression uses the existing bounded, creation-hash-bound, process-local cache:
+restart, eviction, or a replacement creation block can cause revalidation. No
+persistent rejection records, new RPC calls, contract/guest/key changes, or
+financial-limit changes were introduced. No live solver, network proof, payment,
+or deployment test was run. SP1 runtime tests were not rerun for this host-only
+policy change; the workspace-wide check above covers every adapter target.
+
 ## Same-block funded-value admission (2026-09-09 UTC)
 
 Each fair discovery pass now sorts by creation block, descending funded ETH

@@ -20,13 +20,13 @@ use serde_json::{Value, json};
 
 use super::{
     PermanentIntentRejection, WorkerExit, available_fresh_swap_slots, discover_intents,
-    rejected_candidate_exit, run_swap,
+    reject_undersize_permanently, rejected_candidate_exit, run_swap,
 };
 use crate::{
     Config, ProcessClients, StateStore,
     admission::{BidAdmissionQueue, IntentAdmission, IntentCandidate},
     ethereum::{ChainjumpContract, Deployment},
-    pricing::PriceOracle,
+    pricing::{PriceOracle, UndersizedIntent},
     proof::{ProofFuture, ProofService},
     rpc::{MoneroDaemon, MoneroWallet},
 };
@@ -75,6 +75,10 @@ impl RpcFixture {
     }
 
     fn with_principals(principals: [U256; 5]) -> Self {
+        Self::with_recipient(principals, Bytes::from(vec![b'0'; 95]))
+    }
+
+    fn with_recipient(principals: [U256; 5], recipient: Bytes) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap())
             .parse()
@@ -127,7 +131,7 @@ impl RpcFixture {
                             format!("0x{}", hex::encode(Address::repeat_byte(0x22).abi_encode())),
                         ],
                         "data": format!("0x{}", hex::encode((
-                            Bytes::from(vec![b'0'; 95]), principals[usize::from(index - 1)],
+                            recipient.clone(), principals[usize::from(index - 1)],
                             1_u64, 101_u64, 1_u128,
                             U256::from(timestamp + 61), U256::from(timestamp + 7_261),
                         ).abi_encode_params())),
@@ -141,11 +145,11 @@ impl RpcFixture {
                         let index = u8::from_str_radix(
                             &request["params"][0]["data"].as_str().unwrap()[10..12], 16,
                         ).unwrap();
-                        // The contract permits a 95-byte but invalid Monero
-                        // address. Rejection must happen before pricing,
-                        // wallet, proof, or signing work is attempted.
+                        // The default recipient is a 95-byte invalid address.
+                        // Valid recipients let economic rejection tests reach
+                        // pricing without permitting wallet or prover calls.
                         let live = (
-                            Address::repeat_byte(0x22), Bytes::from(vec![b'0'; 95]), principals[usize::from(index - 1)],
+                            Address::repeat_byte(0x22), recipient.clone(), principals[usize::from(index - 1)],
                             Address::ZERO, 1_u64, 101_u64, 1_u128,
                             U256::from(timestamp + 61), U256::from(timestamp + 7_261),
                         );
@@ -530,6 +534,169 @@ async fn replacement_tip_never_poisons_original_intents_rejection_cache() {
 }
 
 #[test]
+fn undersize_classification_preserves_context_and_does_not_match_error_text() {
+    let candidate = IntentCandidate {
+        swap_id: [1; 32],
+        creation_block: 100,
+        creation_block_hash: B256::repeat_byte(0xaa),
+        eth_principal: U256::from(1),
+        auction_end_timestamp: 1_061,
+    };
+    for reason in [
+        UndersizedIntent::FixedSubtraction,
+        UndersizedIntent::FixedCosts,
+        UndersizedIntent::MinimumProfit,
+    ] {
+        // A later, unbound preflight snapshot cannot poison this candidate's
+        // cache entry: only the runner's creation-bound classification sticks.
+        assert!(matches!(
+            rejected_candidate_exit(
+                Some(candidate),
+                false,
+                &reason.into(),
+                Duration::from_secs(5),
+                Instant::now(),
+            ),
+            Some(WorkerExit::CandidateDeferred {
+                retry_after: Some(_),
+                ..
+            })
+        ));
+        let error = anyhow::Error::new(reason).context("priced candidate");
+        let error = reject_undersize_permanently(error);
+        assert!(error.is::<PermanentIntentRejection>());
+        assert!(format!("{error:#}").contains(&reason.to_string()));
+        // The same wording from an RPC is not a trusted economic diagnosis.
+        let error = reject_undersize_permanently(anyhow::anyhow!(reason.to_string()));
+        assert!(!error.is::<PermanentIntentRejection>());
+    }
+    for message in [
+        "oracle unavailable",
+        "wallet lacks funds",
+        "bid exceeds exposure cap",
+    ] {
+        let error = reject_undersize_permanently(anyhow::anyhow!(message));
+        assert!(!error.is::<PermanentIntentRejection>());
+    }
+}
+
+#[tokio::test]
+async fn undersize_workers_release_priority_and_stay_rejected_after_the_cooldown() {
+    let recipient = Bytes::from_static(b"4ADT1BtbxqEWeMKp9GgPr2NeyJXXtNxvoDawpyA4WpzFcGcoHUvXeijE66DNfohE9r1bQYaBiQjEtKE7CtkTdLwiDznFzra");
+    for (principal, minimum_profit) in [
+        (3_000_000_000_000_000_u128, None),
+        (100_000_000_000_000_000, Some("1")),
+        (1_000_000_000_000_000_000, Some("0.5")),
+    ] {
+        let rpc = RpcFixture::with_recipient([U256::from(principal); 5], recipient.clone());
+        let (mut config, mut clients) = clients(&rpc.url).await;
+        config.pricing.poll_seconds = 60;
+        if let Some(profit) = minimum_profit {
+            config.policy.enable_eth_profitability_check = true;
+            config.policy.minimum_profit_eth = profit.to_owned();
+            config.policy.estimated_proof_cost_eth = "0.1".to_owned();
+            config.policy.estimated_evm_cost_eth = "0.1".to_owned();
+        }
+        clients.prices = PriceOracle::with_test_quote(&config.pricing, "1", "1");
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+        )
+        .unwrap();
+        let candidate = rpc.candidate(1);
+        let queue = BidAdmissionQueue::default();
+        let rejected = queue.enqueue();
+        let next = queue.enqueue();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_swap(
+                &config,
+                &clients,
+                &state,
+                &NoProofCalls,
+                candidate.swap_id,
+                Some((candidate, rejected)),
+                false,
+            ),
+        )
+        .await
+        .expect("undersize worker retained its slot")
+        .unwrap();
+        assert_eq!(
+            outcome,
+            WorkerExit::CandidateDeferred {
+                candidate,
+                retry_after: None
+            }
+        );
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), next.acquire())
+                .await
+                .unwrap(),
+        );
+        assert!(state.session().unwrap().state.swaps.is_empty());
+        assert_eq!(
+            available_fresh_swap_slots(&state, &HashSet::new(), 4).unwrap(),
+            4
+        );
+        // Every economic rejection occurs at the creation-bound read, before
+        // a second preflight snapshot or any wallet/prover work.
+        assert_eq!(rpc.swap_reads.load(Ordering::Relaxed), 1);
+
+        let mut admission = IntentAdmission::default();
+        admission.selected(candidate);
+        admission.defer(candidate, None);
+        if minimum_profit.is_none() {
+            // The first quote was just below the subtraction threshold. Even
+            // a newly viable quote must not revive this auction's rejection.
+            clients.prices = PriceOracle::with_test_quote(&config.pricing, "1.02", "1");
+            assert!(
+                clients
+                    .prices
+                    .quote()
+                    .await
+                    .unwrap()
+                    .bid_xmr_atomic(&config.pricing, candidate.eth_principal)
+                    .unwrap()
+                    > 1
+            );
+        }
+        let selected = discover_intents(
+            &config,
+            &clients,
+            &state,
+            &HashSet::new(),
+            &mut admission,
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            selected,
+            (2..=5)
+                .map(|index| rpc.candidate(index))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rpc.swap_reads.load(Ordering::Relaxed), 1);
+        let events = clients.ethereum.intent_events(100, 100).await.unwrap();
+        let eligible = admission.eligible_events(
+            events,
+            &HashSet::new(),
+            &HashSet::new(),
+            Instant::now() + Duration::from_secs(config.pricing.poll_seconds * 2),
+        );
+        assert_eq!(
+            eligible
+                .iter()
+                .map(|event| event.swap_id)
+                .collect::<Vec<_>>(),
+            (2..=5).map(|index| [index; 32]).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn reservation_and_committed_work_never_exit_through_candidate_rejection() {
     let candidate = IntentCandidate {
         swap_id: [1; 32],
@@ -543,6 +710,7 @@ fn reservation_and_committed_work_never_exit_through_candidate_rejection() {
         anyhow::Error::new(PermanentIntentRejection(anyhow::anyhow!(
             "invalid recipient"
         ))),
+        reject_undersize_permanently(UndersizedIntent::FixedSubtraction.into()),
     ];
     for error in errors {
         assert!(

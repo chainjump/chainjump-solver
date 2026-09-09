@@ -170,8 +170,13 @@ deadline checks.
 
 Invalid or presently unfillable intents must not hold admission slots until their auctions end.
 Discovery filters running IDs before its limit and rotates eligible candidates across scans.
-An ordinary rejection with no durable record releases its worker; only immutable-term rejection
-is suppressed until expiry, while transient errors receive a slot-free retry cooldown. Rejections
+An ordinary rejection with no durable record releases its worker. Immutable-term rejection and
+economic undersize are suppressed until expiry, while transient errors receive a slot-free retry
+cooldown. Undersize means failing the fixed XMR subtraction or the enabled ETH cost/profit checks
+against a healthy quote and the creation-bound candidate snapshot. This intentionally forgoes
+later price improvements. Classification uses typed errors, never RPC error text; later unbound
+preflight failures cannot permanently reject an earlier observation. Oversize, outbid, oracle,
+liquidity, and RPC failures retain their retry behavior. Rejections
 are bound to the creation block hash, are not persisted, and occupy a separate cache capped at
 4,096 entries. Eviction permits revalidation and never bypasses a bid check. Durable reservations
 and signed work cannot exit through this rejection path and retain their existing recovery rules.

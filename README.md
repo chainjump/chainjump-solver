@@ -464,7 +464,11 @@ that transaction after a win. It then confirms and if needed repropagates the pa
 witness, requests and locally verifies the Groth16 proof, and signs and confirms settlement. A
 failed pre-bid check without a durable reservation releases its worker immediately. Malformed
 recipients and immutable settlement-window mismatches are rejected before pricing and remembered
-until auction expiry. Pricing, liquidity, and RPC failures instead become retryable after
+until auction expiry. Economic undersize is also suppressed for the remaining auction: the healthy
+quote cannot cover the fixed XMR subtraction, or the optional ETH cost/minimum-profit checks fail.
+These pure policy checks use the worker's creation-bound snapshot before wallet/prover work.
+This deliberately ignores later price improvements instead of retrying undersized opportunities.
+Oversize, outbid, unhealthy-price, liquidity, and RPC failures instead become retryable after
 `pricing.poll_seconds`, without retaining a worker or repeatedly displacing other candidates.
 The transient rejection/cooldown cache holds at most 4,096 entries, is bound to each creation block
 hash, and prunes expired entries. Cache pressure evicts the oldest creation for later revalidation;

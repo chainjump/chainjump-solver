@@ -8,6 +8,7 @@ pub mod clients;
 #[doc(hidden)]
 pub mod operation;
 
+mod admission;
 pub mod config;
 pub mod ethereum;
 pub mod logging;

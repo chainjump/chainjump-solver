@@ -168,6 +168,15 @@ resolution, payment, witness construction, proof submission/recovery, and settle
 even during a total pricing outage, subject to the independent live award, height, and pre-payment
 deadline checks.
 
+Invalid or presently unfillable intents must not hold admission slots until their auctions end.
+Discovery filters running IDs before its limit and rotates eligible candidates across scans.
+An ordinary rejection with no durable record releases its worker; only immutable-term rejection
+is suppressed until expiry, while transient errors receive a slot-free retry cooldown. Rejections
+are bound to the creation block hash, are not persisted, and occupy a separate cache capped at
+4,096 entries. Eviction permits revalidation and never bypasses a bid check. Durable reservations
+and signed work cannot exit through this rejection path and retain their existing recovery rules.
+This prevents rejected-intent worker starvation; it is not an unlimited-load or free-RPC guarantee.
+
 Any error after `bid_broadcast` sets a durable recovery hold. The hold disables new bids globally,
 does not stop committed workers, and clears automatically when recovery makes progress. Restart
 adds a hold only for a phase interrupted inside an ambiguous prover-submission or EVM operation;

@@ -154,9 +154,16 @@ repository's isolated testing-only requester is not part of this production solv
   payment using another output and verify maintenance failure or insufficient source size does not
   halt fresh bids. Confirm the target neither changes `maximum_xmr` nor claims an underfunded wallet
   can fill every concurrent slot.
-- Keep an uncommitted candidate failing pricing, economics, and preflight through auction end, call
-  `expire()`, and verify its transient worker exits without another `getSwap` call and immediately
-  releases capacity for a later intent.
+- Fill discovery with invalid recipients and unfillable amounts before a valid intent. Verify
+  running IDs are excluded before the candidate limit, rejected workers release their slots,
+  already-due retries rotate behind other candidates, and the valid intent is considered before
+  auction end. Verify temporary price/RPC/liquidity failures remain retryable, immutable rejections
+  are scoped to the creation hash, cache expiry/eviction/restart permit revalidation, and no durable
+  reservation or signed commitment loses its recovery worker.
+- Keep an uncommitted candidate failing pricing, economics, and preflight through auction end.
+  Verify each failed attempt releases its worker, discovery stops readmitting the expired intent,
+  and a worker observing auction close exits without another `getSwap` call, including after the
+  user's `expire()` has deleted the live record.
 - Rehearse two 4 XMR candidates against one mature 10 XMR output. Verify the first exact unrelayed
   transaction is journaled and its key image frozen before its bid, then the second transfer fails
   before signing a bid even though aggregate value appears sufficient. Hard-kill before journaling,

@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy::primitives::B256;
 use anyhow::{Context, Result, ensure};
 use tokio::{
     task::JoinSet,
@@ -16,12 +15,14 @@ use tracing::Instrument as _;
 
 use crate::{
     Config, ETHEREUM_BLOCK_SECONDS,
+    admission::{IntentAdmission, IntentCandidate},
     artifacts::ArtifactPaths,
     clients::ProcessClients,
     config::format_xmr,
     ethereum::{ChainjumpContract, SignedTransaction, SwapTerminalEvent, SwapTerminalOutcome},
     monero::QualifyingWorkPending,
     operation::acquire_ethereum_operation,
+    preflight::validate_immutable_intent_policy,
     proof::ProofService,
     rebalance::maintain_output_inventory,
     state::{
@@ -40,12 +41,17 @@ use crate::{
 const MAXIMUM_INTENT_SCAN_BLOCKS: u64 = 2_000;
 const MINIMUM_INITIAL_INTENT_LOOKBACK_BLOCKS: u64 = 64;
 
-#[derive(Clone, Copy)]
-struct IntentCandidate {
-    swap_id: [u8; 32],
-    creation_block: u64,
-    creation_block_hash: B256,
-    auction_end_timestamp: u64,
+#[derive(Debug, thiserror::Error)]
+#[error("intent cannot satisfy fixed solver policy: {0}")]
+struct PermanentIntentRejection(#[source] anyhow::Error);
+
+#[derive(Debug, Eq, PartialEq)]
+enum WorkerExit {
+    Complete,
+    CandidateDeferred {
+        candidate: IntentCandidate,
+        retry_after: Option<Instant>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +114,7 @@ async fn run_inner(
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
+    let mut intent_admission = IntentAdmission::default();
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let poll = Duration::from_secs(config.pricing.poll_seconds);
     let mut output_maintenance_tick =
@@ -206,7 +213,16 @@ async fn run_inner(
         let available =
             available_fresh_swap_slots(&state, &running, config.policy.maximum_concurrent_swaps)?;
         if available != 0 {
-            match discover_intents(config, &clients, &state, available).await {
+            match discover_intents(
+                config,
+                &clients,
+                &state,
+                &running,
+                &mut intent_admission,
+                available,
+            )
+            .await
+            {
                 Ok(candidates) => {
                     tracing::debug!(
                         event = "intent_discovery_completed",
@@ -280,9 +296,12 @@ async fn run_inner(
             completed = workers.join_next_with_id(), if !workers.is_empty() => {
                 if let Some(completed) = completed {
                     match completed {
-                        Ok((task_id, (swap_id, Ok(())))) => {
+                        Ok((task_id, (swap_id, Ok(outcome)))) => {
                             task_swaps.remove(&task_id);
                             running.remove(&swap_id);
+                            if let WorkerExit::CandidateDeferred { candidate, retry_after } = outcome {
+                                intent_admission.defer(candidate, retry_after);
+                            }
                             tracing::info!(
                                 event = "swap_worker_completed",
                                 swap_id = %format_swap_id(swap_id),
@@ -374,8 +393,13 @@ async fn discover_intents(
     config: &Config,
     clients: &ProcessClients,
     state: &StateStore,
+    running: &HashSet<[u8; 32]>,
+    admission: &mut IntentAdmission,
     maximum: usize,
 ) -> Result<Vec<IntentCandidate>> {
+    if maximum == 0 {
+        return Ok(Vec::new());
+    }
     let started = Instant::now();
     tracing::debug!(
         event = "intent_discovery_started",
@@ -396,8 +420,14 @@ async fn discover_intents(
     }
     let known = {
         let store = open_state(state)?;
-        store.state.swaps.keys().cloned().collect::<HashSet<_>>()
+        store
+            .state
+            .swaps
+            .keys()
+            .map(|key| parse_state_swap_id(key))
+            .collect::<Result<HashSet<_>>>()?
     };
+    admission.prune(clock.timestamp);
     let deployment = &clients.deployment;
     let (from, to) =
         intent_scan_range(config, clock.number, u64::from(deployment.auction_seconds))?;
@@ -418,9 +448,9 @@ async fn discover_intents(
     let mut creation_blocks = HashMap::new();
     let mut candidates = Vec::new();
     let mut selected_ids = HashSet::new();
-    for event in events {
+    for event in admission.eligible_events(events, &known, running, started) {
         let key = format_swap_id(event.swap_id);
-        if known.contains(&key) || !selected_ids.insert(key.clone()) {
+        if !selected_ids.insert(event.swap_id) {
             continue;
         }
         let creation = match creation_blocks.get(&event.block_number).cloned() {
@@ -450,15 +480,20 @@ async fn discover_intents(
             );
             continue;
         }
-        candidates.push(IntentCandidate {
+        let candidate = IntentCandidate {
             swap_id: event.swap_id,
             creation_block: event.block_number,
             creation_block_hash: event.block_hash,
             auction_end_timestamp: auction_end,
-        });
+        };
+        candidates.push(candidate);
         if candidates.len() == maximum {
             break;
         }
+    }
+    // Do not advance the cursor or consume deferrals on a failed scan.
+    for candidate in &candidates {
+        admission.selected(*candidate);
     }
     Ok(candidates)
 }
@@ -495,7 +530,7 @@ async fn run_swap(
     swap_id: [u8; 32],
     candidate: Option<IntentCandidate>,
     deployment_test_hold_after_bid: bool,
-) -> Result<()> {
+) -> Result<WorkerExit> {
     let retry_delay = Duration::from_secs(config.pricing.poll_seconds);
     let mut last_phase = None;
     let mut last_error = None;
@@ -629,8 +664,23 @@ async fn run_swap(
                         }
                     }
                 } else {
-                    return Ok(());
+                    return Ok(WorkerExit::Complete);
                 }
+            }
+            if let Some(outcome) = rejected_candidate_exit(
+                candidate,
+                status(state, swap_id)?.known,
+                &error,
+                retry_delay,
+                Instant::now(),
+            ) {
+                tracing::info!(
+                    event = "intent_candidate_deferred",
+                    permanent = error.downcast_ref::<PermanentIntentRejection>().is_some(),
+                    error = crate::logging::render_error(&error),
+                    "released rejected transient candidate without retaining a worker slot"
+                );
+                return Ok(outcome);
             }
             if error.downcast_ref::<AuctionPending>().is_some() {
                 tracing::debug!(
@@ -722,11 +772,34 @@ async fn run_swap(
                 "swap action completed"
             );
             if exit_on_success {
-                return Ok(());
+                return Ok(WorkerExit::Complete);
             }
             set_recovery_required(state, swap_id, false)?;
         }
     }
+}
+
+fn rejected_candidate_exit(
+    candidate: Option<IntentCandidate>,
+    known: bool,
+    error: &anyhow::Error,
+    retry_delay: Duration,
+    now: Instant,
+) -> Option<WorkerExit> {
+    // A reservation, signed bid, or any other durable record must retain its
+    // worker and existing recovery/cleanup rules. Never hide a storage error
+    // by mistaking unreadable state for absence.
+    if known {
+        return None;
+    }
+    candidate.map(|candidate| WorkerExit::CandidateDeferred {
+        candidate,
+        retry_after: if error.downcast_ref::<PermanentIntentRejection>().is_some() {
+            None
+        } else {
+            Some(now + retry_delay)
+        },
+    })
 }
 
 async fn determine_and_place_bid(
@@ -759,11 +832,22 @@ async fn determine_and_place_bid(
     );
     let live = snapshot.live;
     ensure!(
+        snapshot.clock.number >= candidate.creation_block
+            && (snapshot.clock.number != candidate.creation_block
+                || snapshot.clock.hash == candidate.creation_block_hash),
+        "intent creation tip changed before admission"
+    );
+    ensure!(
         u64::try_from(live.auction_end_timestamp)
             .context("auction timestamp does not fit host clock")?
             == candidate.auction_end_timestamp,
         "live auction end differs from canonical discovery metadata"
     );
+    // A rejection is cached only for this creation hash. At its own height
+    // the snapshot must match it; above that height the creation is stable
+    // under the supported one-block reorganization model. A replacement
+    // creation hash is always reconsidered by discovery.
+    validate_immutable_intent_policy(config, &live).map_err(PermanentIntentRejection)?;
     ensure_bid_admission_open(state)?;
     let quote = clients.prices.quote().await?;
     ensure_bid_admission_open(state)?;
@@ -1568,6 +1652,9 @@ fn parse_state_swap_id(value: &str) -> Result<[u8; 32]> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("state swap ID is not 32 bytes"))
 }
+
+#[cfg(test)]
+mod admission_tests;
 
 #[cfg(test)]
 mod tests {

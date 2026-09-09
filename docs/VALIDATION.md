@@ -1,5 +1,51 @@
 # Local validation record
 
+## Rejected-intent admission starvation (2026-09-09 UTC)
+
+Discovery previously applied its available-slot limit without excluding running
+transient IDs, so duplicate candidates could hide later intents despite idle
+slots. Failed pricing/preflight attempts also retained their workers until
+auction close. Discovery now filters running IDs before the limit and rotates
+eligible candidates. Rejected candidates with no durable state release their
+workers normally; they do not trigger the process-fatal worker error path.
+
+Immutable malformed terms and fixed settlement-window policy failures are
+checked before pricing and suppressed until auction expiry. Mutable pricing,
+liquidity, best-bid, and RPC failures remain retryable after the configured
+poll interval, without holding slots. The transient cache is limited to 4,096
+entries, bound to creation hashes, and discarded on restart. Cache eviction
+permits revalidation. A changed creation-tip snapshot cannot poison an earlier
+observation's permanent rejection. Durable reservations and signed work retain
+their existing cleanup/recovery rules.
+
+- `cargo test --release --locked --offline --workspace --all-targets -j 1 --
+  --test-threads=1`: all 302 tests passed (252 core unit, three core integration,
+  41 SP1 adapter, and six adapter binary/integration tests), with no ignored
+  tests. The entire run used a network namespace with only loopback enabled.
+- All 252 core unit tests passed in a network namespace with only loopback
+  enabled, including 15 new admission/policy regressions. The targeted
+  `cargo test --locked --offline -p chainjump-solver --lib admission --
+  --test-threads=1` run separately passed all 13 matching tests in the same
+  network isolation.
+- Loopback Ethereum fixtures exercise the actual discovery and candidate-worker
+  paths: two running IDs leave two slots for later candidates; four malformed
+  workers release every slot and discovery reaches the next intent; RPC
+  failures defer for retry; and a replacement creation tip is not permanently
+  rejected. Other regressions cover due-retry rotation, immutable versus
+  mutable policy checks, cache expiry/hash invalidation/eviction/restart, and
+  preservation of workers that own durable state.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 1 --
+  -D warnings`: passed. Only the existing upstream `proc-macro-error2`
+  future-compatibility notice remains.
+- Rust/Solidity formatting, `forge lint`, all seven solver-owned Foundry tests,
+  and `git diff --check`: passed.
+
+This is a solver-host-only change. No dependency, durable state format, contract,
+guest ELF, or program-key artifact changed, and the successful bidding path adds
+no RPC calls. No live solver run, paid proof, transaction, or deployment test was
+performed. Existing live evidence retains its original source attestations; it
+does not demonstrate a live run of this fix.
+
 ## Pregenerated public SP1 program key (2026-09-08 UTC)
 
 The production binaries embed a 1,138-byte public program-key artifact with

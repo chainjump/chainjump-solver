@@ -447,15 +447,25 @@ resumable task for each. Existing commitments still run if the operator later lo
 Committed swaps are scheduled before transient auction candidates and then by earliest settlement
 deadline. When admission is full, additional uncommitted intents are skipped before persistence or
 bidding; this intentionally sacrifices opportunity instead of allowing an RPC burst to exhaust the
-host. Each transient worker carries the canonical auction-end timestamp derived during discovery. On
-every retry, one freshly selected exact-block operation checks that timestamp before issuing
-`getSwap`; it exits and releases its slot at auction end even if the user's `expire()` call has
-already deleted the live contract record. A worker obtains
-current fiat prices, calculates the bid, performs preflight, constructs and reserves the exact
+host. Discovery excludes both durable records and already-running transient candidates before
+applying the available-slot limit. It rotates through the remaining logs rather than always giving
+the first few intents priority. Each transient worker carries the canonical auction-end timestamp
+derived during discovery. On every attempt, one freshly selected exact-block operation checks that
+timestamp before issuing `getSwap`; it exits and releases its slot at auction end even if the user's
+`expire()` call has already deleted the live contract record. A worker obtains current fiat prices,
+calculates the bid, performs preflight, constructs and reserves the exact
 unrelayed XMR transaction, signs and confirms the bid, waits for the canonical award, and relays only
 that transaction after a win. It then confirms and if needed repropagates the payment, builds the
 witness, requests and locally verifies the Groth16 proof, and signs and confirms settlement. A
-failed pre-bid check leaves no record; a lost or reverted bid thaws its never-relayed inputs.
+failed pre-bid check without a durable reservation releases its worker immediately. Malformed
+recipients and immutable settlement-window mismatches are rejected before pricing and remembered
+until auction expiry. Pricing, liquidity, and RPC failures instead become retryable after
+`pricing.poll_seconds`, without retaining a worker or repeatedly displacing other candidates.
+The transient rejection/cooldown cache holds at most 4,096 entries, is bound to each creation block
+hash, and prunes expired entries. Cache pressure evicts the oldest creation for later revalidation;
+rotation still applies. Restart discards this cache and rescans normally, without changing durable
+state. An uncommitted reservation retains its cleanup worker until safe release; a lost or reverted
+bid thaws its never-relayed inputs.
 
 The runner constructs one process-owned client set at startup, including one client for each
 configured endpoint; the SP1 clients are initialized once on first use. Each individual client
@@ -516,9 +526,10 @@ durable transition that marks the swap `expired`. Multiple wins remain active an
 for payment inclusion, qualifying PoW, or proofs while only short wallet, prover-submission, and EVM
 nonce boundaries serialize.
 
-Before committing a bid, failed pricing or preflight exits without changing state. Once a bid has
-been durably committed, pricing is no longer consulted: the process remains active and retries
-provider, daemon, wallet, and prover failures behind the same safety checks. Every irreversible
+Before committing a bid, failed pricing or preflight releases the transient worker when there is
+no durable reservation to clean up. Such rejection is a normal outcome, not a process-fatal worker
+error. Once a bid has been durably committed, pricing is no longer consulted: the process remains
+active and retries provider, daemon, wallet, and prover failures behind the same safety checks. Every irreversible
 boundary is durable, so after a host or process restart, run the same command; it discovers new
 intents and resumes every recorded nonterminal swap from its durable phase.
 

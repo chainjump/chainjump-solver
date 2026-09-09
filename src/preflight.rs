@@ -258,7 +258,7 @@ pub(crate) async fn preflight_with_quote(
     })
 }
 
-struct ValidatedIntent {
+pub(crate) struct ValidatedIntent {
     recipient_address: String,
     local_address_kind: AddressKind,
     auction_end: u64,
@@ -267,15 +267,12 @@ struct ValidatedIntent {
     maximum_economic_bid: Option<u64>,
 }
 
-/// Deterministic intent policy used by the live preflight before any
-/// recipient-dependent wallet or Monero RPC call.
-fn validate_intent_policy(
+/// Only terms which cannot improve during this auction. The runner uses this
+/// before pricing so malformed recipients and fixed policy mismatches can be
+/// rejected without occupying admission workers until auction close.
+pub(crate) fn validate_immutable_intent_policy(
     config: &Config,
     swap: &LiveSwap,
-    evm_timestamp: u64,
-    proposed_bid: u64,
-    maximum_fiat_bid: u64,
-    wei_per_atomic_xmr: u128,
 ) -> Result<ValidatedIntent> {
     validate_live_terms(swap)?;
     let auction_end = u256_to_u64(swap.auction_end_timestamp, "auction timestamp")?;
@@ -288,7 +285,35 @@ fn validate_intent_policy(
         "intent settlement window is below the configured minimum of {} seconds",
         config.policy.minimum_settlement_window_seconds
     );
-    ensure!(evm_timestamp < auction_end, "auction is closed");
+    let recipient_address = std::str::from_utf8(&swap.recipient_address)
+        .context("recipient address is not ASCII/UTF-8")?;
+    let local_address_kind = validate_mainnet_address(recipient_address)?;
+    Ok(ValidatedIntent {
+        recipient_address: recipient_address.to_owned(),
+        local_address_kind,
+        auction_end,
+        deadline,
+        settlement_window,
+        maximum_economic_bid: None,
+    })
+}
+
+/// Deterministic intent policy used by the live preflight before any
+/// recipient-dependent wallet or Monero RPC call.
+fn validate_intent_policy(
+    config: &Config,
+    swap: &LiveSwap,
+    evm_timestamp: u64,
+    proposed_bid: u64,
+    maximum_fiat_bid: u64,
+    wei_per_atomic_xmr: u128,
+) -> Result<ValidatedIntent> {
+    let mut intent = validate_immutable_intent_policy(config, swap)?;
+    ensure!(evm_timestamp < intent.auction_end, "auction is closed");
+    ensure!(
+        swap.best_xmr_amount != u64::MAX,
+        "no strictly higher uint64 bid is possible"
+    );
     ensure!(
         proposed_bid > swap.best_xmr_amount,
         "bid does not strictly improve the quote"
@@ -302,10 +327,7 @@ fn validate_intent_policy(
         "bid exceeds the current fiat-derived amount"
     );
 
-    let recipient_address = std::str::from_utf8(&swap.recipient_address)
-        .context("recipient address is not ASCII/UTF-8")?;
-    let local_address_kind = validate_mainnet_address(recipient_address)?;
-    let maximum_economic_bid = if config.policy.enable_eth_profitability_check {
+    intent.maximum_economic_bid = if config.policy.enable_eth_profitability_check {
         let maximum = maximum_economic_bid(config, swap.eth_principal, wei_per_atomic_xmr)?;
         ensure!(
             proposed_bid <= maximum,
@@ -316,14 +338,7 @@ fn validate_intent_policy(
         None
     };
 
-    Ok(ValidatedIntent {
-        recipient_address: recipient_address.to_owned(),
-        local_address_kind,
-        auction_end,
-        deadline,
-        settlement_window,
-        maximum_economic_bid,
-    })
+    Ok(intent)
 }
 
 fn validate_wallet_recipient(
@@ -360,10 +375,6 @@ fn validate_live_terms(swap: &LiveSwap) -> Result<()> {
         "recipient address has the wrong length"
     );
     ensure!(!swap.eth_principal.is_zero(), "swap principal is zero");
-    ensure!(
-        swap.best_xmr_amount != u64::MAX,
-        "no strictly higher uint64 bid is possible"
-    );
     ensure!(
         swap.min_payment_height != 0,
         "minimum payment height is zero"
@@ -692,8 +703,9 @@ fn u256_to_u64(value: U256, description: &str) -> Result<u64> {
 mod tests {
     use super::{
         ensure_recipient_differs_from_wallet_primary, ensure_remote_tip_skew, maximum_economic_bid,
-        parse_wide_difficulty, qualification_timing, validate_intent_policy,
-        validate_minimum_payment_height, validate_settlement_strategy, validate_wallet_recipient,
+        parse_wide_difficulty, qualification_timing, validate_immutable_intent_policy,
+        validate_intent_policy, validate_minimum_payment_height, validate_settlement_strategy,
+        validate_wallet_recipient,
     };
     use crate::{Config, ethereum::LiveSwap, monero::AddressKind, rpc::WalletAddressValidation};
     use alloy::primitives::{Address, U256};
@@ -733,6 +745,41 @@ mod tests {
         assert!(
             error.contains(expected),
             "expected error containing {expected:?}, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn immutable_rejection_does_not_depend_on_current_bid_price_or_chain_time() {
+        let config = config();
+        let mut swap = live_swap();
+        swap.best_xmr_amount = u64::MAX;
+        // A bid in a replaceable tip may disappear. Never cache it as an
+        // immutable rejection of the underlying intent.
+        validate_immutable_intent_policy(&config, &swap).unwrap();
+        assert_error(
+            validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000),
+            "no strictly higher uint64 bid is possible",
+        );
+        swap.best_xmr_amount = 99;
+        validate_immutable_intent_policy(&config, &swap).unwrap();
+        validate_intent_policy(&config, &swap, 999, 100, u64::MAX, 50_000).unwrap();
+    }
+
+    #[test]
+    fn malformed_recipient_and_fixed_window_are_rejected_before_pricing() {
+        let config = config();
+        let mut swap = live_swap();
+        swap.recipient_address = vec![b'0'; 95];
+        assert_error(
+            validate_immutable_intent_policy(&config, &swap),
+            "invalid Monero Base58 character",
+        );
+        let mut swap = live_swap();
+        swap.deadline_timestamp = swap.auction_end_timestamp
+            + U256::from(config.policy.minimum_settlement_window_seconds - 1);
+        assert_error(
+            validate_immutable_intent_policy(&config, &swap),
+            "intent settlement window is below",
         );
     }
 

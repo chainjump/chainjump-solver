@@ -1,0 +1,391 @@
+//! Offline regressions through real discovery and candidate-worker code.
+
+use std::{
+    collections::HashSet,
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use alloy::{
+    primitives::{Address, B256, Bytes, U256, keccak256},
+    sol_types::SolValue as _,
+};
+use serde_json::{Value, json};
+
+use super::{
+    PermanentIntentRejection, WorkerExit, available_fresh_swap_slots, discover_intents,
+    rejected_candidate_exit, run_swap,
+};
+use crate::{
+    Config, ProcessClients, StateStore,
+    admission::{IntentAdmission, IntentCandidate},
+    ethereum::{ChainjumpContract, Deployment},
+    pricing::PriceOracle,
+    proof::{ProofFuture, ProofService},
+    rpc::{MoneroDaemon, MoneroWallet},
+};
+
+struct NoProofCalls;
+
+impl ProofService for NoProofCalls {
+    fn ensure_prebid_ready<'a>(&'a self, _: &'a Config) -> ProofFuture<'a, u128> {
+        panic!("rejected candidate reached the prover")
+    }
+    fn requester_balance<'a>(&'a self, _: &'a Config) -> ProofFuture<'a, u128> {
+        panic!("rejected candidate reached the prover")
+    }
+    fn advance_proof<'a>(
+        &'a self,
+        _: &'a Config,
+        _: &'a ProcessClients,
+        _: &'a StateStore,
+        _: [u8; 32],
+    ) -> ProofFuture<'a, B256> {
+        panic!("rejected candidate reached the prover")
+    }
+    fn resolve_terminal_submission<'a>(
+        &'a self,
+        _: &'a Config,
+        _: &'a ProcessClients,
+        _: &'a StateStore,
+        _: [u8; 32],
+    ) -> ProofFuture<'a, bool> {
+        panic!("rejected candidate reached the prover")
+    }
+}
+
+struct RpcFixture {
+    url: url::Url,
+    timestamp: u64,
+    stop: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl RpcFixture {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut stream = connection.unwrap();
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let hash = format!("{:#x}", B256::repeat_byte(0xaa));
+                let result = match request["method"].as_str().unwrap() {
+                    "eth_chainId" => json!("0x1"),
+                    "eth_getCode" => json!("0x6000"),
+                    "eth_getBlockByNumber" => json!({
+                        "number": "0x64", "hash": hash,
+                        "timestamp": format!("0x{timestamp:x}"), "baseFeePerGas": "0x1",
+                    }),
+                    "eth_getLogs" => json!((1..=5).map(|index| json!({
+                        "address": format!("{:#x}", Address::repeat_byte(0x11)),
+                        "topics": [
+                            format!("{:#x}", keccak256(b"IntentCreated(bytes32,address,bytes,uint256,uint64,uint64,uint128,uint256,uint256)")),
+                            format!("{:#x}", B256::repeat_byte(index)),
+                            format!("{:#x}", B256::ZERO),
+                        ],
+                        "data": "0x01", "blockNumber": "0x64", "blockHash": hash,
+                        "transactionHash": format!("{:#x}", B256::repeat_byte(index)),
+                        "transactionIndex": format!("0x{index:x}"), "logIndex": format!("0x{index:x}"),
+                    })).collect::<Vec<_>>()),
+                    "eth_call" => {
+                        assert_eq!(request["params"][1], json!({"blockHash": hash, "requireCanonical": true}));
+                        // The contract permits a 95-byte but invalid Monero
+                        // address. Rejection must happen before pricing,
+                        // wallet, proof, or signing work is attempted.
+                        let live = (
+                            Address::repeat_byte(0x22), Bytes::from(vec![b'0'; 95]), U256::from(1),
+                            Address::ZERO, 0_u64, 101_u64, 1_u128,
+                            U256::from(timestamp + 61), U256::from(timestamp + 7_261),
+                        );
+                        json!(format!("0x{}", hex::encode((live,).abi_encode_params())))
+                    }
+                    method => panic!("unexpected RPC method for rejected intent: {method}"),
+                };
+                let response =
+                    json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+            }
+        });
+        Self {
+            url,
+            timestamp,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    fn candidate(&self, index: u8) -> IntentCandidate {
+        IntentCandidate {
+            swap_id: [index; 32],
+            creation_block: 100,
+            creation_block_hash: B256::repeat_byte(0xaa),
+            auction_end_timestamp: self.timestamp + 61,
+        }
+    }
+}
+
+impl Drop for RpcFixture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", self.url.port().unwrap()));
+        let result = self.server.take().unwrap().join();
+        if !thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+async fn clients(url: &url::Url) -> (Config, ProcessClients) {
+    let mut config: Config = toml::from_str(include_str!("../../config/example.toml")).unwrap();
+    config.ethereum.rpc_url = url.clone();
+    config.ethereum.secondary_rpc_urls = vec![url.clone()];
+    config.ethereum.submission_rpc_urls = vec![url.clone(), url.clone()];
+    config.ethereum.contract_code_keccak = format!("{:#x}", keccak256([0x60, 0x00]));
+    config.ethereum.deployment_block = 1;
+    let clients = ProcessClients {
+        ethereum: ChainjumpContract::connect(&config.ethereum, false)
+            .await
+            .unwrap(),
+        deployment: Deployment {
+            verifier: Address::repeat_byte(0x33),
+            program_vkey: B256::repeat_byte(0x44),
+            bond_bps: 500,
+            auction_seconds: 61,
+            minimum_settlement_window_seconds: 7_200,
+            maximum_settlement_window_seconds: 7_200,
+            verifier_selector: crate::SP1_GROTH16_SELECTOR,
+            minimum_gas_before_refund: U256::from(100_000),
+        },
+        monero: MoneroDaemon::new(url.clone()).unwrap(),
+        monero_relays: vec![MoneroDaemon::new(url.clone()).unwrap()],
+        wallet: MoneroWallet::new(url.clone(), None).unwrap(),
+        prices: PriceOracle::new(&config.pricing).unwrap(),
+    };
+    (config, clients)
+}
+
+#[tokio::test]
+async fn discovery_fills_two_idle_slots_instead_of_returning_two_running_duplicates() {
+    let rpc = RpcFixture::new();
+    let (config, clients) = clients(&rpc.url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let running = HashSet::from([[1; 32], [2; 32]]);
+    let available = available_fresh_swap_slots(&state, &running, 4).unwrap();
+    assert_eq!(available, 2);
+    let selected = discover_intents(
+        &config,
+        &clients,
+        &state,
+        &running,
+        &mut IntentAdmission::default(),
+        available,
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected, vec![rpc.candidate(3), rpc.candidate(4)]);
+}
+
+#[tokio::test]
+async fn permanently_invalid_workers_release_all_slots_and_discovery_reaches_the_next_intent() {
+    let rpc = RpcFixture::new();
+    let (config, clients) = clients(&rpc.url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let mut admission = IntentAdmission::default();
+    let mut running = (1..=4).map(|index| [index; 32]).collect::<HashSet<_>>();
+    assert_eq!(available_fresh_swap_slots(&state, &running, 4).unwrap(), 0);
+    for index in 1..=4 {
+        let candidate = rpc.candidate(index);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_swap(
+                &config,
+                &clients,
+                &state,
+                &NoProofCalls,
+                candidate.swap_id,
+                Some(candidate),
+                false,
+            ),
+        )
+        .await
+        .expect("a rejected worker retained its slot")
+        .unwrap();
+        assert_eq!(
+            outcome,
+            WorkerExit::CandidateDeferred {
+                candidate,
+                retry_after: None
+            }
+        );
+        running.remove(&candidate.swap_id);
+        admission.defer(candidate, None);
+    }
+    assert_eq!(available_fresh_swap_slots(&state, &running, 4).unwrap(), 4);
+    assert!(state.session().unwrap().state.swaps.is_empty());
+    let selected = discover_intents(&config, &clients, &state, &running, &mut admission, 4)
+        .await
+        .unwrap();
+    assert_eq!(selected, vec![rpc.candidate(5)]);
+}
+
+#[tokio::test]
+async fn rpc_failure_releases_a_worker_as_retryable_not_permanently_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    drop(listener);
+    let (config, clients) = clients(&url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let candidate = IntentCandidate {
+        swap_id: [1; 32],
+        creation_block: 100,
+        creation_block_hash: B256::repeat_byte(0xaa),
+        auction_end_timestamp: u64::MAX,
+    };
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_swap(
+            &config,
+            &clients,
+            &state,
+            &NoProofCalls,
+            candidate.swap_id,
+            Some(candidate),
+            false,
+        ),
+    )
+    .await
+    .expect("an RPC failure retained the worker")
+    .unwrap();
+    let WorkerExit::CandidateDeferred {
+        retry_after: Some(retry_after),
+        ..
+    } = outcome
+    else {
+        panic!("RPC failure was not deferred for retry")
+    };
+    assert!(retry_after >= start + Duration::from_secs(config.pricing.poll_seconds));
+    assert!(state.session().unwrap().state.swaps.is_empty());
+}
+
+#[tokio::test]
+async fn replacement_tip_never_poisons_original_intents_rejection_cache() {
+    let rpc = RpcFixture::new();
+    let (config, clients) = clients(&rpc.url).await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateStore::open(
+        &directory.path().join("state.json"),
+        &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+    )
+    .unwrap();
+    let candidate = IntentCandidate {
+        creation_block_hash: B256::repeat_byte(0xbb),
+        ..rpc.candidate(1)
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_swap(
+            &config,
+            &clients,
+            &state,
+            &NoProofCalls,
+            candidate.swap_id,
+            Some(candidate),
+            false,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        WorkerExit::CandidateDeferred {
+            retry_after: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn reservation_and_committed_work_never_exit_through_candidate_rejection() {
+    let candidate = IntentCandidate {
+        swap_id: [1; 32],
+        creation_block: 100,
+        creation_block_hash: B256::repeat_byte(0xaa),
+        auction_end_timestamp: 1_061,
+    };
+    let errors = [
+        anyhow::anyhow!("temporary pricing or liquidity failure"),
+        anyhow::Error::new(PermanentIntentRejection(anyhow::anyhow!(
+            "invalid recipient"
+        ))),
+    ];
+    for error in errors {
+        assert!(
+            rejected_candidate_exit(
+                Some(candidate),
+                true,
+                &error,
+                Duration::from_secs(5),
+                Instant::now()
+            )
+            .is_none()
+        );
+        assert!(
+            rejected_candidate_exit(None, false, &error, Duration::from_secs(5), Instant::now())
+                .is_none()
+        );
+    }
+}

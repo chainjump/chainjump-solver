@@ -1169,9 +1169,11 @@ async fn consume_terminal_evm_nonce(
         transaction.nonce = transaction.nonce,
         "terminal swap has an unconsumed EVM transaction; finalizing nonce before releasing recovery"
     );
-    contract.broadcast(&transaction).await?;
+    let broadcast_result = contract.broadcast(&transaction).await;
     drop(irreversible);
-    contract.wait_confirmed(transaction.hash).await?;
+    contract
+        .wait_confirmed_after_broadcast(transaction.hash, broadcast_result)
+        .await?;
     let mut store = open_state(state)?;
     let current = store.state.record_mut(&format_swap_id(swap_id))?;
     if settlement {
@@ -1704,6 +1706,8 @@ mod admission_tests;
 
 #[cfg(test)]
 mod tests {
+    mod evm_recovery;
+
     use std::{collections::HashSet, fs, path::PathBuf};
 
     use alloy::{

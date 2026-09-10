@@ -586,8 +586,8 @@ async fn place_bid_inner(
         transaction.nonce = transaction.nonce,
         "broadcasting exact durable bid transaction"
     );
-    contract.broadcast(&transaction).await?;
-    {
+    let broadcast_result = contract.broadcast(&transaction).await;
+    if broadcast_result.is_ok() {
         let mut store = open_state(state)?;
         let record = store.state.record_mut(&key)?;
         ensure!(
@@ -608,7 +608,9 @@ async fn place_bid_inner(
     }
     drop(irreversible);
     drop(admission);
-    let receipt = contract.wait_confirmed(transaction.hash).await?;
+    let receipt = contract
+        .wait_confirmed_after_broadcast(transaction.hash, broadcast_result)
+        .await?;
     if !already_confirmed {
         let mut store = open_state(state)?;
         if store.state.record(&key)?.expect("bid record").phase < PaymentPhase::BidConfirmed {
@@ -2442,9 +2444,11 @@ pub async fn settle(
         );
         transaction
     };
-    contract.broadcast(&transaction).await?;
+    let broadcast_result = contract.broadcast(&transaction).await;
     drop(irreversible);
-    let receipt = contract.wait_confirmed(transaction.hash).await?;
+    let receipt = contract
+        .wait_confirmed_after_broadcast(transaction.hash, broadcast_result)
+        .await?;
     let txid_used = receipt.succeeded
         && contract
             .transaction_used_at(txid, receipt.block_hash)

@@ -249,6 +249,14 @@ repository's isolated testing-only requester is not part of this production solv
   auction becomes canonical and terminal, verify the runner rebroadcasts those bytes, accepts a
   finalized revert only to consume the nonce, and processes that lower durable nonce before any
   later transaction. Verify differing provider mempools do not change the locally assigned nonce.
+- Rehearse a crash after inclusion but before receipt persistence. Make every private writer reject
+  replay and return null or an error for its transaction lookup while a healthy read provider serves
+  the canonical receipt. Bids, settlements, and terminal nonce cleanup must recover that receipt
+  without a writer acknowledgement and release the consumed nonce's signer priority. Check both
+  successful and reverted execution, preserve the settlement `usedTxid` check, and ensure missing,
+  wrong-hash, shallow, or reorged receipts do not advance state or fabricate a bid acknowledgement.
+  Without acknowledgement or a canonical receipt, recovery must return for the normal worker
+  retry, not wait out the receipt timeout before retrying delivery.
 - Set `maximum_artifact_storage_mib` above measured worst-case artifacts for all admitted swaps and
   any pre-existing recovery commitments while retaining substantial filesystem headroom. Interrupt
   each witness/proof write before installation and verify restart removes only its exact owner-only

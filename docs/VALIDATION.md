@@ -1,5 +1,58 @@
 # Local validation record
 
+## Canonical receipt recovery after rejected rebroadcast (2026-09-10 UTC)
+
+Bid recovery, settlement recovery, and terminal nonce cleanup no longer require
+a fresh private-writer acknowledgement before checking the exact transaction's
+canonical receipt. A failed broadcast performs one receipt-read pass; without a
+valid receipt it returns for normal worker retry, rather than delaying delivery
+retries through the receipt timeout. Acknowledged transactions retain their
+existing receipt polling. Both paths use the same hash, confirmation-depth,
+canonical-block, and execution-status validation. Signing and admission guards
+are released before reading receipts. Only genuine writer acknowledgement sets
+the bid acknowledgement field; a failed replay never clears a prior one.
+
+- `cargo test --release --locked --offline --workspace --all-targets -j 1 --
+  --test-threads=1`: all 328 tests passed (278 core unit, three core integration,
+  41 SP1 adapter, and six adapter binary/integration tests), with no failures or
+  ignored tests. The entire run used a network namespace with only loopback
+  enabled, including verification of the retained network proof with the saved
+  program key.
+- The focused `cargo test --locked --offline -p chainjump-solver --lib
+  receipt_recovery -j 2 -- --test-threads=1` run passed all nine matching tests
+  with only loopback networking enabled.
+- The same unoptimized core test binary also passed all 278 unit tests under
+  loopback-only isolation with one test thread; none failed or were ignored.
+  All nine focused tests also passed with eight parallel test threads.
+- Eight new workflow regressions reopen a saved journal after simulated crash,
+  independently reject both writers' replay/lookup paths, and serve canonical
+  receipts from a separate reader. They cover bids, settlements, both terminal
+  nonce kinds, successful and reverted execution, unavailable writer services,
+  real/prior/missing acknowledgements, unchanged raw bytes, and release of signer
+  priority for another paid, proof-ready swap. The reader never receives raw
+  transactions. Successful settlements still require `usedTxid` at the receipt's
+  canonical block.
+- Twenty negative cases across the four workflow/transaction combinations cover
+  missing, failed, wrong-hash, shallow, and reorged receipt reads. Each preserves
+  the journal byte-for-byte and leaves signer priority blocked, while returning
+  before the normal three-second receipt-poll sleep.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 1 --
+  -D warnings`: passed. Only the existing upstream `proc-macro-error2`
+  future-compatibility notice remains.
+- All seven solver-owned Foundry tests passed with `forge test --offline` under
+  the same network isolation. Rust formatting and `git diff --check` passed.
+
+The initial unoptimized workspace build exhausted local disk while compiling
+SP1 dependencies. Validation switched to the existing release cache after
+removing only rebuildable debug compiler outputs, not saved keys, proofs, or
+journals.
+
+Only solver host code, tests, and documentation changed. No durable-state format,
+contract, guest ELF, saved program key, dependency, or financial limit changed.
+No live solver, network proof, payment, endpoint probe, or deployment test was
+run. The requirement that private writers include genuinely unmined reverting
+transactions remains unchanged; this patch does not implement nonce replacement.
+
 ## Undersize rejection for the remaining auction (2026-09-09 UTC)
 
 Economic undersize no longer receives a five-second/default retry cooldown.

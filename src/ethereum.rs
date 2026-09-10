@@ -2038,6 +2038,38 @@ impl ChainjumpContract {
         Ok(transaction.hash)
     }
 
+    /// Recover an exact canonical receipt even if every private writer rejected
+    /// replay or failed its lookup. Without acknowledgement, check readers once
+    /// and return promptly if still pending so the worker can retry delivery.
+    /// Callers must persist only genuine acknowledgement and release signing
+    /// locks before entering this receipt-read phase.
+    pub(crate) async fn wait_confirmed_after_broadcast(
+        &self,
+        transaction_hash: B256,
+        broadcast_result: Result<B256>,
+    ) -> Result<ConfirmedReceipt> {
+        match broadcast_result {
+            Ok(_) => self.wait_confirmed(transaction_hash).await,
+            Err(error) => {
+                let rendered = crate::logging::render_error(&error);
+                tracing::warn!(
+                    event = "ethereum_broadcast_unacknowledged_receipt_recovery",
+                    transaction.hash = %transaction_hash,
+                    error = rendered,
+                    "private writers did not acknowledge durable bytes; checking canonical receipts without assuming inclusion"
+                );
+                self.poll_confirmed_receipt(transaction_hash, Instant::now())
+                    .await
+                    .with_context(|| format!("receipt recovery after failed broadcast: {error:#}"))?
+                    .ok_or_else(|| {
+                        error.context(
+                            "no canonical receipt after failed broadcast; exact-transaction recovery remains required",
+                        )
+                    })
+            }
+        }
+    }
+
     pub async fn wait_confirmed(&self, transaction_hash: B256) -> Result<ConfirmedReceipt> {
         self.wait_finalized_receipt(transaction_hash).await
     }
@@ -2063,118 +2095,129 @@ impl ChainjumpContract {
                 );
                 bail!("timed out waiting for EVM receipt");
             }
-            // Receipts do not accept an EIP-1898 block selector. Probe and
-            // order endpoints first, then independently validate the first
-            // positive receipt whose exact block is canonical at depth. A
-            // null receipt is never authoritative and cannot suppress a
-            // positive result from another healthy endpoint.
-            let candidates = self.read_candidates().await?;
-            let mut null_count = 0_usize;
-            let mut failure_count = 0_usize;
-            let mut positive_count = 0_usize;
-            for operation in candidates {
-                let index = operation.rpc.index;
-                let receipt = match operation
-                    .rpc
-                    .request::<Option<RpcReceipt>>(
-                        "eth_getTransactionReceipt",
-                        json!([format!("{transaction_hash:#x}")]),
-                    )
-                    .await
-                {
-                    Ok(Some(receipt)) => {
-                        positive_count += 1;
-                        receipt
-                    }
-                    Ok(None) => {
-                        null_count += 1;
-                        tracing::debug!(
-                            event = "ethereum_receipt_provider_pending",
-                            transaction.hash = %transaction_hash,
-                            provider.index = index,
-                            provider.head = operation.clock.number,
-                            "provider returned a non-authoritative null receipt"
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        failure_count += 1;
-                        let rendered = crate::logging::render_error(&error);
-                        tracing::warn!(
-                            event = "ethereum_receipt_provider_failed",
-                            transaction.hash = %transaction_hash,
-                            provider.index = index,
-                            error = rendered,
-                            "receipt provider failed; checking the next healthy endpoint"
-                        );
-                        continue;
-                    }
-                };
-                let validated = operation
-                    .validate_canonical_receipt(transaction_hash, receipt, self.confirmations)
-                    .await;
-                match validated {
-                    Ok(receipt) => {
-                        tracing::info!(
-                            event = "ethereum_receipt_confirmed",
-                            transaction.hash = %receipt.transaction_hash,
-                            receipt.block_number = receipt.block_number,
-                            receipt.block_hash = %receipt.block_hash,
-                            receipt.succeeded = receipt.succeeded,
-                            provider.index = index,
-                            confirmations = self.confirmations,
-                            confirmation_tip_block = operation.clock.number,
-                            elapsed_ms = started.elapsed().as_millis(),
-                            "one healthy provider returned a matching canonical receipt at configured depth"
-                        );
-                        return Ok(receipt);
-                    }
-                    Err(ReadOperationError::Provider(error)) => {
-                        failure_count += 1;
-                        let rendered = crate::logging::render_error(&error);
-                        tracing::warn!(
-                            event = "ethereum_receipt_provider_validation_failed",
-                            transaction.hash = %transaction_hash,
-                            provider.index = index,
-                            provider.host = operation.rpc.url.host_str().unwrap_or("unknown"),
-                            provider.head = operation.clock.number,
-                            error = rendered,
-                            "provider failed while decoding or canonicalizing a positive receipt; checking the next healthy endpoint"
-                        );
-                        continue;
-                    }
-                    Err(
-                        ReadOperationError::Integrity(error) | ReadOperationError::Semantic(error),
-                    ) => {
-                        let rendered = crate::logging::render_error(&error);
-                        tracing::debug!(
-                            event = "ethereum_receipt_positive_observation_rejected",
-                            transaction.hash = %transaction_hash,
-                            provider.index = index,
-                            provider.head = operation.clock.number,
-                            error = rendered,
-                            "positive receipt exposed pending or inconsistent chain state; refusing to let an older provider hide it"
-                        );
-                        // A successful positive response is state evidence, not
-                        // an endpoint failure. An older provider could still
-                        // consider an orphaned receipt canonical, so do not let
-                        // failover hide a failed receipt invariant.
-                        break;
-                    }
-                }
+            if let Some(receipt) = self
+                .poll_confirmed_receipt(transaction_hash, started)
+                .await?
+            {
+                return Ok(receipt);
             }
-            tracing::debug!(
-                event = "ethereum_receipt_poll_pending",
-                transaction.hash = %transaction_hash,
-                provider.positive_count = positive_count,
-                provider.null_count = null_count,
-                provider.failure_count = failure_count,
-                elapsed_ms = started.elapsed().as_millis(),
-                retry_seconds = 3,
-                "no provider supplied a canonical receipt at configured depth"
-            );
             sleep(Duration::from_secs(3)).await;
         }
+    }
+
+    async fn poll_confirmed_receipt(
+        &self,
+        transaction_hash: B256,
+        started: Instant,
+    ) -> Result<Option<ConfirmedReceipt>> {
+        // Receipts do not accept an EIP-1898 block selector. Probe and
+        // order endpoints first, then independently validate the first
+        // positive receipt whose exact block is canonical at depth. A
+        // null receipt is never authoritative and cannot suppress a
+        // positive result from another healthy endpoint.
+        let candidates = self.read_candidates().await?;
+        let mut null_count = 0_usize;
+        let mut failure_count = 0_usize;
+        let mut positive_count = 0_usize;
+        for operation in candidates {
+            let index = operation.rpc.index;
+            let receipt = match operation
+                .rpc
+                .request::<Option<RpcReceipt>>(
+                    "eth_getTransactionReceipt",
+                    json!([format!("{transaction_hash:#x}")]),
+                )
+                .await
+            {
+                Ok(Some(receipt)) => {
+                    positive_count += 1;
+                    receipt
+                }
+                Ok(None) => {
+                    null_count += 1;
+                    tracing::debug!(
+                        event = "ethereum_receipt_provider_pending",
+                        transaction.hash = %transaction_hash,
+                        provider.index = index,
+                        provider.head = operation.clock.number,
+                        "provider returned a non-authoritative null receipt"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    failure_count += 1;
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_receipt_provider_failed",
+                        transaction.hash = %transaction_hash,
+                        provider.index = index,
+                        error = rendered,
+                        "receipt provider failed; checking the next healthy endpoint"
+                    );
+                    continue;
+                }
+            };
+            let validated = operation
+                .validate_canonical_receipt(transaction_hash, receipt, self.confirmations)
+                .await;
+            match validated {
+                Ok(receipt) => {
+                    tracing::info!(
+                        event = "ethereum_receipt_confirmed",
+                        transaction.hash = %receipt.transaction_hash,
+                        receipt.block_number = receipt.block_number,
+                        receipt.block_hash = %receipt.block_hash,
+                        receipt.succeeded = receipt.succeeded,
+                        provider.index = index,
+                        confirmations = self.confirmations,
+                        confirmation_tip_block = operation.clock.number,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "one healthy provider returned a matching canonical receipt at configured depth"
+                    );
+                    return Ok(Some(receipt));
+                }
+                Err(ReadOperationError::Provider(error)) => {
+                    failure_count += 1;
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::warn!(
+                        event = "ethereum_receipt_provider_validation_failed",
+                        transaction.hash = %transaction_hash,
+                        provider.index = index,
+                        provider.host = operation.rpc.url.host_str().unwrap_or("unknown"),
+                        provider.head = operation.clock.number,
+                        error = rendered,
+                        "provider failed while decoding or canonicalizing a positive receipt; checking the next healthy endpoint"
+                    );
+                    continue;
+                }
+                Err(ReadOperationError::Integrity(error) | ReadOperationError::Semantic(error)) => {
+                    let rendered = crate::logging::render_error(&error);
+                    tracing::debug!(
+                        event = "ethereum_receipt_positive_observation_rejected",
+                        transaction.hash = %transaction_hash,
+                        provider.index = index,
+                        provider.head = operation.clock.number,
+                        error = rendered,
+                        "positive receipt exposed pending or inconsistent chain state; refusing to let an older provider hide it"
+                    );
+                    // A successful positive response is state evidence, not
+                    // an endpoint failure. An older provider could still
+                    // consider an orphaned receipt canonical, so do not let
+                    // failover hide a failed receipt invariant.
+                    break;
+                }
+            }
+        }
+        tracing::debug!(
+            event = "ethereum_receipt_poll_pending",
+            transaction.hash = %transaction_hash,
+            provider.positive_count = positive_count,
+            provider.null_count = null_count,
+            provider.failure_count = failure_count,
+            elapsed_ms = started.elapsed().as_millis(),
+            "no provider supplied a canonical receipt at configured depth"
+        );
+        Ok(None)
     }
 
     async fn logs(
@@ -2915,7 +2958,7 @@ fn decode_data(value: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::{Read as _, Write as _},
@@ -4961,13 +5004,13 @@ mod tests {
         server.join().unwrap();
     }
 
-    struct RpcExpectation {
-        method: &'static str,
-        params: Value,
-        result: Value,
+    pub(crate) struct RpcExpectation {
+        pub(crate) method: &'static str,
+        pub(crate) params: Value,
+        pub(crate) result: Value,
     }
 
-    fn rpc_error_result(code: i64, message: &str, data: Option<Value>) -> Value {
+    pub(crate) fn rpc_error_result(code: i64, message: &str, data: Option<Value>) -> Value {
         json!({
             "__chainjump_test_rpc_error": {
                 "code": code,
@@ -4977,7 +5020,7 @@ mod tests {
         })
     }
 
-    fn rpc_block(number: u64, hash: B256) -> Value {
+    pub(crate) fn rpc_block(number: u64, hash: B256) -> Value {
         rpc_block_at(number, hash, 0x6553_f100)
     }
 
@@ -5069,7 +5112,28 @@ mod tests {
         }
     }
 
-    fn serve_rpc(expectations: Vec<RpcExpectation>) -> (Url, thread::JoinHandle<()>) {
+    pub(crate) fn receipt_recovery_contract(
+        read_url: Url,
+        submission_urls: Vec<Url>,
+        signer: PrivateKeySigner,
+        address: Address,
+    ) -> ChainjumpContract {
+        // Keep the required read/submission intersection. The writers can fail
+        // their read methods while the independent receipt reader stays healthy.
+        let mut read_urls = vec![read_url];
+        read_urls.extend(submission_urls.iter().cloned());
+        let mut contract = test_contract_with_urls(read_urls, 2);
+        contract.submission_rpcs = submission_urls
+            .into_iter()
+            .enumerate()
+            .map(|(index, url)| EthereumRpc::new(url, index, Duration::from_secs(2)).unwrap())
+            .collect();
+        contract.signer = Some(signer);
+        contract.address = address;
+        contract
+    }
+
+    pub(crate) fn serve_rpc(expectations: Vec<RpcExpectation>) -> (Url, thread::JoinHandle<()>) {
         serve_rpc_with_call_delay(expectations, Duration::ZERO)
     }
 
@@ -5090,7 +5154,12 @@ mod tests {
                 let body = request.split_once("\r\n\r\n").unwrap().1;
                 let request: Value = serde_json::from_str(body).unwrap();
                 assert_eq!(request["jsonrpc"], "2.0");
-                assert_eq!(request["id"], 1);
+                if request["method"].as_str().unwrap().starts_with("eth_") {
+                    assert_eq!(request["id"], 1);
+                } else {
+                    // Shared recovery fixtures also exercise wallet thaw/store.
+                    assert!(request["id"].as_u64().is_some());
+                }
                 // Every logical read now begins with an independent latest-tip
                 // probe. Older method-focused test vectors omit that setup;
                 // serve a deterministic canonical tip without consuming the

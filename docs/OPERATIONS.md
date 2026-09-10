@@ -564,9 +564,18 @@ used as a reason to abandon settlement.
 ## EVM ambiguity
 
 The raw transaction and its Keccak hash are already in state. Every retry offers those identical
-bytes only to the configured `ethereum.submission_rpc_urls` and requires at least one to accept or
-retrieve the exact hash; integrity reads still use exact canonical block hashes and receipts
-validate their own canonical inclusion block. The running solver retries automatically, and
+bytes only to the configured `ethereum.submission_rpc_urls`. At least one acceptance or exact-hash
+lookup is required to record a writer acknowledgement, but not to check canonical receipts. A
+transaction may already be mined while every private writer rejects replay (for example, `nonce
+too low`) and returns no transaction or fails its lookup. Bid recovery, settlement recovery, and
+terminal nonce cleanup log the broadcast failure and still check the configured read providers.
+An unacknowledged broadcast gets one receipt-read pass; if no valid receipt is found, recovery
+returns for the normal worker retry instead of waiting out the receipt timeout before retrying
+delivery. Acknowledged submissions keep the normal receipt polling behavior.
+Only a receipt matching the durable hash at the configured depth and canonical block consumes the
+nonce; errors or account-nonce observations alone do not. Reverted receipts consume the nonce but
+do not turn failed calls into successful bids or settlements. Failed bid broadcasts never create
+an acknowledgement or clear an earlier one. The running solver retries automatically, and
 restarting `run` does the same. A receipt timeout does not authorize replacing the signed payload,
 reusing its nonce, public rebroadcast, or deleting the durable transaction.
 

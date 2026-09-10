@@ -384,7 +384,10 @@ Before new bid exposure only, responsive providers must remain within
 circuit breaker does not gate a durable swap. A new state domain initializes the dedicated signer's
 nonce at the same exact block used for simulation; later nonces come from durable local state.
 Every persisted raw transaction is offered only to the explicit `ethereum.submission_rpc_urls`,
-and one acceptance or exact-hash lookup is sufficient. This required list contains at least two
+and one acceptance or exact-hash lookup is sufficient for a writer acknowledgement. Failed
+rebroadcasts do not prevent canonical receipt recovery through the read providers: an already-mined
+transaction may no longer be accepted or retrievable by a private writer. Only the validated receipt
+consumes its nonce; a write error alone never does. This required submission list contains at least two
 entries; use independently hosted endpoints in production. Read endpoints never receive signed raw
 transactions unless also explicitly listed for submission; submission-only endpoints need not support EIP-1898 reads.
 At least one endpoint must be in both lists. Pre-signing `eth_call` simulations disclose the full

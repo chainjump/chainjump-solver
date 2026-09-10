@@ -5,7 +5,7 @@ use std::{
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -65,6 +65,7 @@ struct RpcFixture {
     timestamp: u64,
     principals: [U256; 5],
     swap_reads: Arc<AtomicUsize>,
+    block_reads: Arc<Mutex<Vec<u64>>>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -79,6 +80,14 @@ impl RpcFixture {
     }
 
     fn with_recipient(principals: [U256; 5], recipient: Bytes) -> Self {
+        Self::with_response_override(principals, recipient, |_, _, _| {})
+    }
+
+    fn with_response_override(
+        principals: [U256; 5],
+        recipient: Bytes,
+        override_response: impl Fn(&Value, &mut Value, u64) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap())
             .parse()
@@ -91,6 +100,8 @@ impl RpcFixture {
         let stopped = Arc::clone(&stop);
         let swap_reads = Arc::new(AtomicUsize::new(0));
         let read_count = Arc::clone(&swap_reads);
+        let block_reads = Arc::new(Mutex::new(Vec::new()));
+        let header_reads = Arc::clone(&block_reads);
         let server = thread::spawn(move || {
             for connection in listener.incoming() {
                 let mut stream = connection.unwrap();
@@ -115,8 +126,16 @@ impl RpcFixture {
                 let mut body = vec![0; length.unwrap()];
                 reader.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
+                if request["method"] == "eth_getBlockByNumber"
+                    && let Some(number) = request["params"][0].as_str().unwrap().strip_prefix("0x")
+                {
+                    header_reads
+                        .lock()
+                        .unwrap()
+                        .push(u64::from_str_radix(number, 16).unwrap());
+                }
                 let hash = format!("{:#x}", B256::repeat_byte(0xaa));
-                let result = match request["method"].as_str().unwrap() {
+                let mut result = match request["method"].as_str().unwrap() {
                     "eth_chainId" => json!("0x1"),
                     "eth_getCode" => json!("0x6000"),
                     "eth_getBlockByNumber" => json!({
@@ -157,6 +176,7 @@ impl RpcFixture {
                     }
                     method => panic!("unexpected RPC method for rejected intent: {method}"),
                 };
+                override_response(&request, &mut result, timestamp);
                 let response =
                     json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
@@ -167,6 +187,7 @@ impl RpcFixture {
             timestamp,
             principals,
             swap_reads,
+            block_reads,
             stop,
             server: Some(server),
         }
@@ -247,6 +268,180 @@ async fn discovery_fills_two_idle_slots_instead_of_returning_two_running_duplica
     .await
     .unwrap();
     assert_eq!(selected, vec![rpc.candidate(3), rpc.candidate(4)]);
+}
+
+fn history_log(template: &Value, index: u8, number: u64, auction_end: u64) -> Value {
+    let mut log = template.clone();
+    log["topics"][1] = json!(format!("{:#x}", B256::repeat_byte(index)));
+    log["blockNumber"] = json!(format!("0x{number:x}"));
+    if number != 100 {
+        log["blockHash"] = json!(format!("{:#x}", B256::repeat_byte(number as u8)));
+    }
+    log["transactionHash"] = json!(format!("{:#x}", B256::repeat_byte(index)));
+    log["transactionIndex"] = json!("0x0");
+    log["logIndex"] = json!("0x0");
+    log["data"] = json!(format!(
+        "0x{}",
+        hex::encode(
+            (
+                Bytes::from(vec![b'0'; 95]),
+                U256::from(1),
+                1_u64,
+                101_u64,
+                1_u128,
+                U256::from(auction_end),
+                U256::from(auction_end + 7_200),
+            )
+                .abi_encode_params()
+        )
+    ));
+    log
+}
+
+#[tokio::test]
+async fn discovery_skips_expired_history_before_header_reads_even_after_cache_pruning() {
+    for (include_live, history_unavailable) in [(true, false), (true, true), (false, true)] {
+        let rpc = RpcFixture::with_response_override(
+            [U256::from(1); 5],
+            Bytes::from(vec![b'0'; 95]),
+            move |request, result, timestamp| match request["method"].as_str().unwrap() {
+                "eth_getLogs" => {
+                    // Sixty different expired creation blocks, including an auction
+                    // ending exactly at the selected chain timestamp. One live intent
+                    // cannot fill all four slots, so discovery must finish the scan.
+                    let mut logs = (36..=95)
+                        .map(|number| {
+                            history_log(
+                                &result[0],
+                                number as u8,
+                                number,
+                                timestamp - (100 - number) * 12 + 60,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if include_live {
+                        logs.push(history_log(&result[0], 1, 100, timestamp + 60));
+                    }
+                    *result = json!(logs);
+                }
+                "eth_getBlockByNumber" => {
+                    if let Some(number) = request["params"][0].as_str().unwrap().strip_prefix("0x")
+                    {
+                        let number = u64::from_str_radix(number, 16).unwrap();
+                        if number < 100 {
+                            if history_unavailable {
+                                *result = Value::Null;
+                            } else {
+                                result["number"] = request["params"][0].clone();
+                                result["hash"] =
+                                    json!(format!("{:#x}", B256::repeat_byte(number as u8)));
+                                result["timestamp"] =
+                                    json!(format!("0x{:x}", timestamp - (100 - number) * 12));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+        );
+        let (config, mut clients) = clients(&rpc.url).await;
+        clients.deployment.auction_seconds = 60;
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+        )
+        .unwrap();
+        let live = IntentCandidate {
+            auction_end_timestamp: rpc.timestamp + 60,
+            ..rpc.candidate(1)
+        };
+        let expected = if include_live { vec![live] } else { Vec::new() };
+        let mut admission = IntentAdmission::default();
+        admission.defer(
+            IntentCandidate {
+                swap_id: [95; 32],
+                creation_block: 95,
+                creation_block_hash: B256::repeat_byte(95),
+                auction_end_timestamp: rpc.timestamp,
+                ..live
+            },
+            None,
+        );
+        for _ in 0..2 {
+            rpc.block_reads.lock().unwrap().clear();
+            assert_eq!(
+                discover_intents(
+                    &config,
+                    &clients,
+                    &state,
+                    &HashSet::new(),
+                    &mut admission,
+                    4
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+            // Only the two log-range anchors and, when present, the live creation
+            // header are read. No historical read or its provider probes is needed,
+            // including on a repeated scan with a rotated cursor and pruned cache.
+            assert_eq!(
+                *rpc.block_reads.lock().unwrap(),
+                vec![100; if include_live { 3 } else { 2 }]
+            );
+            assert_eq!(rpc.swap_reads.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovery_keeps_canonical_hash_and_auction_timestamp_checks_for_live_events() {
+    for (replace_hash, expected_error) in [
+        (true, "intent creation log block is no longer canonical"),
+        (
+            false,
+            "intent log auction end differs from creation timestamp",
+        ),
+    ] {
+        let rpc = RpcFixture::with_response_override(
+            [U256::from(1); 5],
+            Bytes::from(vec![b'0'; 95]),
+            move |request, result, timestamp| {
+                if request["method"] == "eth_getLogs" {
+                    let mut log = history_log(
+                        &result[0],
+                        1,
+                        100,
+                        timestamp + if replace_hash { 61 } else { 62 },
+                    );
+                    if replace_hash {
+                        log["blockHash"] = json!(format!("{:#x}", B256::repeat_byte(0xbb)));
+                    }
+                    *result = json!([log]);
+                }
+            },
+        );
+        let (config, clients) = clients(&rpc.url).await;
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateStore::open(
+            &directory.path().join("state.json"),
+            &config.state_domain_for_signer(Address::repeat_byte(0x55)),
+        )
+        .unwrap();
+        let error = discover_intents(
+            &config,
+            &clients,
+            &state,
+            &HashSet::new(),
+            &mut IntentAdmission::default(),
+            4,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error:#}");
+        assert_eq!(rpc.swap_reads.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[tokio::test]

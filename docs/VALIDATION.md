@@ -1,5 +1,33 @@
 # Local validation record
 
+## Expired-intent discovery filtering (2026-09-10 UTC)
+
+Discovery retains the strictly decoded event auction-end timestamp and skips closed auctions
+before creation-header reads. Live candidates still require the canonical creation hash and an
+event timestamp matching the creation timestamp plus the deployed auction duration. The existing
+bounded rejection cache, value ordering, worker limits, and committed recovery are unchanged.
+
+- The new discovery regression failed against the previous implementation: one live intent and
+  expired intents across 60 creation blocks caused 63 numbered-header reads before returning the
+  candidate. The fixed path requires only three: two log-range anchors and one live creation
+  header. An all-expired scan requires only its two range anchors. The removed creation reads
+  also eliminate their associated provider probes.
+- Regressions cover exact expiry, repeated scans after rejection-cache pruning/cursor rotation,
+  unavailable expired headers, live creation-hash replacement, and inconsistent live auction
+  timestamps. Parser assertions retain `u64::MAX` exactly and reject an overflowing timestamp.
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 280 core unit tests and three integration tests passed; none failed or were ignored.
+- `cargo test --locked --offline -p chainjump-solver --lib discovery_ -j 2 -- --test-threads=8`:
+  all five matching tests passed concurrently.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 2 -- -D warnings`:
+  passed for the core and SP1 adapter, including binary/test targets. Only the existing upstream
+  `proc-macro-error2` future-compatibility notice remains.
+- Rust formatting and `git diff --check` passed. Cargo checks ran in a network namespace with only
+  loopback enabled; the SP1 adapter was compile/lint checked, not runtime-tested in this change.
+
+No durable-state format, dependency, contract, guest ELF, or program key changed. No live solver,
+mainnet RPC probe, payment, network proof, or deployment test was run.
+
 ## Canonical receipt recovery after rejected rebroadcast (2026-09-10 UTC)
 
 Bid recovery, settlement recovery, and terminal nonce cleanup no longer require

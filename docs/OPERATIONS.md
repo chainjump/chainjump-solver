@@ -157,7 +157,11 @@ commitments all receive workers if the operator later lowers the limit. Committe
 before transient auction candidates, then by earliest settlement deadline.
 
 Discovery supplies each transient worker with the canonical creation block and derived auction-end
-timestamp. Every retry selects one exact canonical block, checks its timestamp before issuing
+timestamp. It skips events whose emitted auction-end timestamp is at or before the selected chain
+clock before fetching creation headers; expired history cannot trigger those reads after rejection
+cache pruning. Live candidates still require a canonical creation-block hash and an event timestamp
+matching the creation timestamp plus the deployed auction duration. Every retry selects one exact
+canonical block, checks its timestamp before issuing
 `getSwap`, and reads live state at that same block only when the auction remains open. A candidate
 which never persisted a bid therefore exits and releases its worker slot at auction end even when the
 user has already called `expire()` and deleted the live contract record.

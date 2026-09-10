@@ -172,8 +172,13 @@ repository's isolated testing-only requester is not part of this production solv
   running IDs are excluded before the candidate limit, rejected workers release their slots,
   already-due retries rotate behind other candidates, and the valid intent is considered before
   auction end. Verify temporary price/RPC/liquidity failures remain retryable, immutable rejections
-  are scoped to the creation hash, cache expiry/eviction/restart permit revalidation, and no durable
-  reservation or signed commitment loses its recovery worker.
+  are scoped to the creation hash, cache eviction/restart permit revalidation of still-open auctions,
+  and no durable reservation or signed commitment loses its recovery worker.
+- Populate the scan tail with expired intents across 60 creation blocks and one live intent while
+  four worker slots are free. Verify discovery fetches no expired creation headers, including at
+  the exact expiry boundary, after rejection-cache pruning, and when historical headers are
+  unavailable. Live candidates must still pass canonical-hash and auction-timestamp consistency
+  checks before workers start.
 - Include small intents before larger ones in the same block. Verify descending ETH value is
   applied before the candidate limit without per-intent ranking RPCs, and a faster small preflight
   cannot reserve funds first. Exercise failed/cancelled head and middle candidates, large due

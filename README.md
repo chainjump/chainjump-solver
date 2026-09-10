@@ -464,6 +464,10 @@ descending funded ETH principal within that block, with swap ID as a determinist
 The cursor advances through that same order so already-due failures do not repeatedly displace
 untried smaller candidates. A replacement creation block restarts its value order. Ranking reads
 the principal from the existing `IntentCreated` log, with strict ABI decoding; it adds no RPC calls.
+Discovery also retains the event's auction-end timestamp and skips expired auctions against the
+selected chain clock before any creation-header reads, even after rejection-cache pruning. Live
+candidates still require a canonical creation-block hash and an event timestamp matching the
+creation timestamp plus the deployed auction duration.
 The worker revalidates that principal against live state before pricing. Each transient worker
 carries the canonical auction-end timestamp derived during discovery. On every attempt, one
 freshly selected exact-block operation checks that

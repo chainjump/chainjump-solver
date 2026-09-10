@@ -459,6 +459,19 @@ async fn discover_intents(
         if !selected_ids.insert(event.swap_id) {
             continue;
         }
+        // Expiry is already in the log. Do not spend header reads on closed
+        // auctions, including those just pruned from the rejection cache.
+        if clock.timestamp >= event.auction_end_timestamp {
+            tracing::debug!(
+                event = "intent_candidate_skipped",
+                swap_id = key,
+                reason = "auction_closed",
+                intent.auction_end_timestamp = event.auction_end_timestamp,
+                chain.timestamp = clock.timestamp,
+                "skipped discovered intent"
+            );
+            continue;
+        }
         let creation = match creation_blocks.get(&event.block_number).cloned() {
             Some(creation) => creation,
             None => {
@@ -475,17 +488,10 @@ async fn discover_intents(
             .timestamp
             .checked_add(u64::from(deployment.auction_seconds))
             .context("intent auction timestamp overflow")?;
-        if clock.timestamp >= auction_end {
-            tracing::debug!(
-                event = "intent_candidate_skipped",
-                swap_id = key,
-                reason = "auction_closed",
-                intent.auction_end_timestamp = auction_end,
-                chain.timestamp = clock.timestamp,
-                "skipped discovered intent"
-            );
-            continue;
-        }
+        ensure!(
+            event.auction_end_timestamp == auction_end,
+            "intent log auction end differs from creation timestamp"
+        );
         let candidate = IntentCandidate {
             swap_id: event.swap_id,
             creation_block: event.block_number,

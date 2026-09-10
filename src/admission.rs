@@ -228,6 +228,7 @@ mod tests {
             block_number: candidate.creation_block,
             block_hash: candidate.creation_block_hash,
             eth_principal: candidate.eth_principal,
+            auction_end_timestamp: candidate.auction_end_timestamp,
         }
     }
 

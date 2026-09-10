@@ -265,14 +265,16 @@ pub struct ConfirmedReceipt {
     pub succeeded: bool,
 }
 
-/// One canonical intent-discovery event. Its principal ranks admission without
-/// another RPC; full intent terms are still revalidated through `getSwap`.
+/// One canonical intent-discovery event. Its principal and auction end allow
+/// ranking and expiry filtering without another RPC; live candidates still
+/// require creation-block checks and full intent revalidation through `getSwap`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IntentCreated {
     pub swap_id: [u8; 32],
     pub block_number: u64,
     pub block_hash: B256,
     pub eth_principal: U256,
+    pub auction_end_timestamp: u64,
 }
 
 /// Canonical terminal event for one swap.
@@ -2779,6 +2781,8 @@ fn parse_intent_created(
         block_number,
         block_hash: B256::from_str(&log.block_hash).context("parsing intent log block hash")?,
         eth_principal: decoded.ethPrincipal,
+        auction_end_timestamp: u64::try_from(decoded.auctionEndTimestamp)
+            .context("intent log auction timestamp does not fit host clock")?,
     })
 }
 
@@ -3231,6 +3235,7 @@ pub(crate) mod tests {
         assert_eq!(event.swap_id, swap_id.0);
         assert_eq!(event.block_number, 100);
         assert_eq!(event.eth_principal, U256::from(42));
+        assert_eq!(event.auction_end_timestamp, 1_000);
 
         let error = parse_intent_created(
             RpcLog {
@@ -3283,6 +3288,22 @@ pub(crate) mod tests {
         let principal = (U256::from(1) << 200) + U256::from(42);
         let valid = decode_data(&intent_log_data(principal)).unwrap();
         assert_eq!(parse(valid.clone()).unwrap().eth_principal, principal);
+
+        let mut maximum_timestamp = valid.clone();
+        maximum_timestamp[160..192].copy_from_slice(&U256::from(u64::MAX).to_be_bytes::<32>());
+        assert_eq!(
+            parse(maximum_timestamp).unwrap().auction_end_timestamp,
+            u64::MAX
+        );
+        let mut overflowing_timestamp = valid.clone();
+        overflowing_timestamp[160..192]
+            .copy_from_slice(&(U256::from(u64::MAX) + U256::from(1)).to_be_bytes::<32>());
+        assert!(
+            parse(overflowing_timestamp)
+                .unwrap_err()
+                .to_string()
+                .contains("intent log auction timestamp does not fit host clock")
+        );
 
         let mut trailing = valid.clone();
         trailing.push(0);

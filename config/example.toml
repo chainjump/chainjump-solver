@@ -363,7 +363,9 @@ minimum_settlement_window_seconds = 7200
 # Maximum accepted intent RandomX difficulty as an integer multiple of the
 # trusted daemon's current network difficulty. Must be nonzero; the separate
 # qualification-probability check can reject a value below this ceiling.
-maximum_difficulty_multiplier = 4
+# Keep the website's highest offered multiplier at 4; the solver's 5x ceiling
+# leaves 25% headroom between the website and solver difficulty observations.
+maximum_difficulty_multiplier = 5
 
 # Minimum modeled probability of finding a qualifying honest-chain block in
 # the usable block/time budget, in parts per million. 999000 means 99.9%.

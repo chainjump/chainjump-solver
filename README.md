@@ -261,9 +261,13 @@ already signed by the preceding release with its former 6,500,000,000-cycle and
 operator-selectable admission limits. The minimum window must cover the award/payment/proof path,
 one common safety margin, and the serialized EVM confirmation budget. With the example's four-swap
 limit, the derived reserve is 3,420 seconds; the example independently selects a 7,200-second minimum.
-The example difficulty multiplier is `4`, but
-validation accepts any nonzero integer; the qualification-probability and usable-link checks remain
-independent admission limits.
+The example difficulty multiplier is `5`, while the website continues to offer at most `4x`.
+This leaves 25% headroom between their difficulty observations. It is a policy margin, not a change
+to the solver's last-mined-block difficulty reference or the website's next-block reference, and
+does not guarantee admission after larger changes. The higher cap also applies to custom intents.
+Validation accepts any nonzero integer; the qualification-probability and usable-link checks remain
+independent admission limits. Existing operator configurations must explicitly select the new cap;
+changing this template does not rewrite journal-bound deployment-test configurations.
 `minimum_qualification_probability_ppm` is also configurable from `999000` (99.9%) through
 `1000000`. The example gives each two-confirmation Ethereum receipt 120 seconds; a timeout enters
 recoverable exact-transaction rebroadcast rather than abandoning or replacing the transaction.

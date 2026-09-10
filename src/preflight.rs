@@ -956,12 +956,12 @@ mod tests {
         );
 
         swap = live_swap();
-        swap.randomx_difficulty = 400;
+        swap.randomx_difficulty = 500;
         validate_settlement_strategy(&config, &swap, 7_200, 100, 100).unwrap();
-        swap.randomx_difficulty = 401;
+        swap.randomx_difficulty = 501;
         assert_error(
             validate_settlement_strategy(&config, &swap, 7_200, 100, 100),
-            "configured 4x",
+            "configured 5x",
         );
         swap.randomx_difficulty = u128::MAX;
         validate_settlement_strategy(&config, &swap, 7_200, 100, u128::MAX).unwrap();
@@ -976,14 +976,14 @@ mod tests {
             "configured 2x",
         );
 
-        let mut wider_difficulty = config.clone();
-        wider_difficulty.policy.maximum_difficulty_multiplier = 5;
-        swap.randomx_difficulty = 500;
-        validate_settlement_strategy(&wider_difficulty, &swap, 7_200, 100, 100).unwrap();
-        swap.randomx_difficulty = 501;
+        let mut four_times_difficulty = config.clone();
+        four_times_difficulty.policy.maximum_difficulty_multiplier = 4;
+        swap.randomx_difficulty = 400;
+        validate_settlement_strategy(&four_times_difficulty, &swap, 7_200, 100, 100).unwrap();
+        swap.randomx_difficulty = 401;
         assert_error(
-            validate_settlement_strategy(&wider_difficulty, &swap, 7_200, 100, 100),
-            "configured 5x",
+            validate_settlement_strategy(&four_times_difficulty, &swap, 7_200, 100, 100),
+            "configured 4x",
         );
 
         let mut strict_probability = config.clone();
@@ -993,6 +993,37 @@ mod tests {
         swap.randomx_difficulty = 2;
         assert_error(
             validate_settlement_strategy(&strict_probability, &swap, 7_200, 100, 1),
+            "qualification probability",
+        );
+    }
+
+    #[test]
+    fn five_times_cap_leaves_headroom_without_bypassing_qualification_probability() {
+        let mut config = config();
+        assert_eq!(config.policy.maximum_difficulty_multiplier, 5);
+        assert_eq!(config.policy.minimum_qualification_probability_ppm, 999_000);
+        let last_block_difficulty = 1_000;
+        // The website stays at 4x. Cover equal readings, the reported D + 1
+        // next-block increase, and the full 25% observation headroom.
+        for next_block_difficulty in [1_000, 1_001, 1_250] {
+            qualification_timing(
+                &config,
+                7_200,
+                last_block_difficulty,
+                4 * next_block_difficulty,
+            )
+            .unwrap();
+        }
+        assert_error(
+            qualification_timing(&config, 7_200, last_block_difficulty, 4 * 1_251),
+            "configured 5x",
+        );
+        let timing = qualification_timing(&config, 7_200, last_block_difficulty, 5_000).unwrap();
+        assert_eq!(timing.candidate_blocks, 32);
+        assert_eq!(timing.probability_ppm, 999_207);
+        config.policy.minimum_qualification_probability_ppm = timing.probability_ppm + 1;
+        assert_error(
+            qualification_timing(&config, 7_200, last_block_difficulty, 5_000),
             "qualification probability",
         );
     }

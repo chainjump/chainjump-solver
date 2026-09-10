@@ -1,5 +1,36 @@
 # Local validation record
 
+## Five-times admission-policy headroom (2026-09-10 UTC)
+
+The checked-in solver configuration now selects `maximum_difficulty_multiplier = 5` while the
+website remains at 4x. The 999000 ppm qualification minimum and all runtime admission/RPC logic
+are unchanged. This is policy headroom between difficulty observations, not a change from the
+solver's last-block difficulty reference to the website's next-block reference.
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 281 core unit tests and three integration tests passed.
+- Boundary regressions accept exactly 5x, reject values above it, and preserve explicitly configured
+  2x and 4x policies. The new regression accepts website 4x terms at equal difficulty, a `D + 1`
+  increase, and the 25% observation-margin boundary. Larger differences are still rejected.
+- At the example two-hour window, 32 candidate blocks give a modeled 999207 ppm probability at
+  exactly 5x. Raising the configured probability floor above that value still rejects the intent;
+  the multiplier does not bypass the independent probability check.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 2 -- -D warnings`:
+  passed for the core and SP1 adapter, including binary/test targets. Only the existing upstream
+  `proc-macro-error2` future-compatibility notice remains. Formatting and `git diff --check` passed.
+- The two targeted deployment-harness config-rendering tests passed. An isolated renderer check
+  confirmed it inherits multiplier 5 and probability floor 999000 from this template.
+- The broader harness `test_release_and_render.py` run passed 14 of 16 tests. Two release-source
+  checks failed at its pre-existing solver revision pin `47bbe39`, which already differed from
+  solver HEAD `83f382c` before this policy change. The broader release checks are not certified by
+  these results; no release pins were advanced to suppress that failure.
+
+All test/lint commands ran with only loopback networking available. Existing journal-bound test
+configurations were not rewritten, and no solver was started or restarted. No website, harness
+source, contract, guest, program key, dependency, or durable-state format changed; no network proof
+or deployment test was run. Newly rendered configurations inherit the updated template, subject
+to the harness's separate release-pinning requirements.
+
 ## Expired-intent discovery filtering (2026-09-10 UTC)
 
 Discovery retains the strictly decoded event auction-end timestamp and skips closed auctions

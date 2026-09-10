@@ -107,6 +107,12 @@ repository's isolated testing-only requester is not part of this production solv
 - Operate one fully synchronized trusted Monero mainnet daemon. Keep the authenticated official
   wallet RPC on loopback only; require validated TLS for every remote Ethereum, Monero daemon, and
   prover RPC, and authenticate private services.
+- Manually qualify the trusted `monero.daemon_url` for [requested PoW hashes](OPERATIONS.md#required-monero-rpc-behavior-pow-hashes)
+  before enabling new bids, and repeat after daemon, endpoint, or provider-policy changes. Record a
+  successful `get_block` response for a recent canonical RandomX block with `fill_pow_hash=true`
+  and a valid 32-byte `block_header.pow_hash`. Startup and bid preflight do not check this capability;
+  a synchronized restricted daemon can pass preflight but prevent witness construction after XMR
+  payment. This requirement does not apply to wallet RPC or relay-only endpoints.
 - Configure multiple separately hosted HTTPS Monero relay nodes. They are untrusted and supply only
   an admission-time height sanity signal plus stalled-transaction propagation; review the privacy
   disclosure for sending a stalled raw transaction to every relay. Rehearse that relay skew

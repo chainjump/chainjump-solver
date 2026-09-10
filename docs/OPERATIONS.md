@@ -35,7 +35,9 @@ solver retain their deployment attestations.
    Separately verify every submission path includes otherwise valid reverting transactions;
    revert-filtering services are unsupported. Complete the [revert-inclusion qualification](#required-rpc-behavior-revert-inclusion)
    before bidding. Neither HTTPS, a private/MEV label, nor a successful simulation establishes it.
-5. Confirm the one trusted Monero daemon is mainnet and synchronized. Confirm every untrusted relay
+5. Confirm the one trusted Monero daemon is mainnet, synchronized, and supplies requested
+   [PoW hashes](#required-monero-rpc-behavior-pow-hashes). This capability requires manual
+   qualification; startup and bid preflight do not currently check it. Confirm every untrusted relay
    daemon is independently hosted, mainnet, synchronized, and within the configured tip skew.
    Relay failure or excessive skew halts new bids with an error; already committed swaps continue.
 6. Confirm authenticated `monero-wallet-rpc` is loopback-only, has account zero open, and is fully
@@ -56,6 +58,32 @@ solver retain their deployment attestations.
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
 the configured contract address/runtime hash and the current guest's measured proof limits cannot
 be inferred from the example configuration.
+
+## Required Monero RPC behavior: PoW hashes
+
+The trusted daemon at `monero.daemon_url` must honor `get_block` requests with
+`fill_pow_hash=true` and return `result.block_header.pow_hash` as a 32-byte hash encoded in
+64 unprefixed hexadecimal characters. Restricted `monerod` RPC suppresses this field even when
+requested; see the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
+This is a trusted **daemon RPC** requirement, not a `monero-wallet-rpc` requirement. Untrusted
+relay-only endpoints in `monero.rebroadcast_daemon_urls` do not supply witness data and need not
+provide PoW hashes.
+
+Known limitation: neither startup nor fresh-bid `preflight` currently probes this capability.
+Preflight requests a tip header with `fill_pow_hash=false`, so synchronization and difficulty
+checks can pass against a restricted daemon. Witness construction later requires the PoW hash
+after XMR has been paid and fails if it is missing or malformed. Retrying cannot repair a
+persistent RPC restriction; without operator repair before the settlement deadline, the solver
+can lose both its XMR payment and its bond.
+
+Before enabling new bids, manually issue a read-only `get_block` request through the configured
+trusted endpoint for a recent canonical mainnet RandomX block with `fill_pow_hash=true`. Require
+a successful, trusted response for that block and a correctly encoded PoW hash as specified above;
+a successful `get_info` or `preflight` is not sufficient. Repeat qualification after changing the
+daemon, endpoint, or provider policy. Keep the capable trusted RPC private or access-controlled;
+do not expose an unrestricted daemon RPC publicly to satisfy this requirement. A successful probe
+establishes current capability, not future availability. This requirement is operationally
+enforced; no automatic startup or per-bid capability gate is implemented.
 
 ## Logging and incident evidence
 

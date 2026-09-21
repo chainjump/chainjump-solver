@@ -1,0 +1,20 @@
+[Unit]
+Description=Chainjump Monero wallet RPC
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/chainjump-solver
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=chainjump
+Group=chainjump
+WorkingDirectory=/var/lib/chainjump-solver
+UMask=0077
+ExecStart=/opt/monero/monero-wallet-rpc --config-file /etc/chainjump-solver/wallet-rpc.conf
+Restart=always
+RestartSec=5s
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=multi-user.target

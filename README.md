@@ -440,6 +440,9 @@ network's block production.
 
 ## Safe workflow
 
+For a fresh dedicated host, follow the short [deployment guide](docs/FRESH_DEPLOYMENT.md),
+including its solver and wallet RPC systemd units.
+
 Build once, explicitly initialize state for a new deployment, then start the solver:
 
 ```bash

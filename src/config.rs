@@ -1560,10 +1560,10 @@ mod tests {
             config.pricing.bid_fixed_subtraction_atomic().unwrap(),
             3_000_000_000
         );
-        assert_eq!(config.policy.maximum_xmr, "5");
+        assert_eq!(config.policy.maximum_xmr, "2");
         assert_eq!(
             config.policy.maximum_xmr_atomic().unwrap(),
-            5_000_000_000_000
+            2_000_000_000_000
         );
         assert_eq!(config.monero.fee_reserve_xmr, "0.001");
         assert_eq!(config.monero.fee_reserve_atomic().unwrap(), 1_000_000_000);
@@ -1699,7 +1699,7 @@ mod tests {
                 "max_priority_fee_per_gas_gwei = \"0.1\"",
                 "max_priority_fee_per_gas_gwei = 0.1",
             ),
-            ("maximum_xmr = \"5\"", "maximum_xmr = 5"),
+            ("maximum_xmr = \"2\"", "maximum_xmr = 2"),
             ("maximum_bond_eth = \"0.1\"", "maximum_bond_eth = 0.1"),
             ("minimum_profit_eth = \"0\"", "minimum_profit_eth = 0"),
             (

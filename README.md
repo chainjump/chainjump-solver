@@ -238,7 +238,7 @@ which to fill it (KuCoin explicitly may omit no-tick intervals). The next bid re
 complete, healthy window; won swaps continue independently of market-data health.
 
 `maximum_bond_eth` and `maximum_xmr` are independent loss-exposure caps. The example XMR cap is
-`maximum_xmr = "5"`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
+`maximum_xmr = "2"`; `monero.fee_reserve_xmr` and the fixed bid subtraction are exact decimal XMR
 strings. The example reserve is `0.001` XMR. It is charged in bid economics, required as unlocked
 payment headroom, and caps both payment and output-maintenance transaction fees; it is not a
 minimum wallet balance retained after a transaction. The example

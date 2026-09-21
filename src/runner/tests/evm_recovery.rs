@@ -49,7 +49,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
         let domain = config.state_domain_for_signer(signer.address());
-        let state = StateStore::open(&path, &domain).unwrap();
+        let state = StateStore::initialize(&path, &domain).unwrap();
         install_committed_record(&state, &config, &signer, phase);
         let transaction = {
             let mut session = state.session().unwrap();

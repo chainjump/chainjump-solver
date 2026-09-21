@@ -3616,7 +3616,8 @@ mod tests {
     ) -> (tempfile::TempDir, StateStore, [u8; 32], String) {
         let directory = tempfile::tempdir().unwrap();
         let state =
-            StateStore::open(&directory.path().join("state.json"), &state_domain(config)).unwrap();
+            StateStore::initialize(&directory.path().join("state.json"), &state_domain(config))
+                .unwrap();
         let swap_id = [0x44; 32];
         let key = format!("0x{}", hex::encode(swap_id));
         let blob = valid_payment_blob();
@@ -3640,7 +3641,8 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let state =
-            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+            StateStore::initialize(&directory.path().join("state.json"), &state_domain(&config))
+                .unwrap();
         let key = format!("0x{}", "44".repeat(32));
         let mut session = state.session().unwrap();
         populate_payment_reservation(session.state.record_mut(&key).unwrap());
@@ -4231,7 +4233,8 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let store =
-            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+            StateStore::initialize(&directory.path().join("state.json"), &state_domain(&config))
+                .unwrap();
         let mut state = store.session().unwrap().state.clone();
         let other = state.record_mut(&format!("0x{}", "22".repeat(32))).unwrap();
         other.phase = PaymentPhase::BidConfirmed;
@@ -4341,7 +4344,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         config.storage.state_file = directory.path().join("state.json");
 
-        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let state =
+            StateStore::initialize(&config.storage.state_file, &state_domain(&config)).unwrap();
         let error = resume_bidding(&state, [0x11; 32]).unwrap_err();
         assert!(
             error
@@ -4456,7 +4460,7 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let signer: PrivateKeySigner = format!("0x{}", "01".repeat(32)).parse().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )

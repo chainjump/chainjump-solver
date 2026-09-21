@@ -307,6 +307,11 @@ repository's isolated testing-only requester is not part of this production solv
   fixed `WorkingDirectory`, order the persistent mount before the service, and verify restart never
   overlaps two solver processes. Hard-kill the machine in each durable active phase and confirm the
   normal `run` command resumes every swap within the remaining protocol deadline.
+- For a new deployment, run `init-state` once before starting the service. Verify it writes an
+  owner-only checkpoint offline and refuses any existing state. The service command must use only
+  `run`. Remove a checkpoint in an unfunded fixture and verify startup fails before network clients
+  or wallet reconciliation; restore it and verify normal recovery. Never initialize empty state
+  to recover an existing deployment.
 - Verify the derived sibling `<state filename>.artifacts` namespace is a real directory, not a
   symlink, and contains no configuration, state, signer/requester key, wallet-password, reviewed-ELF,
   log, or unrelated export path. Confirm manual artifact commands expose no caller-selected output
@@ -317,10 +322,10 @@ repository's isolated testing-only requester is not part of this production solv
   replaced snapshot remains both in memory and at the state path, all further state access fails,
   and the runner stops without writing a stale snapshot. Confirm restart remains blocked while the
   directory cannot be synced and loads the replaced snapshot after storage recovers. Separately
-  start with multiple missing state-directory components and verify startup creates them one at a
+  initialize with multiple missing state-directory components and verify `init-state` creates them one at a
   time, synchronizes each containing directory before descending, and refuses to initialize state
   if any containing-directory sync exhausts its retries. Kill immediately after one `mkdir`, then
-  restart without a machine reboot and verify startup synchronizes that first existing component's
+  repeat initialization without a machine reboot and verify it synchronizes that first existing component's
   containing directory before trusting it or creating the next component.
 - Rehearse both bond-loss evidence paths: a confirmed live winning swap at its exact deadline and a
   confirmed `SwapExpired` event after terminal-state deletion. Verify `status` retains the exact

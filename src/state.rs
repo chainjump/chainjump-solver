@@ -1664,9 +1664,39 @@ pub struct StateSession<'a> {
 }
 
 impl StateStore {
-    /// Load or initialize the one state snapshot owned by this process.
+    /// Explicitly create the first durable snapshot for a new deployment.
+    /// Existing files, including invalid state, are never replaced.
+    pub fn initialize(path: &Path, domain: &StateDomain) -> Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => bail!(
+                "solver state already exists at {}; refusing to initialize it",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("checking initial solver state path"),
+        }
+        let state = SolverState::new(domain);
+        state.validate(domain)?;
+        prepare_state_directory_with(parent_directory(path), &OperatingSystemStatePersistence)?;
+        match persist_state_with(path, &state, &OperatingSystemStatePersistence, StateWrite::Create) {
+            Ok(_) => Self::open(path, domain),
+            Err(PersistStateFailure::BeforeReplace(error)) => Err(error),
+            Err(PersistStateFailure::AfterReplace { error, .. }) => Err(error).context(
+                "initial solver state exists but directory durability is uncertain; preserve it and repair storage before starting",
+            ),
+        }
+    }
+
+    /// Load the existing state snapshot owned by this process.
     pub fn open(path: &Path, domain: &StateDomain) -> Result<Self> {
         let started = Instant::now();
+        // A lost checkpoint must never become an empty wallet reservation set.
+        fs::symlink_metadata(path).with_context(|| {
+            format!(
+                "opening existing solver state {}; use init-state only for a new deployment, and restore missing state for an existing one",
+                path.display()
+            )
+        })?;
         let parent = parent_directory(path);
         prepare_state_directory_with(parent, &OperatingSystemStatePersistence)?;
         ensure_not_symlink(path)?;
@@ -1679,30 +1709,24 @@ impl StateStore {
                 )
             })?;
 
-        let existed = path.exists();
-        let mut encoded_bytes = 0u64;
-        let mut state = if path.exists() {
-            let metadata = fs::metadata(path)
-                .with_context(|| format!("reading state metadata {}", path.display()))?;
-            ensure!(metadata.is_file(), "state path is not a regular file");
-            ensure_private_permissions(path, &metadata)?;
-            ensure!(
-                metadata.len() <= MAX_STATE_FILE_BYTES as u64,
-                "solver state file exceeds the 16 MiB limit"
-            );
-            encoded_bytes = metadata.len();
-            let encoded = fs::read(path)
-                .with_context(|| format!("reading solver state {}", path.display()))?;
-            decode_state(&encoded, path)?
-        } else {
-            SolverState::new(domain)
-        };
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("reading state metadata {}", path.display()))?;
+        ensure!(metadata.is_file(), "state path is not a regular file");
+        ensure_private_permissions(path, &metadata)?;
+        ensure!(
+            metadata.len() <= MAX_STATE_FILE_BYTES as u64,
+            "solver state file exceeds the 16 MiB limit"
+        );
+        let encoded_bytes = metadata.len();
+        let encoded =
+            fs::read(path).with_context(|| format!("reading solver state {}", path.display()))?;
+        let mut state = decode_state(&encoded, path)?;
         state.synchronize_next_evm_nonce()?;
         state.validate(domain)?;
         tracing::info!(
             event = "state_opened",
             state.path = %path.display(),
-            state.existed = existed,
+            state.existed = true,
             state.encoded_bytes = encoded_bytes,
             state.swap_count = state.swaps.len(),
             state.recovery_required = state.recovery_required(),
@@ -1775,7 +1799,9 @@ impl StateSession<'_> {
             Ok(())
         })()
         .map_err(PersistStateFailure::BeforeReplace)
-        .and_then(|()| persist_state_with(&self.store.path, &next, persistence));
+        .and_then(|()| {
+            persist_state_with(&self.store.path, &next, persistence, StateWrite::Replace)
+        });
         let encoded_bytes = match result {
             Ok(encoded_bytes) => encoded_bytes,
             Err(PersistStateFailure::BeforeReplace(error)) => {
@@ -1872,6 +1898,12 @@ trait StatePersistence {
 
 struct OperatingSystemStatePersistence;
 
+#[derive(Clone, Copy)]
+enum StateWrite {
+    Create,
+    Replace,
+}
+
 impl StatePersistence for OperatingSystemStatePersistence {
     fn sync_directory(&self, directory: &File) -> std::io::Result<()> {
         directory.sync_all()
@@ -1882,6 +1914,7 @@ fn persist_state_with<P: StatePersistence>(
     path: &Path,
     state: &SolverState,
     persistence: &P,
+    write: StateWrite,
 ) -> std::result::Result<usize, PersistStateFailure> {
     let prepared = (|| -> Result<_> {
         let encoded = serde_json::to_vec_pretty(state).context("encoding solver state")?;
@@ -1914,11 +1947,13 @@ fn persist_state_with<P: StatePersistence>(
     .map_err(PersistStateFailure::BeforeReplace)?;
 
     let (encoded, directory, temporary) = prepared;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("replacing solver state {}", path.display()))
-        .map_err(PersistStateFailure::BeforeReplace)?;
+    match write {
+        StateWrite::Create => temporary.persist_noclobber(path),
+        StateWrite::Replace => temporary.persist(path),
+    }
+    .map_err(|error| error.error)
+    .with_context(|| format!("persisting solver state {}", path.display()))
+    .map_err(PersistStateFailure::BeforeReplace)?;
 
     let parent = parent_directory(path);
     if let Err(error) = sync_state_directory_with_retry(persistence, &directory, parent)
@@ -2412,7 +2447,11 @@ mod tests {
 
     impl StateStore {
         fn open(path: &Path, domain: &StateDomain) -> anyhow::Result<Self> {
-            let repository = super::StateStore::open(path, domain)?;
+            let repository = if path.exists() {
+                super::StateStore::open(path, domain)?
+            } else {
+                super::StateStore::initialize(path, domain)?
+            };
             let state = repository.session()?.state.clone();
             Ok(Self { repository, state })
         }
@@ -2506,7 +2545,7 @@ mod tests {
     }
 
     fn repository_with_bid(path: &Path) -> super::StateStore {
-        let repository = super::StateStore::open(path, &domain()).unwrap();
+        let repository = super::StateStore::initialize(path, &domain()).unwrap();
         let mut session = repository.session().unwrap();
         let record = session.state.record_mut(SWAP).unwrap();
         populate_bid(record, 0);
@@ -3002,7 +3041,7 @@ mod tests {
     }
 
     #[test]
-    fn state_store_open_creates_and_uses_a_missing_nested_directory() {
+    fn state_store_initialization_creates_and_uses_a_missing_nested_directory() {
         let root = tempfile::tempdir().unwrap();
         let path = root
             .path()
@@ -3010,7 +3049,7 @@ mod tests {
             .join("nested")
             .join("solver.json");
 
-        let repository = super::StateStore::open(&path, &domain()).unwrap();
+        let repository = super::StateStore::initialize(&path, &domain()).unwrap();
         let mut session = repository.session().unwrap();
         session.save().unwrap();
 
@@ -3722,6 +3761,108 @@ mod tests {
 
         state.swaps.get_mut(SWAP).unwrap().proof_submission_pending = false;
         state.ensure_new_bid_allowed().unwrap();
+    }
+
+    #[test]
+    fn missing_state_is_rejected_without_creating_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing/solver.json");
+        let error = super::StateStore::open(&path, &domain()).err().unwrap();
+        assert!(format!("{error:#}").contains("use init-state only for a new deployment"));
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn explicit_initialization_persists_private_state_before_returning() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new/deployment/solver.json");
+        drop(super::StateStore::initialize(&path, &domain()).unwrap());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let reopened = super::StateStore::open(&path, &domain()).unwrap();
+        let session = reopened.session().unwrap();
+        assert!(session.state.swaps.is_empty());
+        session.state.validate(&domain()).unwrap();
+    }
+
+    #[test]
+    fn initialization_never_replaces_existing_or_invalid_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        drop(repository_with_bid(&path));
+        let original = fs::read(&path).unwrap();
+        assert!(super::StateStore::initialize(&path, &domain()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&path, b"interrupted or invalid checkpoint").unwrap();
+        assert!(super::StateStore::initialize(&path, &domain()).is_err());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"interrupted or invalid checkpoint"
+        );
+    }
+
+    #[test]
+    fn initialization_rejects_dangling_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let target = directory.path().join("absent.json");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(super::StateStore::initialize(&path, &domain()).is_err());
+        assert!(path.is_symlink());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn initial_snapshot_never_overwrites_a_checkpoint_created_during_the_write() {
+        struct ConcurrentCreation<'a>(&'a Path);
+
+        impl StatePersistence for ConcurrentCreation<'_> {
+            fn before_replace(&self) -> std::io::Result<()> {
+                fs::write(self.0, b"concurrent checkpoint")
+            }
+
+            fn sync_directory(&self, directory: &fs::File) -> std::io::Result<()> {
+                directory.sync_all()
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        assert!(
+            super::persist_state_with(
+                &path,
+                &SolverState::new(&domain()),
+                &ConcurrentCreation(&path),
+                super::StateWrite::Create,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent checkpoint");
+    }
+
+    #[test]
+    fn initial_snapshot_survives_uncertain_directory_durability() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let persistence =
+            FaultingStatePersistence::fail_directory_syncs(STATE_DIRECTORY_SYNC_ATTEMPTS);
+        let result = super::persist_state_with(
+            &path,
+            &SolverState::new(&domain()),
+            &persistence,
+            super::StateWrite::Create,
+        );
+        assert!(matches!(
+            result,
+            Err(super::PersistStateFailure::AfterReplace { .. })
+        ));
+        let original = fs::read(&path).unwrap();
+        // Once storage recovers, normal open repairs durability and preserves the checkpoint.
+        assert!(super::StateStore::initialize(&path, &domain()).is_err());
+        drop(super::StateStore::open(&path, &domain()).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

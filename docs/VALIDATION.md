@@ -1,5 +1,32 @@
 # Local validation record
 
+## Explicit state initialization (2026-09-21 UTC)
+
+Normal state opens require an existing checkpoint. The autonomous runner validates it before
+creating network clients, so missing state cannot reach wallet reservation reconciliation.
+The separate offline `init-state` command writes and synchronizes the first owner-only snapshot
+without overwriting any existing file, including one created concurrently. It is a one-time
+setup command and must never be included in service restart commands.
+
+- `cargo test --locked --offline --workspace --all-targets -j 2 -- --test-threads=1`:
+  all 339 tests passed (287 core unit, three core integration, 41 SP1 adapter, and eight adapter
+  binary/integration tests), with no failures or ignored tests.
+- New regressions cover missing and lost checkpoints, durable initialization, existing/invalid
+  checkpoints, dangling symlinks, a competing checkpoint created during publication, and
+  exhausted initial directory-sync retries. Binary tests exercise offline initialization without
+  wallet/prover credentials, repeated initialization refusal, and startup rejection before network
+  clients or wallet reconciliation. Existing recovery fixtures explicitly initialize once and
+  reopen their saved checkpoints when simulating a restart.
+- `cargo clippy --release --locked --offline --workspace --all-targets -j 2 -- -D warnings`:
+  passed. Only the existing upstream `proc-macro-error2` future-compatibility notice remains.
+- Rust formatting and `git diff --check` passed.
+
+Cargo validation ran with only loopback networking available. No dependency, durable-state format,
+contract, guest ELF, or program key changed. The deployment harness is updated separately to call
+`init-state` only at fresh-suite setup and to require existing state for every process start.
+No live checkpoint was initialized or rewritten, and no live solver, wallet RPC, payment,
+network proof, or deployment test was started.
+
 ## Five-times admission-policy headroom (2026-09-10 UTC)
 
 The checked-in solver configuration now selects `maximum_difficulty_multiplier = 5` while the

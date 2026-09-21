@@ -420,7 +420,7 @@ mod tests {
         let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         config.monero.output_target_count = 2;
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x22)),
         )
@@ -487,7 +487,7 @@ mod tests {
         let mut config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         config.monero.output_target_count = 1;
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x22)),
         )
@@ -522,7 +522,7 @@ mod tests {
     async fn pooled_rebalance_reapplies_its_source_without_halting_bids() {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x22)),
         )
@@ -589,7 +589,7 @@ mod tests {
     async fn one_canonical_successor_clears_rebalance_without_waiting_for_unlock() {
         let config: Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x22)),
         )

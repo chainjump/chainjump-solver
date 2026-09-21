@@ -3477,7 +3477,7 @@ mod tests {
     fn retry_state() -> (tempfile::TempDir, StateStore, [u8; 32], B256) {
         let config = config();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x44)),
         )

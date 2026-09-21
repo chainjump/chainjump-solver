@@ -249,7 +249,7 @@ async fn discovery_fills_two_idle_slots_instead_of_returning_two_running_duplica
     let rpc = RpcFixture::new();
     let (config, clients) = clients(&rpc.url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -347,7 +347,7 @@ async fn discovery_skips_expired_history_before_header_reads_even_after_cache_pr
         let (config, mut clients) = clients(&rpc.url).await;
         clients.deployment.auction_seconds = 60;
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x55)),
         )
@@ -424,7 +424,7 @@ async fn discovery_keeps_canonical_hash_and_auction_timestamp_checks_for_live_ev
         );
         let (config, clients) = clients(&rpc.url).await;
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x55)),
         )
@@ -449,7 +449,7 @@ async fn same_block_value_order_reaches_resource_admission_without_per_intent_rp
     let rpc = RpcFixture::with_principals([1, 2, 3, 4_000, 10_000].map(U256::from));
     let (config, clients) = clients(&rpc.url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -511,7 +511,7 @@ async fn rejected_high_value_worker_releases_resource_priority_to_the_next_candi
     let rpc = RpcFixture::with_principals([1, 2, 3, 4, 10_000].map(U256::from));
     let (config, clients) = clients(&rpc.url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -560,7 +560,7 @@ async fn principal_mismatch_is_retryable_and_cannot_poison_an_intents_rejection(
     let rpc = RpcFixture::new();
     let (config, clients) = clients(&rpc.url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -599,7 +599,7 @@ async fn permanently_invalid_workers_release_all_slots_and_discovery_reaches_the
     let rpc = RpcFixture::new();
     let (config, clients) = clients(&rpc.url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -651,7 +651,7 @@ async fn rpc_failure_releases_a_worker_as_retryable_not_permanently_rejected() {
     drop(listener);
     let (config, clients) = clients(&url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -695,7 +695,7 @@ async fn replacement_tip_never_poisons_original_intents_rejection_cache() {
     let rpc = RpcFixture::new();
     let (config, clients) = clients(&rpc.url).await;
     let directory = tempfile::tempdir().unwrap();
-    let state = StateStore::open(
+    let state = StateStore::initialize(
         &directory.path().join("state.json"),
         &config.state_domain_for_signer(Address::repeat_byte(0x55)),
     )
@@ -794,7 +794,7 @@ async fn undersize_workers_release_priority_and_stay_rejected_after_the_cooldown
         }
         clients.prices = PriceOracle::with_test_quote(&config.pricing, "1", "1");
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(Address::repeat_byte(0x55)),
         )

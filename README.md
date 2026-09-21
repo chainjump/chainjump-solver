@@ -440,15 +440,23 @@ network's block production.
 
 ## Safe workflow
 
-Build once, then start the solver with one command:
+Build once, explicitly initialize state for a new deployment, then start the solver:
 
 ```bash
 cargo build --release --locked -p chainjump-solver-sp1 --bins
+./target/release/chainjump-solver init-state
 ./target/release/chainjump-solver run
 ```
 
 That uses the default `config/solver.toml`; pass `--config PATH` only when the production file lives
 elsewhere.
+
+`init-state` creates and syncs an empty checkpoint bound to the configured deployment and
+Ethereum signer, then exits without network access or starting the solver. It refuses to
+replace any existing file. Run it only once for a new deployment. Normal runs and stateful
+diagnostics require existing state; a missing checkpoint is an error, never permission to
+forget active swaps or release wallet reservations. Recover the original state after loss;
+do not initialize a replacement. Service start/restart commands must contain only `run`.
 
 The `run --deployment-test-hold-after-bid` option is test instrumentation for the separate
 deployment harness. It pauses each swap after its bid is durably confirmed and before award

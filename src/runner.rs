@@ -104,11 +104,11 @@ async fn run_inner(
         state.path = %config.storage.state_file.display(),
         "autonomous runner is initializing"
     );
-    let clients = Arc::new(ProcessClients::new(config).await?);
     let state = Arc::new(StateStore::open(
         &config.storage.state_file,
         &config.state_domain()?,
     )?);
+    let clients = Arc::new(ProcessClients::new(config).await?);
     cleanup_finished_swaps(config, &state)?;
     arm_recovery_after_restart(&state)?;
     report_bond_loss_halt(&state)?;
@@ -2063,7 +2063,8 @@ mod tests {
         let config = config();
         let directory = tempfile::tempdir().unwrap();
         let store =
-            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+            StateStore::initialize(&directory.path().join("state.json"), &state_domain(&config))
+                .unwrap();
         let mut state = store.session().unwrap().state.clone();
 
         let later = format_swap_id([0x02; 32]);
@@ -2086,7 +2087,8 @@ mod tests {
         let config = config();
         let directory = tempfile::tempdir().unwrap();
         let store =
-            StateStore::open(&directory.path().join("state.json"), &state_domain(&config)).unwrap();
+            StateStore::initialize(&directory.path().join("state.json"), &state_domain(&config))
+                .unwrap();
         let mut state = store.session().unwrap().state.clone();
 
         let earlier = format_swap_id([0x04; 32]);
@@ -2117,7 +2119,8 @@ mod tests {
         let mut config = config();
         let directory = tempfile::tempdir().unwrap();
         config.storage.state_file = directory.path().join("state.json");
-        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let state =
+            StateStore::initialize(&config.storage.state_file, &state_domain(&config)).unwrap();
         let swap_id = [0x06; 32];
         add_terminal_proof_tombstone(&state, swap_id);
 
@@ -2140,7 +2143,8 @@ mod tests {
         let mut config = config();
         let directory = tempfile::tempdir().unwrap();
         config.storage.state_file = directory.path().join("state.json");
-        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let state =
+            StateStore::initialize(&config.storage.state_file, &state_domain(&config)).unwrap();
         let swap_id = [0x07; 32];
         add_terminal_proof_tombstone(&state, swap_id);
 
@@ -2160,7 +2164,8 @@ mod tests {
         let mut config = config();
         let directory = tempfile::tempdir().unwrap();
         config.storage.state_file = directory.path().join("state.json");
-        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
+        let state =
+            StateStore::initialize(&config.storage.state_file, &state_domain(&config)).unwrap();
         let swap_id = [0x08; 32];
         add_terminal_proof_tombstone(&state, swap_id);
         {
@@ -2208,7 +2213,7 @@ mod tests {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )
@@ -2246,7 +2251,7 @@ mod tests {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )
@@ -2273,7 +2278,7 @@ mod tests {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )
@@ -2316,7 +2321,7 @@ mod tests {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )
@@ -2350,7 +2355,7 @@ mod tests {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )
@@ -2381,7 +2386,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
         config.storage.state_file = path.clone();
-        let state = StateStore::open(&path, &domain).unwrap();
+        let state = StateStore::initialize(&path, &domain).unwrap();
         install_committed_record(&state, &config, &signer, PaymentPhase::ProofReady);
         let event = settlement_event(TEST_PAYMENT, 0x95);
         assert!(mark_settled_from_event(&state, TEST_SWAP, TEST_PAYMENT, &event).unwrap());
@@ -2424,7 +2429,7 @@ mod tests {
         let config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
-        let state = StateStore::open(
+        let state = StateStore::initialize(
             &directory.path().join("state.json"),
             &config.state_domain_for_signer(signer.address()),
         )
@@ -2464,7 +2469,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
         let domain = config.state_domain_for_signer(signer.address());
-        let state = StateStore::open(&path, &domain).unwrap();
+        let state = StateStore::initialize(&path, &domain).unwrap();
         install_committed_record(&state, &config, &signer, PaymentPhase::PaymentRelayed);
         let other_txid = [0xa2; 32];
         let event = settlement_event(other_txid, 0x98);

@@ -42,6 +42,9 @@ enum Command {
     },
     /// Validate configuration without contacting any network.
     CheckConfig,
+    /// Initialize durable state for a new deployment, without network access.
+    /// Refuses to overwrite any existing state; never use this to recover lost state.
+    InitState,
     /// Print non-secret durable state for one swap.
     Status { swap_id: String },
     /// Acknowledge one investigated bond loss; all losses must be acknowledged before new bids.
@@ -128,6 +131,14 @@ async fn main() -> Result<()> {
             } => run(&config, Arc::new(Sp1ProofService::new()?)).await?,
             Command::CheckConfig => {
                 unreachable!("check-config returned before logging initialization")
+            }
+            Command::InitState => {
+                StateStore::initialize(&config.storage.state_file, &config.state_domain()?)?;
+                println!(
+                    "solver state initialized: {}",
+                    config.storage.state_file.display()
+                );
+                println!("solver started: no");
             }
             Command::Status { swap_id } => {
                 let state = open_state(&config)?;
@@ -274,6 +285,7 @@ impl Command {
         match self {
             Self::Run { .. } => "run",
             Self::CheckConfig => "check-config",
+            Self::InitState => "init-state",
             Self::Status { .. } => "status",
             Self::ResumeBidding { .. } => "resume-bidding",
             Self::RecoverTerminalPayment { .. } => "recover-terminal-payment",

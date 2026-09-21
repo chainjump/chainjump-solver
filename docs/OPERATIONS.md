@@ -52,7 +52,11 @@ solver retain their deployment attestations.
    a symlink. Keep configuration, state, signer/requester keys, wallet password, reviewed ELF, logs,
    and unrelated exports outside it. Artifact-producing diagnostic commands accept only a swap ID
    and use the same deterministic destinations as `run`.
-10. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
+10. For a new deployment only, run `chainjump-solver --config <path> init-state` once. This
+    creates and syncs the initial checkpoint without network access and refuses any existing
+    state path. Never use it to recover a lost checkpoint. Service restarts must use the existing
+    state and must not invoke initialization.
+11. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
    read-only `preflight` command separately only when retaining its JSON as operational evidence.
 
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
@@ -371,6 +375,13 @@ configured path is relative, set a fixed systemd `WorkingDirectory`. Put the per
 mount ahead of the service and do not allow an old and replacement solver process to overlap. A
 short host restart then resumes every durable active swap automatically; elapsed chain time still
 counts against each immutable settlement deadline.
+
+Normal state opens reject a missing checkpoint before creating directories. `run` opens and
+validates state before initializing network clients, so a missing checkpoint cannot reach
+wallet reservation reconciliation. `init-state` is a separate offline setup command; it uses
+a no-overwrite publication of a fully synced snapshot, then syncs the containing directory.
+If initial directory synchronization fails, preserve the created checkpoint and repair storage;
+do not remove it merely to repeat initialization.
 
 Pricing, exchange, preflight, and pre-bid prover-readiness failures are candidate-admission
 failures, not fatal process failures. They stop exposure without delaying a won swap. Conversely,

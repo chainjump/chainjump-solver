@@ -2,20 +2,17 @@
 Description=Chainjump solver
 Wants=network-online.target chainjump-wallet-rpc.service
 After=network-online.target chainjump-wallet-rpc.service
-RequiresMountsFor=/var/lib/chainjump-solver
 StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-User=chainjump
-Group=chainjump
-WorkingDirectory=/var/lib/chainjump-solver
+User=root
+WorkingDirectory=/path/to/chainjump-solver
 UMask=0077
-ExecStart=/opt/chainjump-solver/bin/chainjump-solver --config /etc/chainjump-solver/solver.toml run
+ExecStart=/path/to/chainjump-solver/target/release/chainjump-solver --config /path/to/chainjump-solver/config/solver.toml run
 Restart=always
 RestartSec=5s
 KillSignal=SIGINT
-TimeoutStopSec=30s
 
 [Install]
 WantedBy=multi-user.target

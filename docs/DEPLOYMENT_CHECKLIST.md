@@ -302,7 +302,7 @@ repository's isolated testing-only requester is not part of this production solv
   responses, EVM nonce ambiguity, reorg rejection, deadline loss, backup restoration, and process
   restart without real funds. Every normal restart must resume through the same `run` command,
   without operator-selected phase commands.
-- Configure the service manager to use the same dedicated OS user, configuration, persistent state
+- Configure the service manager to use the same OS account (including root), configuration, persistent state
   and key paths, wallet account, and artifact filesystem on every start. Use absolute paths or a
   fixed `WorkingDirectory`, order the persistent mount before the service, and verify restart never
   overlaps two solver processes. Hard-kill the machine in each durable active phase and confirm the

@@ -151,9 +151,11 @@ path contains a secret.
 
 The `[logging]` section controls both production binaries. It defaults to `level = "debug"`,
 `format = "json"`, `redact_urls = false`, and stderr output when the section is omitted. The example
-additionally appends every event to `state/solver.log`. Debug is deliberately detailed during early
-deployment: it records per-swap phases and actions, state-save deltas, provider tips and selection, RPC
-method/status/size/timing metadata, quotes and checked arithmetic, monetary amounts, block and
+leaves direct file output disabled. The [fresh deployment guide](docs/FRESH_DEPLOYMENT.md) installs
+a persistent `chainjump` journal with a configurable 5 GiB retention budget for the solver and wallet
+RPC service output. Debug is deliberately detailed during early deployment: it records per-swap
+phases and actions, state-save deltas, provider tips and selection, RPC method/status/size/timing
+metadata, quotes and checked arithmetic, monetary amounts, block and
 transaction identifiers, serialized-operation queue time, retry decisions, and the complete SP1
 request/candidate lifecycle. Ethereum and Monero failures include the server-supplied JSON-RPC
 error message and optional error data. Non-success HTTP and JSON-decoding failures include the
@@ -177,8 +179,9 @@ addition to balances, amounts, public identities, txids, request IDs, deadlines,
 and filesystem paths. Protect stderr/journal access accordingly. A direct log file is created mode
 `0600` on Unix and an existing public, symlinked, or non-regular target is rejected. Its directory
 must already exist. File output is synchronous and append-mode; the solver does not rotate or delete
-it. Prefer service-manager journal rotation, or restart a drained solver when rotating the direct
-file so its open handle is replaced. Monitor both log and state/artifact filesystem capacity. See
+it, and the journal budget does not cover it. Use the documented journal deployment for automatic
+retention. If opting into a direct file, restart a drained solver when rotating it so its open handle
+is replaced. Monitor both log and state/artifact filesystem capacity. See
 [docs/OPERATIONS.md](docs/OPERATIONS.md) before collecting incident data.
 
 `contract_code_keccak` is the Keccak-256 of the actual deployed runtime, including constructor
@@ -440,8 +443,8 @@ network's block production.
 
 ## Safe workflow
 
-For a fresh dedicated host, follow the short [deployment guide](docs/FRESH_DEPLOYMENT.md),
-including its solver and wallet RPC systemd units.
+For a fresh dedicated host, follow the [deployment guide](docs/FRESH_DEPLOYMENT.md),
+including its solver and wallet RPC systemd units and persistent journal policy.
 
 Build once, explicitly initialize state for a new deployment, then start the solver:
 

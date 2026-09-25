@@ -121,23 +121,86 @@ balances, amounts, provider hosts, local paths, and timing. Restrict both direct
 service-journal access to the solver operator and include them in the host's encrypted incident-data
 policy.
 
-Direct file output is synchronous, append-mode, and owner-only. Startup rejects a missing or
-symlinked parent, a symlink/non-regular target, or an existing file accessible by group/others. The
+Fresh installations use the [systemd deployment guide](FRESH_DEPLOYMENT.md): JSON/debug output goes
+to stderr, `logging.file` is omitted, and both service units use `LogNamespace=chainjump`. The
+[namespace policy](systemd/journald@chainjump.conf) keeps persistent, compressed journals with an
+initial 5 GiB budget, 128 MiB rotation files, a 10 GiB free-space reserve and a one-second sync
+interval. Adjust the budget for the host; active files make it approximate rather than an exact
+quota. The namespace policy disables rate limiting and age-based expiry for early diagnostics;
+older archived files still expire under space pressure. A noisy failure can therefore replace old
+history quickly. Monitor namespace usage and free space, and export relevant windows promptly.
+These limits exclude exports, state/artifacts, native Monero file logs and the default host journal.
+
+Use the namespace explicitly when reading process output:
+
+```sh
+sudo journalctl --namespace=chainjump -u chainjump-solver.service --follow --output=cat
+sudo journalctl --namespace=chainjump -u chainjump-wallet-rpc.service -b --no-pager
+sudo journalctl --namespace=chainjump --disk-usage
+```
+
+Persistent journal files live under `/var/log/journal/<machine-id>.chainjump/`. Previously stored
+entries remain readable across solver restarts and reboots, within the retention budget. A sudden
+power loss can lose the unsynced tail; a one-second sync interval is not a zero-loss guarantee.
+Maintain a separate copy of important incidents if evidence must survive disk failure. The solver's
+state and artifacts remain the authority for workflow recovery.
+
+For an incident, do not stop a committed swap merely to collect logs. Replace the path and UTC
+window below, creating the export on storage with enough room outside the managed artifact
+directory. The new directory and files are private to the invoking account. This exports both
+services' retained process output, with metadata, while recovery continues:
+
+```sh
+umask 077
+incident_dir=$(mktemp -d /path/to/private/chainjump-incident.XXXXXX)
+sudo journalctl --namespace=chainjump --sync
+sudo journalctl --namespace=chainjump --no-pager --output=export \
+  --since '2026-09-25 12:00:00 UTC' --until '2026-09-25 14:00:00 UTC' \
+  > "$incident_dir/chainjump.export"
+sudo journalctl --namespace=chainjump --no-pager --output=json --all \
+  --since '2026-09-25 12:00:00 UTC' --until '2026-09-25 14:00:00 UTC' \
+  > "$incident_dir/chainjump.jsonl"
+```
+
+Check each command's exit status; do not treat a partial export as complete. The `.export` file uses
+Journal Export Format for archival/import, while `.jsonl` contains journal records whose `MESSAGE`
+field holds solver JSON or a message fragment. `--all` prevents JSON export from replacing fields
+larger than 4,096 bytes with `null`. Native journal copies can be read offline with
+`journalctl --directory=/path/to/copied-journal-directory`; adding `--verify` checks their
+internal consistency, not whether every application event was captured. See the upstream
+[journalctl reference](https://www.freedesktop.org/software/systemd/man/252/journalctl.html).
+
+The policy keeps `LineMax=48K`: a large RPC error event can span several journal records. Preserve
+`_STREAM_ID`, `_LINE_BREAK`, cursors and timestamps in exports. For an event split at `line-max`,
+join consecutive `MESSAGE` fragments from that stream in journal order without inserting newlines
+before parsing the solver JSON. Do not assume each record is a complete solver event, or use
+`--output=cat` as the archival format. A retention or crash boundary may leave an incomplete event;
+keep it as evidence instead of silently discarding a parse failure. The journal does not promote
+JSON fields such as `level` and `swap_id` to native indexed fields, so retain all priorities for an
+incident and filter the reconstructed solver events afterward. See the
+[journal field reference](https://www.freedesktop.org/software/systemd/man/252/systemd.journal-fields.html).
+
+Also preserve relevant service-manager and kernel entries from the default host journal for the
+same UTC window: those are outside `chainjump`. Record binary/config hashes, service restart
+history, host clock status and affected `swap_id` values, then preserve the owner-only state file
+and managed artifacts separately. Directly invoked stopped-service diagnostics do not inherit the
+systemd unit's capture; preserve their stderr separately when collecting evidence. Never edit
+state based only on a log line, and redact evidence before sharing it outside the reviewed response
+team.
+
+If explicitly enabled, direct file output is synchronous, append-mode, and owner-only. Startup
+rejects a missing or symlinked parent, a symlink/non-regular target, or an existing file accessible
+by group/others. The
 logger does not `fsync` each event and logs are not durable workflow state; a kernel or storage
 failure can still lose the tail. It does not rotate, truncate, compress, or delete. A renamed file
 continues receiving writes through the old open descriptor, so rotation requires a process restart.
-Prefer journal-managed retention. If using the direct file, monitor capacity and rotate only after
+The journal's budget does not apply to this file. Monitor capacity and rotate only after
 all swaps are terminal and the solver is intentionally stopped; never overlap replacement
 processes. Do not use copy-truncate rotation because it can lose or reorder the exact incident tail.
 
-For an incident, do not stop a committed swap merely to collect logs. First preserve the current
-service journal and a read-only snapshot of the direct log while recovery continues. Record the UTC
-window, binary/config hashes, service restart history, host clock status, and the affected
-`swap_id`; then preserve the owner-only state file and managed artifacts separately. A copied log
-may end mid-event while the source is active, so copy it again after the swap reaches a terminal
-phase. Never edit state based only on a log line: durable state and canonical network evidence remain
-authoritative. Redact public operational metadata before sharing evidence outside the reviewed
-response team.
+If an incident also has a direct file, preserve a read-only snapshot while recovery continues.
+A copied log may end mid-event while the source is active, so copy it again after the swap reaches
+a terminal phase.
 
 ## State phases
 

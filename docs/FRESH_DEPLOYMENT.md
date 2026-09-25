@@ -1,11 +1,39 @@
-# Restart and reboot setup
+# Fresh machine deployment and restart setup
 
 Start with a built solver and working solver/wallet RPC
 [configurations](../README.md#configuration). Use your existing account, including
-root. Keep the configured state file, its `.artifacts` directory, keys, wallet files
-and passwords on persistent disk. Run only one solver instance.
+root, on a Linux host with systemd 252 or newer for the commands below. Keep the
+configured state file, its `.artifacts` directory, keys, wallet files and passwords
+on persistent disk. Run only one solver instance.
 
-1. For a new deployment only, run this once from the solver directory, using the
+The supplied services send stdout and stderr to the dedicated `chainjump` journal
+namespace. Journald stores, compresses and rotates that output automatically, without
+restarting the solver. Its initial disk budget is 5 GiB, shared by the solver and
+wallet RPC service output. Host/kernel logs remain in the normal system journal.
+
+1. In `config/solver.toml`, retain the example's `logging.level = "debug"`,
+   `logging.format = "json"` and `logging.stderr = true`. Leave `logging.file`
+   omitted. An enabled direct file receives another copy of every event and is
+   outside the journal's retention budget.
+2. Edit the [solver unit](systemd/chainjump-solver.service) and
+   [wallet RPC unit](systemd/chainjump-wallet-rpc.service): set `User=`, replace the
+   `/path/to/...` paths, and use each program's normal `WorkingDirectory=`.
+   Retain `StandardOutput=journal`, `StandardError=journal` and
+   `LogNamespace=chainjump` in both units. Wallet RPC must reopen the same wallet
+   without prompting and run without `--detach`. Any native Monero file logs
+   need their own retention settings; journald only manages the output it captures.
+3. Review the [journal policy](systemd/journald@chainjump.conf). Adjust
+   `SystemMaxUse=5G` for a different log budget and `SystemKeepFree=10G` for the
+   host's free-space reserve. Install the policy before the first service start.
+   From the repository, omit `sudo` if already root:
+
+   ```sh
+   sudo install -m 0644 docs/systemd/journald@chainjump.conf /etc/systemd/journald@chainjump.conf
+   sudo install -m 0644 docs/systemd/*.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   ```
+
+4. For a new deployment only, run this once from the solver directory, using the
    same account and configuration that the service will use:
 
    ```sh
@@ -13,16 +41,57 @@ and passwords on persistent disk. Run only one solver instance.
    ```
 
    Never add `init-state` to startup. Restore the original checkpoint if it is lost.
-2. Edit the [solver unit](systemd/chainjump-solver.service) and
-   [wallet RPC unit](systemd/chainjump-wallet-rpc.service): set `User=`, replace the
-   `/path/to/...` paths, and use each program's normal `WorkingDirectory=`.
-   Wallet RPC must reopen the same wallet without prompting and run without `--detach`.
-3. From the repository, install and enable both services. Omit `sudo` if already root:
+5. Enable and start both services. Systemd starts their journal namespace automatically:
 
    ```sh
-   sudo cp docs/systemd/*.service /etc/systemd/system/
    sudo systemctl enable --now chainjump-wallet-rpc.service chainjump-solver.service
    ```
 
 Both services restart exited processes after five seconds and start at boot.
 If you run a local `monerod`, enable automatic restart and boot startup for it too.
+
+## Check persistence and retrieve logs
+
+After startup, synchronize the namespace and inspect its disk usage and recent solver
+events. These commands do not invoke a second solver process:
+
+```sh
+sudo journalctl --namespace=chainjump --sync
+sudo journalctl --namespace=chainjump --disk-usage
+sudo journalctl --namespace=chainjump -u chainjump-solver.service -b -n 50 --no-pager
+```
+
+Confirm that journal files exist under `/var/log/journal/<machine-id>.chainjump/`
+on persistent storage. Do not accept a setup storing its only copy under `/run`.
+After the next planned reboot, confirm retained prior-boot entries with
+`sudo journalctl --namespace=chainjump -u chainjump-solver.service -b -1 --no-pager`.
+Plain `journalctl -u chainjump-solver.service` omits this namespace's process output.
+
+The policy rotates files at 128 MiB and deletes older archived files to respect the
+space limits. The budget is approximate because active files remain; it does not
+cover state/artifacts, Monero databases, exports or other journals. Age-based deletion
+and rate limiting are disabled for initial diagnostics, but high volume still shortens
+the retained history. Low free space can also reduce retention below the configured
+budget; other processes can consume the free-space reserve. Monitor both namespace
+usage and filesystem free space.
+
+`SyncIntervalSec=1s` reduces the unsynced tail; it cannot guarantee every final event
+survives sudden power loss or a disk fault. Export important incident windows before
+retention removes them. See [logging and incident evidence](OPERATIONS.md#logging-and-incident-evidence)
+for exports that preserve metadata and large-message fragments.
+
+## Later changes and existing installations
+
+For an existing solver, wait until all swaps are terminal and stop the solver before
+changing its configuration or service unit. Preserve any old `solver.log` as incident
+evidence, then omit `logging.file`, install these files, reload systemd and restart the
+services. Do not run `init-state` again. The old file is not imported into the journal
+or deleted automatically. Preserve identity, state and artifact paths throughout.
+
+For a later change to the installed journal policy alone, apply it with
+`sudo systemctl restart systemd-journald@chainjump.service`. Use a restart, not a
+separate stop/start, to preserve service logging streams. No solver restart is needed
+for retention changes or routine rotation. Export any needed history before lowering
+the budget. See the upstream [journal settings](https://www.freedesktop.org/software/systemd/man/252/journald.conf.html)
+and [journal service](https://www.freedesktop.org/software/systemd/man/252/systemd-journald.service.html)
+references for the underlying behavior.

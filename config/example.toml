@@ -42,20 +42,22 @@ format = "json"
 # solver-authored fields are logged.
 redact_urls = false
 
-# Also write every event synchronously to stderr, where a service manager can
-# capture it. File and stderr writes happen inline to minimize missing context
-# around a crash; sustained debug logging therefore has deliberate I/O cost.
+# Write every event synchronously to stderr. The supplied systemd units capture
+# it in the persistent chainjump journal; docs/FRESH_DEPLOYMENT.md installs its
+# bounded retention policy. Writes happen inline, so sustained debug logging
+# has an I/O cost.
 stderr = true
 
 # Optional append-mode log file shared by chainjump-solver and chainjump-prover.
-# Omit this key to disable direct file output. Its parent directory must already
+# Leave this key omitted for the systemd deployment: the journal's size limit
+# does not cover a separate file. If explicitly enabled, its parent must already
 # exist and must not be a symlink. A new file is created owner-only (0600 on
 # Unix); an existing symlink, non-regular file, or group/world-accessible file
 # is rejected. The file must differ from the config, state, secret, and reviewed
 # guest ELF files, including aliases which resolve to the same path. The solver
 # does not rotate, truncate, compress, or delete logs: use external rotation
 # with a process restart so the append handle reopens, and monitor free space.
-file = "state/solver.log"
+# file = "state/solver.log"
 
 [ethereum]
 # Primary Ethereum mainnet JSON-RPC endpoint. Before every coherent read

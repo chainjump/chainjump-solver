@@ -27,12 +27,21 @@ fn account_diagnostic_does_not_initialize_ethereum_or_swap_state() {
 fn solver_binary_emits_private_parseable_json_log() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("state")).unwrap();
-    let config = format!("{}/../../config/example.toml", env!("CARGO_MANIFEST_DIR"));
+    // Direct file logging is optional; the deployment example uses stderr.
+    let config = directory.path().join("solver.toml");
+    let example = include_str!("../../../config/example.toml");
+    fs::write(
+        &config,
+        example.replacen("[logging]\n", "[logging]\nfile = \"state/solver.log\"\n", 1),
+    )
+    .unwrap();
     let swap_id = format!("0x{}", "00".repeat(32));
 
     let output = Command::new(env!("CARGO_BIN_EXE_chainjump-solver"))
         .current_dir(directory.path())
-        .args(["--config", &config, "status", &swap_id])
+        .arg("--config")
+        .arg(&config)
+        .args(["status", &swap_id])
         .output()
         .unwrap();
     assert!(!output.status.success());

@@ -1083,10 +1083,7 @@ mod tests {
         assert_eq!(config.logging.format, super::LogFormat::Json);
         assert!(!config.logging.redact_urls);
         assert!(config.logging.stderr);
-        assert_eq!(
-            config.logging.file.as_deref(),
-            Some(Path::new("state/solver.log"))
-        );
+        assert!(config.logging.file.is_none());
         assert_eq!(config.policy.maximum_concurrent_swaps, 4);
         assert_eq!(config.monero.output_target_count, 100);
         assert_eq!(config.settlement_reserve_seconds().unwrap(), 3_420);

@@ -3072,7 +3072,6 @@ async fn query_quote(
         maximum_price_per_pgu_wei,
         params.tick_size,
         &params.max_price_per_pgu,
-        &params.network_floor_price_per_pgu,
     )?;
     let base_fee = parse_u64(&params.base_fee, "Groth16 base fee")?;
     let maximum_cost = maximum_proof_request_cost(
@@ -3185,7 +3184,6 @@ fn validate_network_price_cap(
     maximum_price_per_pgu_wei: u64,
     tick_size: u64,
     rpc_max_price_per_pgu: &str,
-    rpc_network_floor_price_per_pgu: &str,
 ) -> Result<u64> {
     ensure!(
         maximum_price_per_pgu_wei != 0,
@@ -3197,17 +3195,7 @@ fn validate_network_price_cap(
         "configured proof price cap is not aligned to the network tick"
     );
     let suggested_price = parse_u64(rpc_max_price_per_pgu, "RPC suggested max price per PGU")?;
-    // Older servers omit the optional protocol addition, yielding an empty string.
-    let network_floor = if rpc_network_floor_price_per_pgu.is_empty() {
-        0
-    } else {
-        parse_u64(rpc_network_floor_price_per_pgu, "RPC minimum price per PGU")?
-    };
-    ensure!(
-        maximum_price_per_pgu_wei >= network_floor,
-        "configured proof price cap is below the network minimum; refusing to raise the operator's cap"
-    );
-    // SP1 SDK 6.10.0 uses this suggestion only when no explicit cap is supplied.
+    // SP1 SDK 6.3.1 uses this server value only when no explicit cap is supplied.
     // It is a suggested maximum, not a minimum bid or a mandatory clearing price.
     // Keep the operator's exact signed cap; the market and total-cost checks
     // remain authoritative and a lower cap can still leave an auction unfilled.
@@ -3813,7 +3801,7 @@ mod tests {
         assert_eq!(cap, 1_000_000_000);
         for suggestion in ["660000000", "1000000000", "2000000000"] {
             assert_eq!(
-                validate_network_price_cap(cap, 10_000_000, suggestion, "").unwrap(),
+                validate_network_price_cap(cap, 10_000_000, suggestion).unwrap(),
                 suggestion.parse::<u64>().unwrap()
             );
         }
@@ -3832,25 +3820,11 @@ mod tests {
 
     #[test]
     fn explicit_price_cap_retains_tick_and_parameter_validation() {
-        assert!(validate_network_price_cap(0, 10_000_000, "2000000000", "").is_err());
-        assert!(validate_network_price_cap(1_000_000_000, 0, "2000000000", "").is_err());
-        assert!(validate_network_price_cap(1_000_000_001, 10_000_000, "2000000000", "").is_err());
+        assert!(validate_network_price_cap(0, 10_000_000, "2000000000").is_err());
+        assert!(validate_network_price_cap(1_000_000_000, 0, "2000000000").is_err());
+        assert!(validate_network_price_cap(1_000_000_001, 10_000_000, "2000000000").is_err());
         for malformed in ["", "invalid", "-1", "18446744073709551616"] {
-            assert!(validate_network_price_cap(1_000_000_000, 10_000_000, malformed, "").is_err());
-        }
-    }
-
-    #[test]
-    fn network_floor_never_raises_the_signed_operator_cap() {
-        let cap = 1_000_000_000;
-        for floor in ["", "0", "900000000", "1000000000"] {
-            assert_eq!(
-                validate_network_price_cap(cap, 10_000_000, "2000000000", floor).unwrap(),
-                2_000_000_000
-            );
-        }
-        for floor in ["1000000001", "invalid", "-1", "18446744073709551616"] {
-            assert!(validate_network_price_cap(cap, 10_000_000, "2000000000", floor).is_err());
+            assert!(validate_network_price_cap(1_000_000_000, 10_000_000, malformed).is_err());
         }
     }
 

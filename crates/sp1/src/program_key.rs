@@ -109,7 +109,7 @@ pub fn load() -> Result<SP1VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use sp1_sdk::{Elf, Prover as _, ProverClient, ProvingKey as _};
+    use sp1_sdk::{Prover as _, ProverClient, SP1Proof, SP1ProofWithPublicValues, SP1PublicValues};
 
     use super::*;
 
@@ -174,19 +174,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embedded_key_reproduces_from_the_current_guest() {
+    async fn retained_network_proof_verifies_with_its_historical_key_without_setup() {
         crate::prover::ensure_release_circuit_mode().unwrap();
-        let elf = include_bytes!(concat!(
+        let historical: ProgramKeyArtifact = serde_json::from_slice(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../chainjump/artifacts/chainjump-program"
+            "/../../artifacts/chainjump-program-key-sp1-6.3.1.json"
+        )))
+        .unwrap();
+        let key = historical.verifying_key;
+        let proof_bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../chainjump/evidence/current-network-proof/proof.bin"
         ));
-        let key = load().unwrap();
-        let prover = ProverClient::builder().light().build().await;
-        let derived = prover.setup(Elf::from(elf.to_vec())).await.unwrap();
-        assert_eq!(derived.verifying_key().bytes32(), key.bytes32());
         assert_eq!(
-            encode(elf, derived.verifying_key().clone()).unwrap(),
-            PROGRAM_KEY_BYTES
+            hex::encode(Sha256::digest(proof_bytes)),
+            "29ef3bdbd1795bc11d155f985dfd92680a02120e336e2598a99bda00c53c0830"
         );
+        let proof: SP1ProofWithPublicValues =
+            crate::proof_network::decode_saved_sdk_proof_bounded(proof_bytes.to_vec())
+                .await
+                .unwrap();
+        let journal = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../chainjump/evidence/current-network-proof/public-values.hex"
+        ));
+        let mut journal = hex::decode(journal.trim().trim_start_matches("0x")).unwrap();
+        assert_eq!(journal.len(), 352);
+        assert_eq!(proof.public_values.as_slice(), journal);
+        assert!(matches!(proof.proof, SP1Proof::Groth16(_)));
+        assert!(proof.bytes().starts_with(&crate::SP1_GROTH16_SELECTOR));
+        let prover = ProverClient::builder().light().build().await;
+        prover.verify(&proof, &key, None).unwrap();
+        assert!(prover.verify(&proof, &load().unwrap(), None).is_err());
+        journal[0] ^= 1;
+        let mut changed_proof = proof;
+        changed_proof.public_values = SP1PublicValues::from(&journal);
+        assert!(prover.verify(&changed_proof, &key, None).is_err());
     }
 }

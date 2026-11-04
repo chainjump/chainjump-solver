@@ -10,12 +10,12 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `e8ae36295a0ccc82c122486efdae737fce7be64a`, and the pinned `randomx-sp1` revision.
+  `580458917f22f206448d03af346aca75faacbf51`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Reproduce the embedded public program key with the offline `program-key --check`
   command in [artifacts/README.md](../artifacts/README.md). Require byte-for-byte
-  agreement and the release test deriving the key from the current ELF.
+  agreement; the retained historical-proof test uses its original SP1 6.3.1 key.
   Guest or SP1 setup changes require a newly reviewed artifact and updated pins;
   ordinary solver restarts do not generate keys.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -35,15 +35,19 @@ a gate that calls for independent evidence.
   hash `0x34a2db1155acd42d2d3940e75d722f3943e04fbd280842b35717eb24458d0796`.
 - Obtain and verify a fresh Groth16 proof for these exact identities and the 352-byte journal, with
   SP1 6.10.0 local verification, read-only Ethereum-mainnet gateway verification, and successful
-  production-settlement fork tests. This gate is pending for SP1 6.10.0. A fresh bundle must be retained
-  under `../chainjump/evidence/current-network-proof` before closing it.
+  production-settlement fork tests. The retained SP1 6.3.1 evidence under
+  `../chainjump/evidence/current-network-proof` and earlier archived proofs
+  do not satisfy this gate for the upgraded guest.
 - Confirm the measured 6,504,527,758 cycles and 7,877,040,142 PGU fit the hardcoded release limits
   and configured latency, price, and total-cost caps.
 
-No proof is retained for the SP1 6.10.0 candidate. Older guest artifacts and
-proof bundles have been removed. Fresh proof validation is required before
-deployment. The protocol repository's isolated release requester is separate
-from this production solver.
+The SP1 6.10.0 proof gate is pending. The preceding SP1 6.3.1 v0.5 gate passed
+on 2026-09-06. Request
+`0x1cccc0d3eee0353b6c6b0373a9793080dfebcc02557aa03f0cdcccddc848ca22`
+passed local SP1 verification and gateway/production-settlement fork checks
+through two Ethereum providers. Recheck retained evidence before deployment;
+that proof does not cover the rebuilt SP1 6.10.0 guest identities. The protocol
+repository's isolated testing-only requester is not part of this production solver.
 
 ## 3. Deploy and bind the immutable contract
 
@@ -52,8 +56,7 @@ from this production solver.
 - The deployment must include the recipient-bound output nullifier:
   `usedOutputKey(bytes32)` takes `keccak256(abi.encode(recipientAddress, outputKey))`.
   Its unchanged selector does not distinguish the earlier raw-key behavior. Pin the reviewed
-  runtime and SP1 6.10.0 guest identity for the new contract. The contract's
-  immutable program key must match this release's rebuilt ELF.
+  runtime and the upgraded SP1 6.10.0 guest key for the new contract.
 
 - Follow `../chainjump/docs/DEPLOYMENT.md`; independently review constructor values, deployer,
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.

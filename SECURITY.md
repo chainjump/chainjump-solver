@@ -396,9 +396,9 @@ The current raw audit still reports two vulnerability advisories:
   Alloy 2.3.0; the patch requires version 0.18.2 or newer.
 
 These major-version changes cannot be applied within the existing transitive
-constraints. Exact findings and maintenance warnings are recorded in
-`artifacts/dependency-audit.json`. They are not waived or classified as harmless
-by this upgrade. Resolve or independently assess them before a funded release.
+constraints. Run `cargo audit` to inspect these findings and maintenance warnings.
+They are not waived or classified as harmless by this upgrade. Resolve or
+independently assess them before a funded release.
 
 ## Reporting
 

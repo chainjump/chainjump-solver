@@ -50,8 +50,8 @@ zeroize = { version = "=1.8.2", features = ["derive", "serde"] }
 proptest = "=1.9.0"
 
 [profile.release]
-lto = "thin"
-codegen-units = 1
+lto = "off"
+codegen-units = 16
 strip = "symbols"
 
 [profile.dev]

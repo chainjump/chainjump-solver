@@ -72,14 +72,14 @@ pub const CHAINJUMP_PGU_LIMIT: u64 = 10_000_000_000;
 pub const CHAINJUMP_PROTOCOL_REVISION: &str = env!("CHAINJUMP_PROTOCOL_REVISION");
 /// SHA-256 of the reviewed release guest ELF.
 pub const CHAINJUMP_ELF_SHA256: &str =
-    "69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6";
+    "32c40b4af7818afbe7d4be7c95b4814ee86b816bf065179c8eb53c12c08f2ec2";
 /// BN254-compressed program identifier used by the Ethereum verifier contract.
 pub const CHAINJUMP_EVM_PROGRAM_VKEY: &str =
-    "0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d";
+    "0x006945b62356b350b569ca073dd722f3987c09f7aa0210aceb8bf592458d0796";
 /// Succinct Network program hash for the same reviewed guest. SP1 uses its
 /// native eight-word digest here, distinct from the BN254-compressed EVM vkey.
 pub const CHAINJUMP_NETWORK_VK_HASH: &str =
-    "0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d";
+    "0x34a2db1155acd42d2d3940e75d722f3943e04fbd280842b35717eb24458d0796";
 /// SP1 v6.1.0 Groth16 route selector pinned by the settlement contract.
 pub const SP1_GROTH16_SELECTOR: [u8; 4] = [0x43, 0x88, 0xa2, 0x1c];
 /// Ethereum mainnet SP1 verifier gateway pinned by the deployment script.

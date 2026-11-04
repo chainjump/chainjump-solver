@@ -1,14 +1,18 @@
 # Chainjump solver
 
+This source targets the rebuilt SP1 6.10.0 guest. Local validation does not
+authorize deployment: fresh proof and gateway evidence for the new guest remain
+pending. Older release artifacts and proof bundles have been removed. Existing immutable deployments require their matching
+older solver/guest release.
+
 This repository is the deployment-candidate host-side solver for Chainjump protocol v0.5. It
 prepares and reserves one ordinary Monero payment before bidding in the ETH-to-XMR auction, relays
 that exact transaction only after the award is final, constructs
 the fixed guest witness, submits a resumable SP1 Groth16 request, and settles the immutable
 Ethereum contract.
 
-This implementation is not yet an approval to use real funds. The current offline Rust and
-solver-owned Solidity suites pass. The pinned v0.5 guest's fresh proof passed local SP1,
-two-provider mainnet gateway, and production-settlement fork verification on 2026-09-06.
+This implementation is not yet an approval to use real funds. Fresh proof and gateway validation remain
+pending for the SP1 6.10.0 guest.
 The solver-driven deployment test remains separate. Independent
 cryptographic, Solidity, economic, privacy, and operational review remains required. See
 [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
@@ -59,7 +63,7 @@ gRPC, artifact-decoding, and local-proof-verification code, as well as the two p
 The production adapter is still process-scoped and shared by every swap; this split changes build
 boundaries, not runtime concurrency, state, RPC ordering, proof policy, or CLI behavior.
 
-Plain `cargo test --locked` intentionally tests only the default root core package and therefore
+Plain `cargo test --release --locked` intentionally tests only the default root core package and therefore
 does not compile or link the SP1 proving stack. Use the explicit workspace or adapter commands in
 the Tests section when changing proof behavior or preparing a release.
 
@@ -69,10 +73,10 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f
-guest ELF SHA-256:  69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6
-EVM program vkey:   0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d
-network VK hash:    0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d
+chainjump revision: e8ae36295a0ccc82c122486efdae737fce7be64a
+guest ELF SHA-256:  32c40b4af7818afbe7d4be7c95b4814ee86b816bf065179c8eb53c12c08f2ec2
+EVM program vkey:   0x006945b62356b350b569ca073dd722f3987c09f7aa0210aceb8bf592458d0796
+network VK hash:    0x34a2db1155acd42d2d3940e75d722f3943e04fbd280842b35717eb24458d0796
 ```
 
 These are distinct SP1 encodings of the same verifying key. The contract uses
@@ -87,17 +91,16 @@ clients. There is no runtime key derivation, writable cache, or new configuratio
 The configured guest ELF still has its own SHA-256 check. See
 [artifacts/README.md](artifacts/README.md) for offline reproduction instructions.
 
-The guest includes RandomX v0.1.1's superscalar correction. Its public journal and settlement
-ABI remain v0.5, but its ELF and both verification-key identifiers change. This release requires
-a new immutable deployment using that guest. Old guest proofs
-and witness records without the output key cannot be reused. Finish existing swaps with their
-matching release before switching deployments. The contract now consumes
-`keccak256(abi.encode(recipientAddress, outputKey))` on successful settlement, and the solver
-queries that hash using the recipient from the live canonical-block snapshot. This protocol
-change requires a new contract and matching solver, while preserving the guest ELF, both vkeys,
-the journal, and settlement ABI. A duplicate key for another recipient cannot consume this
-recipient's payment; duplicate keys for the same recipient are still rejected. Collisions across
-different recipients or with outputs never settled here remain outside the uniqueness guarantee.
+The SP1 upgrade preserves the protocol v0.5 witness, 352-byte journal and settlement
+ABI while changing the ELF and both verification-key identifiers. It requires a new immutable
+deployment using this guest and the matching solver. Finish existing obligations with their
+matching release before switching deployments.
+
+The contract consumes `keccak256(abi.encode(recipientAddress, outputKey))` on successful
+settlement. The solver queries that hash using the recipient from the live canonical-block
+snapshot. A duplicate key for another recipient cannot consume this recipient's payment;
+duplicate keys for the same recipient are still rejected. These contract and journal semantics
+are unchanged by the SP1 upgrade.
 
 The sibling layout is deliberate: the solver compiles the predicate's own `Witness` and
 `PublicValues` types instead of maintaining a second wire-format implementation. Do not build a
@@ -254,7 +257,7 @@ seconds inside
 complete payment-confirmed through locally-verified-proof path: three possible 600-second request
 windows plus 60 seconds for local work. The release fixes
 the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. The current complete
-local guest run measured 6,467,340,508 cycles and 7,818,182,372 PGU; a fresh fulfilled release
+local guest run measured 6,504,527,758 cycles and 7,877,040,142 PGU; a fresh fulfilled release
 proof is still required before deployment.
 New requests always use that pair. Restart recovery may replay and history-match an exact request
 already signed by the preceding release with its former 6,500,000,000-cycle and
@@ -866,11 +869,11 @@ oracle. Read [SECURITY.md](SECURITY.md) and the sibling protocol specification b
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked -p chainjump-solver
-cargo test --locked -p chainjump-solver-sp1 --all-targets
-cargo test --locked --workspace --all-targets -- --test-threads=1
-cargo check --locked -p chainjump-solver-sp1 --all-targets
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --release --locked -p chainjump-solver
+cargo test --release --locked -p chainjump-solver-sp1 --all-targets
+cargo test --release --locked --workspace --all-targets -- --test-threads=1
+cargo check --release --locked -p chainjump-solver-sp1 --all-targets
+cargo clippy --release --locked --workspace --all-targets -- -D warnings
 cargo build --release --locked -p chainjump-solver-sp1 --bins
 cargo audit
 forge fmt --check
@@ -881,12 +884,24 @@ forge test --force
 Foundry tests import the actual sibling production contract and exercise bid/settlement calldata,
 proof-to-txid binding, deadline behavior, payout accounting, and a byte-for-byte Rust/Solidity
 public-values fixture. Tests never contact Ethereum, Monero, or the SP1 prover network.
-The 2026-09-06 host dependency patch updates `h2` to 0.4.16 and `chacha20` to
-0.10.2. `cargo audit --deny yanked` passes with no vulnerability-class findings
-or yanked packages; nine upstream maintenance warnings and three `lru`
-unsoundness warnings remain for separate review. SP1 6.3.1, the guest ELF,
-both program-key identifiers, and proof formats are unchanged, so this patch
-does not require a new network proof. The current guest's previously pending
-proof gate was subsequently closed by the retained protocol evidence.
+The SP1 6.10.0 upgrade includes compatible Tokio, TLS and compression fixes.
+The raw audit still reports `RUSTSEC-2026-0387` in transitive `crypto-bigint
+0.5.5` and `RUSTSEC-2026-0253` in `lru 0.16.4`, plus maintenance warnings.
+Their patched major versions are incompatible with the current SP1/Alloy
+dependency lines. Exact findings are in `artifacts/dependency-audit.json`;
+this is not a clean dependency audit.
 Validation and earlier dependency reviews are recorded in
 [docs/VALIDATION.md](docs/VALIDATION.md).
+
+## Shared Cargo intermediates
+
+Sibling checkouts use `../.cargo-build` through `.cargo/config.toml`. Final host
+binaries remain under each repository's `target/`; existing deployment paths
+still apply. Compatible dependencies share intermediates. Incremental builds
+and development/test debug information are disabled, and release profiles are
+aligned to avoid unnecessary variants. Keep host lockfiles aligned when updating
+SP1. Do not export `CARGO_BUILD_BUILD_DIR` globally: SP1's native executor runs
+a nested Cargo build with a separate lock.
+
+The cache is disposable and can be removed when no builds are running. Guest
+reproduction uses isolated directories so it cannot reuse a previous guest build.

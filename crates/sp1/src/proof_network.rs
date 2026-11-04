@@ -1,6 +1,6 @@
 //! Minimal SP1 mainnet write path with no application-level retry.
 //!
-//! SP1 SDK 6.3.1 retries `request_proof` for 120 seconds and obtains a new
+//! SP1 SDK 6.10.0 retries `request_proof` for 120 seconds and obtains a new
 //! requester nonce inside every retry. The solver instead uploads stdin first,
 //! durably records one exact signed request, and invokes only those same bytes.
 

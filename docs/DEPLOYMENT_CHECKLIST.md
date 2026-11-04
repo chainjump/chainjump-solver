@@ -10,12 +10,12 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `f6625ded8455d65d8df9c01ab6d5cb9934bb4e3f`, and the pinned `randomx-sp1` revision.
+  `e8ae36295a0ccc82c122486efdae737fce7be64a`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Reproduce the embedded public program key with the offline `program-key --check`
   command in [artifacts/README.md](../artifacts/README.md). Require byte-for-byte
-  agreement and the release test verifying the retained proof with the loaded key.
+  agreement and the release test deriving the key from the current ELF.
   Guest or SP1 setup changes require a newly reviewed artifact and updated pins;
   ordinary solver restarts do not generate keys.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
@@ -29,24 +29,21 @@ a gate that calls for independent evidence.
   `../chainjump/SPECIFICATION.md`, and `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography,
   RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
   privacy disclosures, and operations.
-- Reproduce the exact 421,160-byte ELF with RandomX v0.1.1 and confirm SHA-256
-  `69bf56208584b9c9ae04468c51211c8adc3aae309060c256b0cae498324c67b6`, EVM vkey
-  `0x001b23c8e36754d79a501db878ef6c9e79ed97901e108b243d3564550a0bee1d`, and Succinct Network VK
-  hash `0x0d91e47159d535e64a03b70f0ef6c9e74f6cbc8078422c907a6ac8aa0a0bee1d`.
-- Verify the retained fresh Groth16 proof for these exact identities and the 352-byte journal, with
-  SP1 6.3.1 local verification, read-only Ethereum-mainnet gateway verification, and successful
-  production-settlement fork tests. Current evidence is under
-  `../chainjump/evidence/current-network-proof`; the archived v0.4 proof under
-  `../chainjump/evidence/v0.4-network-proof` does not satisfy this gate.
-- Confirm the measured 6,467,340,508 cycles and 7,818,182,372 PGU fit the hardcoded release limits
+- Reproduce the exact 265,464-byte ELF with RandomX v0.1.1 and confirm SHA-256
+  `32c40b4af7818afbe7d4be7c95b4814ee86b816bf065179c8eb53c12c08f2ec2`, EVM vkey
+  `0x006945b62356b350b569ca073dd722f3987c09f7aa0210aceb8bf592458d0796`, and Succinct Network VK
+  hash `0x34a2db1155acd42d2d3940e75d722f3943e04fbd280842b35717eb24458d0796`.
+- Obtain and verify a fresh Groth16 proof for these exact identities and the 352-byte journal, with
+  SP1 6.10.0 local verification, read-only Ethereum-mainnet gateway verification, and successful
+  production-settlement fork tests. This gate is pending for SP1 6.10.0. A fresh bundle must be retained
+  under `../chainjump/evidence/current-network-proof` before closing it.
+- Confirm the measured 6,504,527,758 cycles and 7,877,040,142 PGU fit the hardcoded release limits
   and configured latency, price, and total-cost caps.
 
-The v0.5 fresh-proof gate passed on 2026-09-06. Request
-`0x1cccc0d3eee0353b6c6b0373a9793080dfebcc02557aa03f0cdcccddc848ca22`
-passed local SP1 verification and gateway/production-settlement fork checks
-through two Ethereum providers. Recheck retained evidence before deployment;
-no new paid proof is needed for these unchanged guest identities. The protocol
-repository's isolated testing-only requester is not part of this production solver.
+No proof is retained for the SP1 6.10.0 candidate. Older guest artifacts and
+proof bundles have been removed. Fresh proof validation is required before
+deployment. The protocol repository's isolated release requester is separate
+from this production solver.
 
 ## 3. Deploy and bind the immutable contract
 
@@ -55,7 +52,8 @@ repository's isolated testing-only requester is not part of this production solv
 - The deployment must include the recipient-bound output nullifier:
   `usedOutputKey(bytes32)` takes `keccak256(abi.encode(recipientAddress, outputKey))`.
   Its unchanged selector does not distinguish the earlier raw-key behavior. Pin the reviewed
-  runtime for the new contract; the guest ELF and both verification keys remain unchanged.
+  runtime and SP1 6.10.0 guest identity for the new contract. The contract's
+  immutable program key must match this release's rebuilt ELF.
 
 - Follow `../chainjump/docs/DEPLOYMENT.md`; independently review constructor values, deployer,
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.

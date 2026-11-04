@@ -581,7 +581,7 @@ No operator command is required. The runner registers the reviewed program and u
 stdin before the paid boundary. It acquires the shared one-shot client before selecting the local
 start and deadline, signs while retaining that client, durably appends the exact request and then its
 invocation marker, and immediately sends those bytes without releasing the client. Expiry while
-queued therefore leaves a prepared, provably unsent attempt. The SP1 SDK 6.3.1 high-level request
+queued therefore leaves a prepared, provably unsent attempt. The SP1 SDK 6.10.0 high-level request
 method is not used because it retries for 120 seconds and fetches a fresh nonce inside each retry.
 
 The witness is uploaded as public stdin to Succinct, while each new signed request restricts bidding

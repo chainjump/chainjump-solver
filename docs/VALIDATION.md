@@ -1,5 +1,39 @@
 # Local validation record
 
+## SP1 6.10.0 upgrade (2026-11-04 UTC)
+
+The solver now uses SP1 SDK 6.10.0 and the rebuilt Chainjump guest pinned in
+`README.md`. The public program key was derived offline with the SDK's light
+setup from that exact ELF. Its canonical JSON is 1,143 bytes with SHA-256
+`b9760ba56f5e475271e590e41eeffc29c08b0dc0b088925fe738e51270886a87`.
+The embedded key, EVM key, network key and ELF pins were updated together.
+The key test now reproduces the current artifact from the current ELF; the
+superseded proof fixture was removed with the protocol's historical bundles.
+
+`cargo test --release --locked --offline --workspace --all-targets --
+--test-threads=1` passed all 340 tests: 287 core unit tests, three core
+integration tests, 42 SP1 adapter tests, and eight adapter binary/integration
+tests. None failed or were ignored. The new regression covers missing, zero,
+equal, excessive and malformed network price floors without raising the
+operator's signed cap. The embedded key reproduced byte-for-byte from the
+current ELF. Rust formatting and strict release Clippy for all workspace targets
+passed. Only the upstream `proc-macro-error2` future-compatibility notice remains.
+
+All seven solver-owned Solidity tests passed, with formatting and lint checks.
+Cargo uses the sibling `../.cargo-build` cache, aligned release profiles, one
+compilation job and bounded memory scopes. Key derivation used an isolated
+network namespace; solver tests allow loopback for local mocks only.
+
+The dependency audit remains open: SP1's transitive `crypto-bigint 0.5.5`
+reports `RUSTSEC-2026-0387`, and Alloy's `lru 0.16.4` reports
+`RUSTSEC-2026-0253`. Their patched major versions are outside the current
+dependency ranges. Exact findings and maintenance warnings are recorded in
+`artifacts/dependency-audit.json` and discussed in `SECURITY.md`.
+
+No proof was generated locally. Fresh network proof, gateway and deployment
+validation remain pending for this new guest identity. No live solver, RPC
+test, transaction or paid proof request was run for this upgrade.
+
 ## Explicit state initialization (2026-09-21 UTC)
 
 Normal state opens require an existing checkpoint. The autonomous runner validates it before

@@ -266,7 +266,7 @@ in that domain at a time, while known candidate IDs and different active swaps a
 concurrently.
 IDs assigned to another local swap are excluded when reconciling history.
 
-The solver does not call SP1 SDK 6.3.1's retrying high-level request method. It uses the SDK's exact
+The solver does not call SP1 SDK 6.10.0's retrying high-level request method. It uses the SDK's exact
 protobuf and signing format to send one request with the already-durable nonce, base fee, per-PGU
 cap, auction parameters, stdin URI, and expected-public-values hash. All history matches are stored;
 an invalid fulfilled candidate is durably rejected without blocking another duplicate. A new
@@ -386,12 +386,19 @@ residual delayed-rebroadcast risk an explicit operator decision.
 
 ## Dependency advisories
 
-The lockfile must be audited at every release freeze. The current direct dependency set has no
-known vulnerability-class RustSec advisory. SP1 6.3.1 transitively pins `lru 0.12.5`, for which
-RustSec reports an `IterMut` soundness defect. Inspection of SP1 6.3.1's source found only `get`,
-`put`, and `push` use of that cache, not the affected iterator, but an upstream-patched SP1 release
-or an explicit independent acceptance is still required for mainnet release. Upgrading SP1 must be
-treated as a reviewed host/protocol dependency change, not a blind lockfile refresh.
+The lockfile must be audited at every release freeze. The SP1 6.10.0 upgrade removes
+SP1's old `lru` dependency and includes compatible Tokio, TLS and compression fixes.
+The current raw audit still reports two vulnerability advisories:
+
+- `RUSTSEC-2026-0387`: timing variability in `crypto-bigint 0.5.5`, through the
+  current SP1/elliptic-curve dependency line; the patch requires version 0.7.6 or newer.
+- `RUSTSEC-2026-0253`: panic-safety use-after-free in `lru 0.16.4`, through
+  Alloy 2.3.0; the patch requires version 0.18.2 or newer.
+
+These major-version changes cannot be applied within the existing transitive
+constraints. Exact findings and maintenance warnings are recorded in
+`artifacts/dependency-audit.json`. They are not waived or classified as harmless
+by this upgrade. Resolve or independently assess them before a funded release.
 
 ## Reporting
 

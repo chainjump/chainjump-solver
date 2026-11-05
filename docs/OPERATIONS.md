@@ -72,9 +72,19 @@ The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` en
 requested; see the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
 This is a **daemon RPC** requirement; wallet RPC remains a separate authenticated loopback service.
 
-Startup, fresh-bid preflight and periodic maintenance run automatic qualification on all configured
-providers. Successful results are cached for at most 60 seconds; each endpoint's probe has a
-10-second total timeout and failures have a 30-second retry cooldown. The probe checks synchronized
+Startup and a separate 15-minute timer run full automatic qualification on all configured providers.
+Fresh-bid preflight reads the recorded qualification results and performs its existing fresh
+synchronization and height checks. Bid, payment and recovery paths never launch full suitability
+probes. Results remain usable while a background probe is in progress; that probe publishes its
+new result when complete. A failed ordinary RPC triggers failover immediately. Previously qualified
+recovery providers can retry actual RPCs after a 30-second cooldown, without a new capability probe.
+Wallet-error diagnosis uses only a direct `get_info` status check. Explicit operator acknowledgement
+forces full probes before clearing the primary-failure halt. During a persistent halt, scheduled
+checks continue for recovery relays and exclude the primary.
+
+Standalone Monero diagnostic commands perform their initial qualification during client startup.
+Payment polling and wallet-output maintenance keep their existing interval
+(`monero.payment_poll_seconds`). Each full probe has a 10-second total timeout. The probe checks synchronized
 non-bootstrap mainnet status, tip/block/header consistency, a valid requested 32-byte PoW hash
 meeting the reported difficulty, reconstructed block IDs, the RandomX seed header, complete miner
 transaction bytes and their ID, and split/pruned normal-transaction data and its ID. It searches at

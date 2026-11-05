@@ -424,9 +424,10 @@ required. Use independently operated endpoints in production. Read/submission li
 The trusted Monero daemon and every Monero relay must still use distinct hostnames—not merely
 distinct URL paths or API keys on one host.
 `monero.daemon_url` is the primary data source. `monero.rebroadcast_daemon_urls` contains
-propagation nodes also approved as recovery data sources. Startup and bid preflight qualify the
-primary and every relay for synchronized mainnet data, requested PoW hashes and complete witness
-inputs; successful qualifications expire after 60 seconds. Every relay must be within
+propagation nodes also approved as recovery data sources. Startup and a separate 15-minute
+background timer qualify the primary and every relay for synchronized mainnet data, requested
+PoW hashes and complete witness inputs. Bid and payment paths use the recorded qualification
+results without running full probes. Fresh-bid preflight still checks current heights. Every relay must be within
 `maximum_tip_skew_blocks` of the primary. An unavailable or divergent relay blocks new admission.
 A primary RPC failure durably halts new bids; qualified relays can finish existing commitments,
 including confirmation and witness construction. The wallet's daemon is selected through
@@ -856,7 +857,7 @@ Before every bid, the implementation checks:
 
 - exact fixed-guest mainnet address decoding, checksum, curve points, and wallet-RPC agreement;
 - a synchronized, non-bootstrap primary Monero daemon and approved recovery relays, with
-  bounded-age witness-data/PoW-hash qualification and height checks within the configured skew;
+  successful background witness-data/PoW-hash qualification and fresh height checks within the configured skew;
 - an authenticated loopback official wallet whose account-zero primary address is a valid mainnet
   standard address, differs from the intent recipient, and whose height equals the trusted daemon
   height;

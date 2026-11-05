@@ -21,6 +21,7 @@ use crate::{
     config::format_xmr,
     ethereum::{ChainjumpContract, SignedTransaction, SwapTerminalEvent, SwapTerminalOutcome},
     monero::QualifyingWorkPending,
+    monero_rpc::SUITABILITY_INTERVAL,
     operation::acquire_ethereum_operation,
     preflight::{validate_immutable_intent_policy, validate_intent_policy},
     pricing::UndersizedIntent,
@@ -127,6 +128,11 @@ async fn run_inner(
     // `interval` starts ready; startup already performs wallet reconciliation,
     // so schedule the first output split after one normal maintenance period.
     output_maintenance_tick.tick().await;
+    let mut monero_suitability_tick = interval(SUITABILITY_INTERVAL);
+    monero_suitability_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Startup performs the first check; subsequent capability probes have
+    // their own 15-minute schedule, separate from wallet maintenance.
+    monero_suitability_tick.tick().await;
     let mut startup_wallet_reconciliation_pending = true;
 
     {
@@ -196,7 +202,7 @@ async fn run_inner(
             // until this best-effort startup attempt finishes, and every fresh
             // bid repeats the same check as a mandatory preflight boundary.
             startup_wallet_reconciliation_pending = false;
-            if let Err(error) = clients.monero.check_suitability().await {
+            if let Err(error) = clients.monero.refresh_suitability().await {
                 tracing::warn!(
                     event = "monero_admission_suitability_failed",
                     error = crate::logging::render_error(&error),
@@ -367,11 +373,13 @@ async fn run_inner(
                     }
                 }
             }
-            _ = output_maintenance_tick.tick() => {
-                if let Err(error) = clients.monero.check_suitability().await {
+            _ = monero_suitability_tick.tick() => {
+                if let Err(error) = clients.monero.refresh_suitability().await {
                     tracing::debug!(event = "monero_admission_suitability_pending",
                         error = crate::logging::render_error(&error), "Monero admission remains unavailable");
                 }
+            }
+            _ = output_maintenance_tick.tick() => {
                 // Give newly spawned swap workers an opportunity to claim the
                 // higher-priority wallet boundary before low-priority output
                 // maintenance checks its turn.

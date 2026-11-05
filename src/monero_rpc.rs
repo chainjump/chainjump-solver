@@ -24,7 +24,7 @@ use crate::{
     state::StateStore,
 };
 
-const QUALIFICATION_TTL: Duration = Duration::from_secs(60);
+pub(crate) const SUITABILITY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const QUALIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -54,8 +54,8 @@ pub struct MoneroDaemon {
 
 #[derive(Default)]
 struct Qualification {
-    checked: Option<Instant>,
     tip: Option<u64>,
+    failed_at: Option<Instant>,
 }
 
 struct Pool {
@@ -88,6 +88,8 @@ impl MoneroDaemon {
         }
     }
 
+    /// Construct the pool without network access. Call `refresh_suitability`
+    /// at startup and periodically; transaction paths only consult its results.
     pub fn with_failover(config: &MoneroConfig, state: &StateStore) -> Result<Self> {
         let endpoints = std::iter::once(&config.daemon_url)
             .chain(&config.rebroadcast_daemon_urls)
@@ -139,15 +141,15 @@ impl MoneroDaemon {
                     // Another task may have latched the halt while this task
                     // was waiting for qualification or its endpoint lock.
                     let halted = pool.halted()?;
-                    if index == 0 && halted {
+                    if (index == 0 && halted) || (index > 0 && !halted) {
                         continue;
                     }
-                    if let Err(error) = pool.qualify(index, false).await {
+                    if let Err(error) = pool.ensure_qualified(index).await {
                         last = Some(error);
                         continue;
                     }
                     let halted = pool.halted()?;
-                    if index == 0 && halted {
+                    if (index == 0 && halted) || (index > 0 && !halted) {
                         continue;
                     }
                     let endpoint = Self::endpoint(
@@ -218,19 +220,29 @@ impl MoneroDaemon {
         .await
     }
 
-    /// Run at startup, periodically, and before new bids. Cached successful
-    /// qualifications are bounded; every configured backup must be suitable.
-    pub async fn check_suitability(&self) -> Result<()> {
+    /// Admission consults the last startup/background results without RPCs.
+    pub(crate) async fn ensure_suitable_for_new_bids(&self) -> Result<()> {
         if let Source::Pool(pool) = &self.source {
             pool.state
                 .session()?
                 .state
                 .ensure_primary_monero_available()?;
-            pool.check_all(false).await?;
-            pool.state
-                .session()?
-                .state
-                .ensure_primary_monero_available()?;
+            for (index, qualification) in pool.qualifications.iter().enumerate() {
+                let qualification = qualification.lock().await;
+                ensure!(
+                    qualification.tip.is_some() && qualification.failed_at.is_none(),
+                    "Monero provider {index} is awaiting a successful scheduled suitability check"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Full probes run only at startup, on the independent periodic timer,
+    /// and during explicit acknowledgement. A halted primary stays excluded.
+    pub async fn refresh_suitability(&self) -> Result<()> {
+        if let Source::Pool(pool) = &self.source {
+            pool.check_all(!pool.halted()?).await?;
         }
         Ok(())
     }
@@ -283,16 +295,16 @@ impl MoneroDaemon {
     }
 
     /// A wallet error alone does not establish a daemon failure. Probe its
-    /// selected daemon directly; only a failed probe latches the primary halt.
+    /// selected daemon's status directly; this is not a full suitability probe.
     pub(crate) async fn check_after_wallet_error(&self, index: usize) {
         if let Source::Pool(pool) = &self.source
-            && let Err(error) = pool.qualify(index, true).await
+            && let Err(error) = pool.check_status(index).await
         {
             tracing::error!(
                 event = "monero_wallet_daemon_probe_failed",
                 provider.index = index,
                 error = crate::logging::render_error(&error),
-                "wallet daemon failed direct suitability check"
+                "wallet daemon failed direct status check"
             );
         }
     }
@@ -382,8 +394,9 @@ impl Pool {
             self.latch_primary_failure()?;
         }
         let mut cached = self.qualifications[index].lock().await;
-        cached.checked = Some(Instant::now());
-        cached.tip = None;
+        // Retain the last capability result. Recovery can retry actual RPCs
+        // after the cooldown without adding a full probe to its critical path.
+        cached.failed_at = Some(Instant::now());
         tracing::warn!(
             event = "monero_provider_unavailable",
             provider.index = index,
@@ -393,30 +406,54 @@ impl Pool {
         Ok(())
     }
 
-    async fn qualify(self: &Arc<Self>, index: usize, force: bool) -> Result<u64> {
-        let mut cached = self.qualifications[index].lock().await;
-        if !force && let Some(checked) = cached.checked {
-            if let Some(tip) = cached.tip {
-                if checked.elapsed() < QUALIFICATION_TTL
-                    && tip.saturating_add(self.maximum_skew)
-                        >= self.highest_tip.load(Ordering::Relaxed)
-                {
-                    return Ok(tip);
-                }
-            } else if checked.elapsed() < FAILURE_COOLDOWN {
-                bail!("Monero provider {index} remains in failure cooldown");
-            }
+    async fn ensure_qualified(&self, index: usize) -> Result<()> {
+        let qualification = self.qualifications[index].lock().await;
+        ensure!(
+            qualification.tip.is_some(),
+            "Monero provider {index} has not passed its scheduled suitability check"
+        );
+        if let Some(failed) = qualification.failed_at {
+            ensure!(
+                failed.elapsed() >= FAILURE_COOLDOWN,
+                "Monero provider {index} remains in failure cooldown"
+            );
         }
+        Ok(())
+    }
+
+    async fn check_status(&self, index: usize) -> Result<()> {
+        let result = timeout(QUALIFICATION_TIMEOUT, self.endpoints[index].info())
+            .await
+            .context("Monero status probe timed out")
+            .and_then(|result| result)
+            .and_then(|info| {
+                ensure!(
+                    (info.height - 1).saturating_add(self.maximum_skew)
+                        >= self.highest_tip.load(Ordering::Relaxed),
+                    "Monero provider {index} is behind the observed chain height"
+                );
+                Ok(())
+            });
+        if let Err(error) = &result {
+            self.failed(index, error).await?;
+        }
+        result
+    }
+
+    async fn qualify(self: &Arc<Self>, index: usize) -> Result<u64> {
         let endpoint = MoneroDaemon::endpoint(self.endpoints[index].clone(), None);
-        let result = timeout(QUALIFICATION_TIMEOUT, Box::pin(qualify_daemon(&endpoint)))
+        let result = timeout(QUALIFICATION_TIMEOUT, qualify_daemon(&endpoint))
             .await
             .context("Monero suitability probe timed out")
             .and_then(|result| result);
-        cached.checked = Some(Instant::now());
+        // Do not hold the result lock while probing: existing payments can
+        // keep using the previous result while the background check runs.
+        let mut cached = self.qualifications[index].lock().await;
         match result {
             Ok(tip) => {
                 if tip.saturating_add(self.maximum_skew) < self.highest_tip.load(Ordering::Relaxed)
                 {
+                    cached.failed_at = Some(Instant::now());
                     cached.tip = None;
                     if index == 0 {
                         self.latch_primary_failure()?;
@@ -424,6 +461,7 @@ impl Pool {
                     bail!("Monero provider {index} is behind the observed chain height");
                 }
                 cached.tip = Some(tip);
+                cached.failed_at = None;
                 self.highest_tip.fetch_max(tip, Ordering::Relaxed);
                 tracing::info!(
                     event = "monero_provider_qualified",
@@ -434,6 +472,7 @@ impl Pool {
                 Ok(tip)
             }
             Err(error) => {
+                cached.failed_at = Some(Instant::now());
                 cached.tip = None;
                 if index == 0 {
                     self.latch_primary_failure()?;
@@ -449,11 +488,11 @@ impl Pool {
         }
     }
 
-    async fn check_all(self: &Arc<Self>, force: bool) -> Result<()> {
+    async fn check_all(self: &Arc<Self>, include_primary: bool) -> Result<()> {
         let mut tasks = JoinSet::new();
-        for index in 0..self.endpoints.len() {
+        for index in usize::from(!include_primary)..self.endpoints.len() {
             let pool = Arc::clone(self);
-            tasks.spawn(async move { pool.qualify(index, force).await });
+            tasks.spawn(async move { pool.qualify(index).await });
         }
         let mut tips = Vec::new();
         let mut failure = None;

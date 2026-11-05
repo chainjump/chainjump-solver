@@ -1,5 +1,28 @@
 # Local validation record
 
+## Scheduled Monero suitability checks (2026-11-05 UTC)
+
+Full suitability probes now run at startup and on their own 15-minute timer. Bid admission and
+payment-provider selection read the stored results without launching probes. Normal synchronization,
+height, balance and transaction checks remain in place. Wallet-error diagnosis uses only a direct
+daemon status lookup; explicit acknowledgement still fully qualifies endpoints before clearing a
+persistent primary-failure halt. Background checks continue on recovery relays while that halt is
+active. The existing wallet-maintenance/payment-polling interval is unchanged.
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 302 tests passed (299 core unit and three integration), with no failures or ignored tests.
+  The nine failover regressions include request-count assertions that unqualified admission and
+  provider selection cannot launch probes, and that ordinary reads, admission and wallet selection
+  reuse background results even after chain growth. A scheduled refresh detects lost capabilities.
+  Restart recovery refreshes relays without clearing the persistent halt.
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  all four CLI tests passed.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. The existing dependency
+  future-compatibility notice remains unchanged.
+
+Validation used local fixtures; no live service deployment or RPC-provider changes were performed.
+
 ## Monero suitability and persistent recovery-only failover (2026-11-05 UTC)
 
 The primary and every configured recovery relay are qualified for witness-data and requested

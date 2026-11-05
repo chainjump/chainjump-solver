@@ -83,6 +83,14 @@ impl ProcessClients {
         &self.ethereum
     }
 
+    /// Startup qualification for standalone commands which use Monero. The
+    /// autonomous runner also invokes this work on its independent timer.
+    /// Starting it separately lets proof/settlement workers proceed without
+    /// waiting for Monero startup checks.
+    pub async fn initialize_monero_suitability(&self) -> Result<()> {
+        self.monero.refresh_suitability().await
+    }
+
     /// Apply the simple provider-skew/fork circuit breaker before accepting new
     /// exposure. In-progress swaps intentionally bypass this admission-only
     /// check and continue through the freshest healthy endpoint.

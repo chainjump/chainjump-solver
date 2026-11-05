@@ -87,6 +87,75 @@ fn configuration(primary: &MockRpc, relays: &[&MockRpc]) -> Config {
 }
 
 #[tokio::test]
+async fn transaction_paths_use_background_results_without_suitability_probes() {
+    let fixture = Arc::new(network_fixture());
+    let advanced = Arc::new(AtomicBool::new(false));
+    let block_reads = Arc::new(AtomicUsize::new(0));
+    let provider = || {
+        let fixture = Arc::clone(&fixture);
+        let advanced = Arc::clone(&advanced);
+        let block_reads = Arc::clone(&block_reads);
+        MockRpc::new(move |request| {
+            let (path, body) = request_parts(request);
+            if body["method"] == "get_block" {
+                block_reads.fetch_add(1, Ordering::Relaxed);
+                if advanced.load(Ordering::Relaxed) {
+                    return Some(
+                        json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "error": {"code": -1, "message": "block method unavailable"}
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+            let mut response: Value =
+                serde_json::from_str(&primary_response(request, &fixture)).unwrap();
+            if path == "/get_info" && advanced.load(Ordering::Relaxed) {
+                response["height"] = json!(fixture.payment_height + 6);
+                response["top_block_hash"] = json!("aa".repeat(32));
+            }
+            Some(response.to_string())
+        })
+    };
+    let primary = provider();
+    let relay = provider();
+    let config = configuration(&primary, &[&relay]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(daemon.info().await.is_err());
+    assert_eq!(block_reads.load(Ordering::Relaxed), 0);
+    daemon.refresh_suitability().await.unwrap();
+    assert_eq!(block_reads.load(Ordering::Relaxed), 2);
+
+    // Advancing beyond the cached-height skew bound must not repeat the
+    // capability probes; bid admission and wallet selection only read the results.
+    advanced.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        assert_eq!(
+            daemon.info().await.unwrap().height,
+            fixture.payment_height + 6
+        );
+    }
+    daemon.ensure_suitable_for_new_bids().await.unwrap();
+    daemon.wallet_endpoint().await.unwrap();
+    assert_eq!(block_reads.load(Ordering::Relaxed), 2);
+    state
+        .session()
+        .unwrap()
+        .state
+        .ensure_new_bid_allowed()
+        .unwrap();
+
+    // The periodic task bypasses that cache and detects the lost capability.
+    assert!(daemon.refresh_suitability().await.is_err());
+    assert_eq!(block_reads.load(Ordering::Relaxed), 4);
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+}
+
+#[tokio::test]
 async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
     for broken in [
         "pow_missing",
@@ -138,7 +207,7 @@ async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
         let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
         let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
         assert!(
-            daemon.check_suitability().await.is_err(),
+            daemon.refresh_suitability().await.is_err(),
             "accepted {broken}"
         );
         assert!(state.session().unwrap().state.monero_rpc_halted());
@@ -164,7 +233,7 @@ async fn fast_relay_failure_cannot_cancel_primary_failure_detection() {
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    assert!(daemon.check_suitability().await.is_err());
+    assert!(daemon.refresh_suitability().await.is_err());
     assert!(state.session().unwrap().state.monero_rpc_halted());
     assert!(daemon.info().await.is_err());
     assert!(
@@ -186,7 +255,7 @@ async fn ordinary_work_wait_does_not_fail_over_or_latch_primary_failure() {
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    daemon.check_suitability().await.unwrap();
+    daemon.refresh_suitability().await.unwrap();
     let attempts = AtomicUsize::new(0);
     let result: Result<()> = daemon
         .with_endpoint(|_| {
@@ -236,7 +305,7 @@ async fn primary_outage_recovers_reads_but_halt_survives_restart_and_return_of_p
     let path = dir.path().join("state.json");
     let state = StateStore::initialize(&path, &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    daemon.check_suitability().await.unwrap();
+    daemon.refresh_suitability().await.unwrap();
     failed.store(true, Ordering::Relaxed);
     assert_eq!(
         daemon.info().await.unwrap().height,
@@ -244,12 +313,14 @@ async fn primary_outage_recovers_reads_but_halt_survives_restart_and_return_of_p
     );
     assert!(state.session().unwrap().state.monero_rpc_halted());
     failed.store(false, Ordering::Relaxed);
-    assert!(daemon.check_suitability().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
     drop(daemon);
     drop(state);
     let state = StateStore::open(&path, &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    assert!(daemon.check_suitability().await.is_err());
+    daemon.refresh_suitability().await.unwrap();
+    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    daemon.info().await.unwrap();
     let report = crate::workflow::status(&state, [0; 32]).unwrap();
     assert!(report.new_bidding_halted_for_monero_rpc_failure);
     assert!(!report.known);
@@ -315,7 +386,7 @@ async fn witness_restarts_on_one_qualified_relay_after_primary_fails_mid_read() 
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    daemon.check_suitability().await.unwrap();
+    daemon.refresh_suitability().await.unwrap();
     let primary_before = primary_transactions.load(Ordering::Relaxed);
     let relay_before = relay_transactions.load(Ordering::Relaxed);
     break_block.store(true, Ordering::Relaxed);
@@ -375,6 +446,7 @@ async fn recovery_skips_reachable_but_incapable_relay_and_acknowledgement_requir
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.refresh_suitability().await.is_err());
     assert_eq!(
         daemon.info().await.unwrap().height,
         fixture.payment_height + 1
@@ -412,7 +484,7 @@ async fn broadcast_failure_returns_to_workflow_before_retry_on_relay() {
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    daemon.check_suitability().await.unwrap();
+    daemon.refresh_suitability().await.unwrap();
     assert!(daemon.send_raw_transaction("aabb").await.is_err());
     assert_eq!(*sends.lock().unwrap(), [1, 0]);
     assert!(state.session().unwrap().state.monero_rpc_halted());
@@ -430,6 +502,7 @@ async fn wallet_reapplies_fallback_after_restart_and_serializes_selection_with_e
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.refresh_suitability().await.is_err());
     daemon.info().await.unwrap();
     let selected = Arc::new(Mutex::new(String::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));

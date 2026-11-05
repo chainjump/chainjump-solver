@@ -22,6 +22,12 @@ propagation role and also become approved recovery data sources. They must be ho
 and capable of supplying the full witness inputs, including requested PoW hashes. See the
 [suitability checks](OPERATIONS.md#required-monero-rpc-behavior-pow-hashes).
 
+Full capability checks run at startup and every 15 minutes on their own timer. New-bid preflight
+reads the recorded results and still checks current synchronization and height agreement. Bid and
+payment paths never launch full probes. Observed RPC failures take effect immediately; wallet-error
+diagnosis uses a direct status lookup, and operator acknowledgement forces full checks. Scheduled
+checks keep refreshing relay eligibility while a persistent primary halt remains active.
+
 The solver persists the primary-failure halt before selecting a relay. It does not automatically
 return to the primary when it recovers. Relay reads, exact signed-payment relay, confirmation and
 witness construction may finish existing commitments. A failed witness read discards that attempt

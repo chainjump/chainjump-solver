@@ -213,7 +213,7 @@ async fn main() -> Result<()> {
             }
             Command::Preflight { swap_id, bid_xmr } => {
                 let state = open_state(&config)?;
-                let clients = connect_clients(&config, &state).await?;
+                let clients = connect_monero_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
                 let report = check_preflight(&config, &clients, swap_id, bid).await?;
@@ -239,7 +239,7 @@ async fn main() -> Result<()> {
             }
             Command::PreparePayment { swap_id } => {
                 let state = open_state(&config)?;
-                let clients = connect_clients(&config, &state).await?;
+                let clients = connect_monero_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "prepared payment: {}",
@@ -249,7 +249,7 @@ async fn main() -> Result<()> {
             }
             Command::RelayPayment { swap_id } => {
                 let state = open_state(&config)?;
-                let clients = connect_clients(&config, &state).await?;
+                let clients = connect_monero_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "relayed payment: {}",
@@ -258,7 +258,7 @@ async fn main() -> Result<()> {
             }
             Command::ConfirmPayment { swap_id } => {
                 let state = open_state(&config)?;
-                let clients = connect_clients(&config, &state).await?;
+                let clients = connect_monero_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "payment height: {}",
@@ -267,7 +267,7 @@ async fn main() -> Result<()> {
             }
             Command::BuildWitness { swap_id } => {
                 let state = open_state(&config)?;
-                let clients = connect_clients(&config, &state).await?;
+                let clients = connect_monero_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let output = ArtifactPaths::new(&config, swap_id).witness;
                 println!(
@@ -339,6 +339,20 @@ fn open_state(config: &Config) -> Result<StateStore> {
 async fn connect_clients(config: &Config, state: &StateStore) -> Result<ProcessClients> {
     ensure_release_circuit_mode()?;
     ProcessClients::new(config, state).await
+}
+
+async fn connect_monero_clients(config: &Config, state: &StateStore) -> Result<ProcessClients> {
+    let clients = connect_clients(config, state).await?;
+    if let Err(error) = clients.initialize_monero_suitability().await {
+        // A primary failure still permits a qualified relay to recover an
+        // existing commitment. The normal state gates prohibit fresh bidding.
+        tracing::warn!(
+            event = "monero_startup_suitability_failed",
+            error = chainjump_solver::logging::render_error(&error),
+            "Monero startup checks failed; only qualified recovery providers remain usable"
+        );
+    }
+    Ok(clients)
 }
 
 #[cfg(test)]

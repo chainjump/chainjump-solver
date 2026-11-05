@@ -99,8 +99,8 @@ async fn main() -> Result<()> {
             }
             Command::Submit { swap_id } => {
                 let service = Sp1ProofService::new()?;
-                let clients = ProcessClients::new(&config).await?;
                 let state = open_state(&config)?;
+                let clients = ProcessClients::new(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let artifacts = ArtifactPaths::new(&config, swap_id);
                 let request = submit(&config, &service, &clients, &state, swap_id).await?;
@@ -111,8 +111,8 @@ async fn main() -> Result<()> {
             }
             Command::Resume { swap_id } => {
                 let service = Sp1ProofService::new()?;
-                let clients = ProcessClients::new(&config).await?;
                 let state = open_state(&config)?;
+                let clients = ProcessClients::new(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let artifacts = ArtifactPaths::new(&config, swap_id);
                 let request = resume(&config, &service, &clients, &state, swap_id).await?;

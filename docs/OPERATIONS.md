@@ -35,11 +35,11 @@ solver retain their deployment attestations.
    Separately verify every submission path includes otherwise valid reverting transactions;
    revert-filtering services are unsupported. Complete the [revert-inclusion qualification](#required-rpc-behavior-revert-inclusion)
    before bidding. Neither HTTPS, a private/MEV label, nor a successful simulation establishes it.
-5. Confirm the one trusted Monero daemon is mainnet, synchronized, and supplies requested
-   [PoW hashes](#required-monero-rpc-behavior-pow-hashes). This capability requires manual
-   qualification; startup and bid preflight do not currently check it. Confirm every untrusted relay
-   daemon is independently hosted, mainnet, synchronized, and within the configured tip skew.
-   Relay failure or excessive skew halts new bids with an error; already committed swaps continue.
+5. Confirm the primary and every approved Monero recovery relay pass the automatic
+   [witness-data suitability checks](#required-monero-rpc-behavior-pow-hashes). Each must be honest,
+   independently hosted, mainnet, synchronized, and within the configured tip skew. Primary failure
+   creates a [persistent bidding halt](BIDDING_HALTS.md); relay failure temporarily rejects new
+   bids. Already committed swaps continue through qualified recovery providers.
 6. Confirm authenticated `monero-wallet-rpc` is loopback-only, has account zero open, and is fully
    refreshed. Independently derive and check the configured Ethereum signer and SP1 requester, and
    the wallet-reported account-zero primary address.
@@ -57,7 +57,8 @@ solver retain their deployment attestations.
     state path. Never use it to recover a lost checkpoint. Service restarts must use the existing
     state and must not invoke initialization.
 11. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
-   read-only `preflight` command separately only when retaining its JSON as operational evidence.
+   `preflight` command separately only with the runner stopped. It makes no transactions but can
+   persist a detected primary-Monero failure in the existing state file.
 
 Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
 the configured contract address/runtime hash and the current guest's measured proof limits cannot
@@ -65,29 +66,32 @@ be inferred from the example configuration.
 
 ## Required Monero RPC behavior: PoW hashes
 
-The trusted daemon at `monero.daemon_url` must honor `get_block` requests with
+The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` endpoint must honor `get_block` requests with
 `fill_pow_hash=true` and return `result.block_header.pow_hash` as a 32-byte hash encoded in
 64 unprefixed hexadecimal characters. Restricted `monerod` RPC suppresses this field even when
 requested; see the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
-This is a trusted **daemon RPC** requirement, not a `monero-wallet-rpc` requirement. Untrusted
-relay-only endpoints in `monero.rebroadcast_daemon_urls` do not supply witness data and need not
-provide PoW hashes.
+This is a **daemon RPC** requirement; wallet RPC remains a separate authenticated loopback service.
 
-Known limitation: neither startup nor fresh-bid `preflight` currently probes this capability.
-Preflight requests a tip header with `fill_pow_hash=false`, so synchronization and difficulty
-checks can pass against a restricted daemon. Witness construction later requires the PoW hash
-after XMR has been paid and fails if it is missing or malformed. Retrying cannot repair a
-persistent RPC restriction; without operator repair before the settlement deadline, the solver
-can lose both its XMR payment and its bond.
+Startup, fresh-bid preflight and periodic maintenance run automatic qualification on all configured
+providers. Successful results are cached for at most 60 seconds; each endpoint's probe has a
+10-second total timeout and failures have a 30-second retry cooldown. The probe checks synchronized
+non-bootstrap mainnet status, tip/block/header consistency, a valid requested 32-byte PoW hash
+meeting the reported difficulty, reconstructed block IDs, the RandomX seed header, complete miner
+transaction bytes and their ID, and split/pruned normal-transaction data and its ID. It searches at
+most ten earlier blocks if the tip has no normal transaction. Every configured provider must pass,
+and their heights must agree within `maximum_tip_skew_blocks`, before new bids are allowed.
 
-Before enabling new bids, manually issue a read-only `get_block` request through the configured
-trusted endpoint for a recent canonical mainnet RandomX block with `fill_pow_hash=true`. Require
-a successful, trusted response for that block and a correctly encoded PoW hash as specified above;
-a successful `get_info` or `preflight` is not sufficient. Repeat qualification after changing the
-daemon, endpoint, or provider policy. Keep the capable trusted RPC private or access-controlled;
-do not expose an unrestricted daemon RPC publicly to satisfy this requirement. A successful probe
-establishes current capability, not future availability. This requirement is operationally
-enforced; no automatic startup or per-bid capability gate is implemented.
+This is capability and data-consistency qualification, not local RandomX recomputation, Monero
+consensus verification, or a quorum. Approved recovery relays are trusted for data under the same
+honest-provider assumption as the primary. Actual witnesses retain their transaction, block-link
+and proof-predicate validation. A successful probe establishes current capability, not future
+availability. Keep capable unrestricted RPCs private or access-controlled when operating your own.
+
+A primary RPC error or failed qualification is durably latched before recovery selects a qualified
+relay. Relays can finish existing commitments only; a recovered primary does not automatically
+enable bids. Wallet daemon selection follows the qualified provider and is reapplied after wallet
+restarts. See [BIDDING_HALTS.md](BIDDING_HALTS.md) for the complete persistent-halt list, status/log
+signals, acknowledgement and the distinction from transient recovery holds.
 
 ## Logging and incident evidence
 
@@ -367,6 +371,9 @@ from later absence and never thaws those inputs automatically.
 
 ## Operating modes
 
+See [BIDDING_HALTS.md](BIDDING_HALTS.md) for the authoritative list of deliberate persistent halts,
+operator acknowledgement and monitoring. A systemd restart does not clear either latch.
+
 - Normal: no recovery hold exists. Healthy discovered intents may be priced and bid while committed
   workers advance. Output maintenance may be pending, pooled, confirmed-but-locked, or retrying;
   none of those states disables bid admission.
@@ -385,9 +392,14 @@ from later absence and never thaws those inputs automatically.
   investigate the recorded swap, block, transaction (when present), and dependencies. Only after a
   fix, stop the runner and explicitly acknowledge each exact loss with `resume-bidding`. Status
   reports the active latch as `newBiddingHaltedForBondLoss`.
+- Primary Monero failure halt: new bids remain disabled across restarts until explicit
+  `resume-bidding --acknowledge-monero-rpc-failure` succeeds with fresh qualification of every
+  configured endpoint. Qualified relays finish existing work; status reports
+  `newBiddingHaltedForMoneroRpcFailure` and `moneroRpcFailure`.
 - Fatal: state decoding, permissions, trust-domain, signed-transaction, or nonce invariants cannot
   be established; a post-replacement directory sync exhausts its retries and poisons the shared
-  state store; or a worker panics. The process exits so the supervisor alerts the operator. Do not
+  state store; or a worker panics. The process exits and systemd may restart it. External monitoring
+  must notify the operator; the supplied units do not configure notifications. Do not
   edit state to make it start; preserve the replaced snapshot, inspect the storage error, and
   correct the durability or trust boundary.
 
@@ -540,6 +552,9 @@ cache.
 
 ## Stalled payment propagation
 
+Here the trusted daemon means the selected qualified primary or recovery relay. Selection of a
+recovery relay requires the persistent primary-failure bidding halt described above.
+
 The relay step records the trusted Monero tip before its first wallet relay attempt. Every
 confirmation poll observes the exact txid through that trusted daemon before invoking wallet proof
 verification. A well-formed missing observation skips the wallet call and remains eligible for
@@ -559,13 +574,13 @@ path. Reaching the deadline fails closed without propagating the stalled transac
 daemon or any additional remote daemon.
 
 It never constructs, signs, fee-bumps, or sends a different transaction. One configured remote's
-clear acceptance durably completes the fallback even though that remote is never trusted for chain
-data. The attempt is then not repeated; a crash or lost response before that record may resend the
+clear acceptance durably completes propagation without establishing inclusion. The attempt is then
+not repeated; a crash or lost response before that record may resend the
 same immutable bytes safely.
-These propagation-only nodes report heights during new-bid admission, but never supply trusted
-blocks, transaction contents, hashes, or difficulty. Their health is not checked by autonomous
-committed-swap recovery. The manual terminal-payment command can query one exact txid at every relay,
-but treats a sighting only as a veto against thaw and never treats relay absence as trusted evidence.
+These nodes also serve as qualified recovery data sources after primary failure, with all new bids
+persistently halted. A selected recovery daemon supplies chain data and wallet connectivity for
+existing commitments only. The manual terminal-payment command retains its original-primary and
+all-relay checks; a relay sighting vetoes thaw and absence alone cannot authorize it.
 
 ## Minimum payment height
 

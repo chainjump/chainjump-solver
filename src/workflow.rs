@@ -68,6 +68,8 @@ pub struct SwapStatus {
     pub phase: PaymentPhase,
     pub recovery_required: bool,
     pub new_bidding_halted_for_bond_loss: bool,
+    pub new_bidding_halted_for_monero_rpc_failure: bool,
+    pub monero_rpc_failure: Option<crate::state::MoneroRpcFailure>,
     pub unacknowledged_bond_loss_count: usize,
     pub bond_losses: Vec<BondLoss>,
     #[serde(skip)]
@@ -2251,8 +2253,15 @@ pub async fn build_witness(
         .payment_out_proof
         .as_deref()
         .context("payment state omitted OutProofV2")?;
-    let prepared = WitnessBuilder::new(daemon)
-        .build(statement, txid, proof)
+    let prepared = daemon
+        .with_endpoint(|endpoint| {
+            let statement = statement.clone();
+            async move {
+                WitnessBuilder::new(&endpoint)
+                    .build(statement, txid, proof)
+                    .await
+            }
+        })
         .await?;
     prepared.write_atomic(output_path)?;
     let digest = hex::encode(prepared.sha256());
@@ -2945,6 +2954,8 @@ pub fn status(state: &StateStore, swap_id: [u8; 32]) -> Result<SwapStatus> {
         phase: record.phase,
         recovery_required: record.recovery_required,
         new_bidding_halted_for_bond_loss: unacknowledged_bond_loss_count > 0,
+        new_bidding_halted_for_monero_rpc_failure: store.state.monero_rpc_halted(),
+        monero_rpc_failure: store.state.monero_rpc_failure.clone(),
         unacknowledged_bond_loss_count,
         bond_losses,
         bid_xmr_amount: record.bid_xmr_amount,
@@ -3149,7 +3160,7 @@ async fn maybe_rebroadcast_payment(
         monero.current_tip = current_tip,
         delay_blocks = crate::PAYMENT_REBROADCAST_DELAY_BLOCKS,
         due,
-        "evaluated propagation-only Monero rebroadcast threshold"
+        "evaluated propagation Monero rebroadcast threshold"
     );
     if !due {
         return Ok(());
@@ -3228,7 +3239,7 @@ async fn maybe_rebroadcast_payment(
         monero.relay_tip = payment.relay_tip,
         monero.current_tip = current_tip,
         provider.count = rebroadcast_daemons.len(),
-        "offering exact stored Monero transaction to propagation-only daemons"
+        "offering exact stored Monero transaction to propagation daemons"
     );
     for (index, (url, daemon)) in config
         .monero
@@ -3256,7 +3267,7 @@ async fn maybe_rebroadcast_payment(
                     payment.txid = payment.txid,
                     provider.index = index,
                     provider.host = url.host_str().unwrap_or("unknown"),
-                    "propagation-only daemon accepted exact stored transaction"
+                    "propagation daemon accepted exact stored transaction"
                 );
             }
             Err(error) => {
@@ -3267,7 +3278,7 @@ async fn maybe_rebroadcast_payment(
                     provider.index = index,
                     provider.host = url.host_str().unwrap_or("unknown"),
                     error = error_chain,
-                    "propagation-only daemon rejected or failed exact stored transaction"
+                    "propagation daemon rejected or failed exact stored transaction"
                 );
                 failures.push(format!("provider {index}: {error:#}"));
             }
@@ -3293,7 +3304,7 @@ async fn maybe_rebroadcast_payment(
             payment.txid = payment.txid,
             provider.accepted_count = accepted,
             provider.configured_count = rebroadcast_daemons.len(),
-            "stored Monero transaction reached every propagation-only daemon"
+            "stored Monero transaction reached every propagation daemon"
         );
     }
     let mut store = open_state(state)?;

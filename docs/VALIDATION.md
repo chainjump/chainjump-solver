@@ -1,5 +1,35 @@
 # Local validation record
 
+## Monero suitability and persistent recovery-only failover (2026-11-05 UTC)
+
+The primary and every configured recovery relay are qualified for witness-data and requested
+PoW-hash support before fresh bidding. Primary failure records an independent durable halt;
+qualified relays finish existing commitments and acknowledgement requires fresh checks. Wallet
+daemon selection is reapplied after restart. [BIDDING_HALTS.md](BIDDING_HALTS.md) lists the two
+operator-acknowledged latches, automatic recovery holds, fatal errors and operator signals.
+
+- `cargo test --locked --offline --workspace --all-targets -j 2 -- --test-threads=1`:
+  all 349 tests passed (296 core unit, three core integration, 41 SP1 adapter, and nine adapter
+  binary/integration tests), with no failures or ignored tests. This includes offline reproduction
+  of the pinned SP1 program-key artifact and both key identities.
+- After the final broadcast-retry boundary and two additional regressions,
+  `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 301 tests passed (298 core unit and three integration), with no failures or ignored tests.
+- The eight local Monero fixture tests cover missing/malformed PoW and witness data, primary
+  outage/restart/return, mid-witness rollover with the whole witness rebuilt on one relay,
+  unsuitable-relay rejection, ordinary PoW waiting, wallet restart and selection serialization,
+  rejection of fresh wallet transactions during recovery, broadcast errors returning to the
+  workflow before another attempt, and draining all qualification results before returning errors.
+  State and CLI regressions cover shared/durable halts, old snapshots without the optional field,
+  failed-save poisoning, independent bond-loss acknowledgement and explicit command arguments.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. Cargo reports an existing
+  future-compatibility notice for dependency `proc-macro-error2` 2.0.1; it is not a current lint failure.
+
+Monero tests use local synthetic daemon/wallet servers. No live daemon/wallet failover, paid proof
+request or deployment was performed. Real-provider capability and outage rehearsal remain in the
+[deployment checklist](DEPLOYMENT_CHECKLIST.md).
+
 ## Explicit state initialization (2026-09-21 UTC)
 
 Normal state opens require an existing checkpoint. The autonomous runner validates it before

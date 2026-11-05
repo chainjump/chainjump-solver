@@ -13,6 +13,7 @@ pub mod config;
 pub mod ethereum;
 pub mod logging;
 pub mod monero;
+pub mod monero_rpc;
 pub mod preflight;
 pub mod pricing;
 pub mod proof;
@@ -39,7 +40,7 @@ pub const ETHEREUM_BLOCK_SECONDS: u64 = 12;
 /// Monero mainnet target block interval used for conservative timing budgets.
 pub const MONERO_BLOCK_SECONDS: u64 = 120;
 /// Trusted-daemon blocks waited before sending the stored Monero transaction
-/// to the configured propagation-only relay daemons.
+/// to the configured propagation relay daemons.
 pub const PAYMENT_REBROADCAST_DELAY_BLOCKS: u64 = 2;
 /// Worst-case Monero blocks reserved after relay: the full rebroadcast delay
 /// plus one further block in which the repropagated transaction can be mined.

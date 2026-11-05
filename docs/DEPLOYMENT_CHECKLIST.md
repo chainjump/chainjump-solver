@@ -108,16 +108,16 @@ repository's isolated testing-only requester is not part of this production solv
 - Operate one fully synchronized trusted Monero mainnet daemon. Keep the authenticated official
   wallet RPC on loopback only; require validated TLS for every remote Ethereum, Monero daemon, and
   prover RPC, and authenticate private services.
-- Manually qualify the trusted `monero.daemon_url` for [requested PoW hashes](OPERATIONS.md#required-monero-rpc-behavior-pow-hashes)
-  before enabling new bids, and repeat after daemon, endpoint, or provider-policy changes. Record a
-  successful `get_block` response for a recent canonical RandomX block with `fill_pow_hash=true`
-  and a valid 32-byte `block_header.pow_hash`. Startup and bid preflight do not check this capability;
-  a synchronized restricted daemon can pass preflight but prevent witness construction after XMR
-  payment. This requirement does not apply to wallet RPC or relay-only endpoints.
-- Configure multiple separately hosted HTTPS Monero relay nodes. They are untrusted and supply only
-  an admission-time height sanity signal plus stalled-transaction propagation; review the privacy
-  disclosure for sending a stalled raw transaction to every relay. Rehearse that relay skew
-  halts only new bids while committed swaps continue.
+- Require successful automatic [witness-data qualification](OPERATIONS.md#required-monero-rpc-behavior-pow-hashes)
+  of the primary and every relay before bidding. All must supply requested PoW hashes, complete
+  miner transactions, split/pruned payment data, and consistent mainnet block/seed headers.
+- Configure multiple separately hosted HTTPS Monero relays, approved as honest recovery data
+  sources. Review the privacy disclosure for transaction propagation and recovery reads. Rehearse
+  primary failure after payment: the halt must survive solver restart while a qualified relay
+  completes the witness; a wallet restart must reapply the selected daemon. Missing PoW hashes
+  must prevent admission, and an incapable relay must be skipped during recovery.
+- Review the complete [persistent bidding-halt list](BIDDING_HALTS.md), test explicit acknowledgement,
+  and arrange notifications from the documented log events. Systemd restart alone is not alerting.
 - Use redundant honest Ethereum providers, a dedicated nonce domain, alerting for every workflow phase,
   deadline, fee cap, daemon divergence, stuck transaction, and prover request. Rehearse one provider
   passing the freshness probe and then failing an `eth_call`, log, or receipt request: committed work

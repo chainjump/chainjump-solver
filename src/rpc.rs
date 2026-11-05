@@ -16,6 +16,8 @@ use tokio::sync::Mutex;
 use url::Url;
 use zeroize::Zeroizing;
 
+pub use crate::monero_rpc::MoneroDaemon;
+
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -268,15 +270,19 @@ struct JsonRpcError {
 
 /// Monero daemon endpoint.
 #[derive(Clone)]
-pub struct MoneroDaemon {
+pub(crate) struct DaemonEndpoint {
     http: HttpJsonClient,
 }
 
-impl MoneroDaemon {
+impl DaemonEndpoint {
     pub fn new(url: Url) -> Result<Self> {
         Ok(Self {
             http: HttpJsonClient::new(url, None)?,
         })
+    }
+
+    pub(crate) fn url(&self) -> &Url {
+        &self.http.base_url
     }
 
     pub async fn info(&self) -> Result<DaemonInfo> {
@@ -369,6 +375,12 @@ impl MoneroDaemon {
             wide_difficulty: result.block_header.wide_difficulty,
             orphan: result.block_header.orphan_status,
         };
+        if fill_pow_hash {
+            ensure!(
+                block.pow_hash.as_deref().is_some_and(is_hash),
+                "daemon omitted or malformed requested RandomX PoW hash"
+            );
+        }
         tracing::debug!(
             event = "monero_block_validated",
             block.height = block.height,
@@ -624,14 +636,80 @@ impl MoneroDaemon {
 /// Monero wallet endpoint.
 #[derive(Clone)]
 pub struct MoneroWallet {
-    http: HttpJsonClient,
+    http: WalletHttpClient,
+}
+
+#[derive(Clone)]
+struct WalletHttpClient {
+    inner: HttpJsonClient,
+    daemon: Option<MoneroDaemon>,
+    daemon_operation: Arc<Mutex<()>>,
+}
+
+impl WalletHttpClient {
+    async fn json_rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
+        let Some(daemon) = &self.daemon else {
+            return self.inner.json_rpc(method, params).await;
+        };
+        let depends_on_daemon = matches!(
+            method,
+            "get_height"
+                | "get_balance"
+                | "transfer"
+                | "sweep_single"
+                | "relay_tx"
+                | "check_tx_proof"
+        );
+        if !depends_on_daemon {
+            return self.inner.json_rpc(method, params).await;
+        }
+        let _guard = self.daemon_operation.lock().await;
+        let (url, index) = daemon.wallet_endpoint().await?;
+        if matches!(method, "transfer" | "sweep_single") {
+            daemon.ensure_primary_active()?;
+        }
+        // Reapply for each daemon-dependent call: wallet RPC can restart with
+        // its original config while this solver process and its cache survive.
+        // Keep selection and the call serialized across every swap worker.
+        let result = async {
+            self.inner
+                .json_rpc::<Value>(
+                    "set_daemon",
+                    json!({
+                        "address": url.as_str(),
+                        "trusted": true,
+                        "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
+                        "ssl_allow_any_cert": false,
+                    }),
+                )
+                .await
+                .context("selecting the wallet's qualified Monero daemon")?;
+            self.inner.json_rpc(method, params).await
+        }
+        .await;
+        if result.is_err() {
+            daemon.check_after_wallet_error(index).await;
+        }
+        // Never retry a wallet mutation here. The workflow owns exact-byte
+        // recovery and the distinction between preparation and possible relay.
+        result
+    }
 }
 
 impl MoneroWallet {
     pub fn new(url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
         Ok(Self {
-            http: HttpJsonClient::new(url, credentials)?,
+            http: WalletHttpClient {
+                inner: HttpJsonClient::new(url, credentials)?,
+                daemon: None,
+                daemon_operation: Arc::new(Mutex::new(())),
+            },
         })
+    }
+
+    pub(crate) fn with_daemon(mut self, daemon: MoneroDaemon) -> Self {
+        self.http.daemon = Some(daemon);
+        self
     }
 
     pub async fn validate_address(&self, address: &str) -> Result<WalletAddressValidation> {

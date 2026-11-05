@@ -1,0 +1,479 @@
+//! Qualified Monero endpoints. Relay data is used only to recover commitments
+//! after a durably latched primary failure; it never authorizes new bidding.
+
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use tokio::{sync::Mutex, task::JoinSet, time::timeout};
+use url::Url;
+
+use crate::{
+    config::MoneroConfig,
+    monero::qualify_daemon,
+    rpc::{
+        BlockHeader, DaemonBlock, DaemonEndpoint, DaemonInfo, DaemonTransaction,
+        KeyImageSpentStatus,
+    },
+    state::StateStore,
+};
+
+const QUALIFICATION_TTL: Duration = Duration::from_secs(60);
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+const QUALIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+#[error("Monero RPC provider {index} failed: {source:#}")]
+struct EndpointFailure {
+    index: usize,
+    #[source]
+    source: anyhow::Error,
+}
+
+#[derive(Clone)]
+enum Source {
+    Endpoint {
+        endpoint: DaemonEndpoint,
+        tracker: Option<(Arc<Pool>, usize)>,
+    },
+    Pool(Arc<Pool>),
+}
+
+/// A standalone RPC client, or the production primary with approved recovery
+/// endpoints. A pinned client never switches endpoints within an operation.
+#[derive(Clone)]
+pub struct MoneroDaemon {
+    source: Source,
+}
+
+#[derive(Default)]
+struct Qualification {
+    checked: Option<Instant>,
+    tip: Option<u64>,
+}
+
+struct Pool {
+    endpoints: Vec<DaemonEndpoint>,
+    qualifications: Vec<Mutex<Qualification>>,
+    state: StateStore,
+    maximum_skew: u64,
+    highest_tip: AtomicU64,
+    selected: AtomicUsize,
+}
+
+pub(crate) fn unix_seconds() -> Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock precedes Unix epoch")?
+        .as_secs();
+    ensure!(now != 0, "system clock is zero");
+    Ok(now)
+}
+
+impl MoneroDaemon {
+    /// A single endpoint, used for propagation, diagnostics, and test fixtures.
+    pub fn new(url: Url) -> Result<Self> {
+        Ok(Self::endpoint(DaemonEndpoint::new(url)?, None))
+    }
+
+    fn endpoint(endpoint: DaemonEndpoint, tracker: Option<(Arc<Pool>, usize)>) -> Self {
+        Self {
+            source: Source::Endpoint { endpoint, tracker },
+        }
+    }
+
+    pub fn with_failover(config: &MoneroConfig, state: &StateStore) -> Result<Self> {
+        let endpoints = std::iter::once(&config.daemon_url)
+            .chain(&config.rebroadcast_daemon_urls)
+            .map(|url| DaemonEndpoint::new(url.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            endpoints.len() >= 2,
+            "Monero recovery requires a primary and a fallback"
+        );
+        Ok(Self {
+            source: Source::Pool(Arc::new(Pool {
+                qualifications: (0..endpoints.len())
+                    .map(|_| Mutex::new(Qualification::default()))
+                    .collect(),
+                endpoints,
+                state: state.clone(),
+                maximum_skew: config.maximum_tip_skew_blocks,
+                highest_tip: AtomicU64::new(0),
+                selected: AtomicUsize::new(0),
+            })),
+        })
+    }
+
+    /// Retry a complete logical read on another qualified endpoint. Only RPC
+    /// errors cause rollover; normal PoW waiting and semantic errors propagate.
+    pub(crate) async fn with_endpoint<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: Fn(Self) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        match &self.source {
+            Source::Endpoint { .. } => operation(self.clone()).await,
+            Source::Pool(pool) => {
+                let mut order = Vec::new();
+                if !pool.halted()? {
+                    order.push(0);
+                }
+                let selected = pool.selected.load(Ordering::Relaxed);
+                if selected > 0 {
+                    order.push(selected);
+                }
+                for index in 1..pool.endpoints.len() {
+                    if !order.contains(&index) {
+                        order.push(index);
+                    }
+                }
+                let mut last = None;
+                for index in order {
+                    // Another task may have latched the halt while this task
+                    // was waiting for qualification or its endpoint lock.
+                    let halted = pool.halted()?;
+                    if index == 0 && halted {
+                        continue;
+                    }
+                    if let Err(error) = pool.qualify(index, false).await {
+                        last = Some(error);
+                        continue;
+                    }
+                    let halted = pool.halted()?;
+                    if index == 0 && halted {
+                        continue;
+                    }
+                    let endpoint = Self::endpoint(
+                        pool.endpoints[index].clone(),
+                        Some((Arc::clone(pool), index)),
+                    );
+                    match operation(endpoint).await {
+                        Ok(value) => {
+                            let previous = pool.selected.swap(index, Ordering::Relaxed);
+                            if index != previous {
+                                tracing::warn!(
+                                    event = "monero_recovery_provider_selected",
+                                    provider.index = index,
+                                    previous_provider.index = previous,
+                                    new_bidding_halted = pool.halted()?,
+                                    "using a qualified Monero RPC for existing commitments only"
+                                );
+                            }
+                            return Ok(value);
+                        }
+                        Err(error) if error.downcast_ref::<EndpointFailure>().is_some() => {
+                            last = Some(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(last.unwrap_or_else(|| {
+                    anyhow::anyhow!("no qualified Monero recovery endpoint available")
+                }))
+            }
+        }
+    }
+
+    async fn endpoint_call<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: Fn(DaemonEndpoint) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let Source::Endpoint { endpoint, tracker } = &self.source else {
+            unreachable!("pinned endpoint required")
+        };
+        match operation(endpoint.clone()).await {
+            Ok(value) => Ok(value),
+            Err(source) => {
+                if let Some((pool, index)) = tracker {
+                    pool.failed(*index, &source).await?;
+                    Err(EndpointFailure {
+                        index: *index,
+                        source,
+                    }
+                    .into())
+                } else {
+                    Err(source)
+                }
+            }
+        }
+    }
+
+    async fn call<T, F, Fut>(&self, operation: F) -> Result<T>
+    where
+        F: Fn(DaemonEndpoint) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.with_endpoint(|endpoint| {
+            let operation = &operation;
+            async move { endpoint.endpoint_call(operation).await }
+        })
+        .await
+    }
+
+    /// Run at startup, periodically, and before new bids. Cached successful
+    /// qualifications are bounded; every configured backup must be suitable.
+    pub async fn check_suitability(&self) -> Result<()> {
+        if let Source::Pool(pool) = &self.source {
+            pool.state
+                .session()?
+                .state
+                .ensure_primary_monero_available()?;
+            pool.check_all(false).await?;
+            pool.state
+                .session()?
+                .state
+                .ensure_primary_monero_available()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_primary_active(&self) -> Result<()> {
+        if let Source::Pool(pool) = &self.source {
+            pool.state
+                .session()?
+                .state
+                .ensure_primary_monero_available()?;
+        }
+        Ok(())
+    }
+
+    pub async fn acknowledge_primary_failure(&self) -> Result<()> {
+        let Source::Pool(pool) = &self.source else {
+            bail!("primary failure acknowledgement requires configured recovery endpoints")
+        };
+        ensure!(
+            pool.halted()?,
+            "no unacknowledged primary Monero RPC failure"
+        );
+        // Explicit operator action, with fresh suitability/height checks on
+        // every provider. It never clears any bond-loss or recovery hold.
+        pool.check_all(true).await?;
+        let mut store = pool.state.session()?;
+        store
+            .state
+            .acknowledge_monero_rpc_failure(unix_seconds()?)?;
+        store.save()?;
+        pool.selected.store(0, Ordering::Relaxed);
+        tracing::warn!(
+            event = "monero_primary_failure_acknowledged",
+            "operator acknowledged primary Monero RPC failure after successful qualification"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn wallet_endpoint(&self) -> Result<(Url, usize)> {
+        self.with_endpoint(|pinned| async move {
+            let Source::Endpoint { endpoint, tracker } = pinned.source else {
+                unreachable!()
+            };
+            Ok((
+                endpoint.url().clone(),
+                tracker.map_or(0, |(_, index)| index),
+            ))
+        })
+        .await
+    }
+
+    /// A wallet error alone does not establish a daemon failure. Probe its
+    /// selected daemon directly; only a failed probe latches the primary halt.
+    pub(crate) async fn check_after_wallet_error(&self, index: usize) {
+        if let Source::Pool(pool) = &self.source
+            && let Err(error) = pool.qualify(index, true).await
+        {
+            tracing::error!(
+                event = "monero_wallet_daemon_probe_failed",
+                provider.index = index,
+                error = crate::logging::render_error(&error),
+                "wallet daemon failed direct suitability check"
+            );
+        }
+    }
+
+    pub async fn info(&self) -> Result<DaemonInfo> {
+        let info = self
+            .call(|endpoint| async move { endpoint.info().await })
+            .await?;
+        let pool = match &self.source {
+            Source::Pool(pool)
+            | Source::Endpoint {
+                tracker: Some((pool, _)),
+                ..
+            } => Some(pool),
+            _ => None,
+        };
+        if let Some(pool) = pool {
+            pool.highest_tip
+                .fetch_max(info.height - 1, Ordering::Relaxed);
+        }
+        Ok(info)
+    }
+    pub async fn block(&self, height: u64, pow: bool) -> Result<DaemonBlock> {
+        self.call(|endpoint| async move { endpoint.block(height, pow).await })
+            .await
+    }
+    pub async fn header(&self, height: u64, pow: bool) -> Result<BlockHeader> {
+        self.call(|endpoint| async move { endpoint.header(height, pow).await })
+            .await
+    }
+    pub async fn transactions(
+        &self,
+        hashes: &[String],
+        prune: bool,
+    ) -> Result<Vec<DaemonTransaction>> {
+        self.call(|endpoint| async move { endpoint.transactions(hashes, prune).await })
+            .await
+    }
+    pub(crate) async fn transaction_observation(
+        &self,
+        hash: &str,
+        prune: bool,
+    ) -> Result<Option<DaemonTransaction>> {
+        self.call(|endpoint| async move { endpoint.transaction_observation(hash, prune).await })
+            .await
+    }
+    pub(crate) async fn key_image_spent_statuses(
+        &self,
+        images: &[String],
+    ) -> Result<Vec<KeyImageSpentStatus>> {
+        self.call(|endpoint| async move { endpoint.key_image_spent_statuses(images).await })
+            .await
+    }
+    pub async fn send_raw_transaction(&self, blob: &str) -> Result<()> {
+        // Select a qualified provider, then send once. The workflow must get
+        // control back to recheck the immutable settlement deadline before
+        // retrying even these exact persisted bytes through another endpoint.
+        let endpoint = self
+            .with_endpoint(|endpoint| async move { Ok(endpoint) })
+            .await?;
+        endpoint
+            .endpoint_call(|endpoint| async move { endpoint.send_raw_transaction(blob).await })
+            .await
+    }
+}
+
+impl Pool {
+    fn halted(&self) -> Result<bool> {
+        Ok(self.state.session()?.state.monero_rpc_halted())
+    }
+
+    fn latch_primary_failure(&self) -> Result<()> {
+        if self.state.persist_monero_rpc_failure(unix_seconds()?)? {
+            tracing::error!(
+                event = "monero_primary_rpc_failed",
+                new_bidding_halted = true,
+                operator_action_required = true,
+                "PRIMARY MONERO RPC FAILED: NEW BIDS HALTED ACROSS RESTARTS. Relays may finish existing commitments only. Repair the primary and explicitly acknowledge the failure."
+            );
+        }
+        Ok(())
+    }
+
+    async fn failed(&self, index: usize, error: &anyhow::Error) -> Result<()> {
+        // Persist before another task can admit a new bid or use a fallback.
+        if index == 0 {
+            self.latch_primary_failure()?;
+        }
+        let mut cached = self.qualifications[index].lock().await;
+        cached.checked = Some(Instant::now());
+        cached.tip = None;
+        tracing::warn!(
+            event = "monero_provider_unavailable",
+            provider.index = index,
+            error = crate::logging::render_error(error),
+            "Monero provider failed; discarding partial operation"
+        );
+        Ok(())
+    }
+
+    async fn qualify(self: &Arc<Self>, index: usize, force: bool) -> Result<u64> {
+        let mut cached = self.qualifications[index].lock().await;
+        if !force && let Some(checked) = cached.checked {
+            if let Some(tip) = cached.tip {
+                if checked.elapsed() < QUALIFICATION_TTL
+                    && tip.saturating_add(self.maximum_skew)
+                        >= self.highest_tip.load(Ordering::Relaxed)
+                {
+                    return Ok(tip);
+                }
+            } else if checked.elapsed() < FAILURE_COOLDOWN {
+                bail!("Monero provider {index} remains in failure cooldown");
+            }
+        }
+        let endpoint = MoneroDaemon::endpoint(self.endpoints[index].clone(), None);
+        let result = timeout(QUALIFICATION_TIMEOUT, Box::pin(qualify_daemon(&endpoint)))
+            .await
+            .context("Monero suitability probe timed out")
+            .and_then(|result| result);
+        cached.checked = Some(Instant::now());
+        match result {
+            Ok(tip) => {
+                if tip.saturating_add(self.maximum_skew) < self.highest_tip.load(Ordering::Relaxed)
+                {
+                    cached.tip = None;
+                    if index == 0 {
+                        self.latch_primary_failure()?;
+                    }
+                    bail!("Monero provider {index} is behind the observed chain height");
+                }
+                cached.tip = Some(tip);
+                self.highest_tip.fetch_max(tip, Ordering::Relaxed);
+                tracing::info!(
+                    event = "monero_provider_qualified",
+                    provider.index = index,
+                    monero.tip = tip,
+                    "Monero block, transaction, seed header and PoW-hash capabilities qualified"
+                );
+                Ok(tip)
+            }
+            Err(error) => {
+                cached.tip = None;
+                if index == 0 {
+                    self.latch_primary_failure()?;
+                }
+                tracing::warn!(
+                    event = "monero_provider_qualification_failed",
+                    provider.index = index,
+                    error = crate::logging::render_error(&error),
+                    "Monero RPC is unsuitable for witness construction"
+                );
+                Err(error.context(format!("qualifying Monero provider {index}")))
+            }
+        }
+    }
+
+    async fn check_all(self: &Arc<Self>, force: bool) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        for index in 0..self.endpoints.len() {
+            let pool = Arc::clone(self);
+            tasks.spawn(async move { pool.qualify(index, force).await });
+        }
+        let mut tips = Vec::new();
+        let mut failure = None;
+        // Drain every probe so primary failure is recorded even if a relay
+        // fails first. No cancellation can conceal that admission latch.
+        while let Some(result) = tasks.join_next().await {
+            match result.context("Monero qualification task failed")? {
+                Ok(tip) => tips.push(tip),
+                Err(error) => failure = Some(error),
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let low = *tips.iter().min().context("no Monero providers")?;
+        let high = *tips.iter().max().expect("nonempty tips");
+        ensure!(
+            high - low <= self.maximum_skew,
+            "Monero provider heights differ beyond the configured bound"
+        );
+        Ok(())
+    }
+}

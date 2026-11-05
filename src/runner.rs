@@ -108,10 +108,12 @@ async fn run_inner(
         &config.storage.state_file,
         &config.state_domain()?,
     )?);
-    let clients = Arc::new(ProcessClients::new(config).await?);
+    let clients = Arc::new(ProcessClients::new(config, &state).await?);
     cleanup_finished_swaps(config, &state)?;
     arm_recovery_after_restart(&state)?;
     report_bond_loss_halt(&state)?;
+    report_monero_rpc_halt(&state)?;
+    let mut halt_reported_at = Instant::now();
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
     let mut task_swaps = HashMap::new();
@@ -141,6 +143,11 @@ async fn run_inner(
     }
 
     loop {
+        if halt_reported_at.elapsed() >= Duration::from_secs(60) {
+            report_bond_loss_halt(&state)?;
+            report_monero_rpc_halt(&state)?;
+            halt_reported_at = Instant::now();
+        }
         tracing::debug!(
             event = "runner_iteration",
             workers.running = running.len(),
@@ -189,6 +196,14 @@ async fn run_inner(
             // until this best-effort startup attempt finishes, and every fresh
             // bid repeats the same check as a mandatory preflight boundary.
             startup_wallet_reconciliation_pending = false;
+            if let Err(error) = clients.monero.check_suitability().await {
+                tracing::warn!(
+                    event = "monero_admission_suitability_failed",
+                    error = crate::logging::render_error(&error),
+                    recovery_workers_running = true,
+                    "Monero suitability failed; existing recovery remains running"
+                );
+            }
             tracing::debug!(
                 event = "wallet_reservation_reconciliation_started",
                 reason = "runner_startup",
@@ -353,6 +368,10 @@ async fn run_inner(
                 }
             }
             _ = output_maintenance_tick.tick() => {
+                if let Err(error) = clients.monero.check_suitability().await {
+                    tracing::debug!(event = "monero_admission_suitability_pending",
+                        error = crate::logging::render_error(&error), "Monero admission remains unavailable");
+                }
                 // Give newly spawned swap workers an opportunity to claim the
                 // higher-priority wallet boundary before low-priority output
                 // maintenance checks its turn.
@@ -384,7 +403,7 @@ async fn run_inner(
                             event = "monero_output_maintenance_failed",
                             error = error_chain,
                             retry_seconds = config.monero.payment_poll_seconds,
-                            bids_enabled = true,
+                            bids_enabled = open_state(&state)?.state.ensure_new_bid_allowed().is_ok(),
                             "output maintenance failed; swaps remain active and the exact operation will be retried"
                         );
                     }
@@ -1324,6 +1343,19 @@ fn report_bond_loss_halt(state: &StateStore) -> Result<()> {
             first.reason = ?loss.reason,
             first.evidence_block_number = loss.evidence_block_number,
             "new bidding remains halted pending acknowledgement of confirmed bond loss"
+        );
+    }
+    Ok(())
+}
+
+fn report_monero_rpc_halt(state: &StateStore) -> Result<()> {
+    let store = open_state(state)?;
+    if store.state.monero_rpc_halted() {
+        tracing::error!(
+            event = "monero_primary_rpc_halt_active",
+            new_bidding_halted = true,
+            operator_action_required = true,
+            "PRIMARY MONERO RPC FAILURE: NEW BIDS REMAIN HALTED. Recovery-only relays may finish existing commitments. Restart does not clear this halt; repair the primary and use resume-bidding --acknowledge-monero-rpc-failure with the runner stopped."
         );
     }
     Ok(())

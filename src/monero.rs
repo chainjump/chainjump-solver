@@ -409,6 +409,117 @@ impl<'a> WitnessBuilder<'a> {
     }
 }
 
+/// Exercise the data forms needed by the witness builder, without a wallet,
+/// payment, local RandomX computation, or paid proof. Call on a pinned endpoint.
+pub(crate) async fn qualify_daemon(daemon: &MoneroDaemon) -> Result<u64> {
+    let info = daemon.info().await?;
+    let tip = info.height - 1;
+    let mut block = daemon.block(tip, true).await?;
+    validate_block_header(&block)?;
+    ensure!(
+        block.block_hash.eq_ignore_ascii_case(&info.top_block_hash),
+        "Monero tip disagrees with get_info"
+    );
+    let pow = decode_hash(
+        block
+            .pow_hash
+            .as_deref()
+            .context("daemon omitted requested RandomX PoW hash")?,
+        "RandomX PoW hash",
+    )?;
+    let difficulty = crate::preflight::parse_wide_difficulty(&block.wide_difficulty)?;
+    ensure!(
+        meets_difficulty(pow, difficulty),
+        "reported PoW hash does not meet the block difficulty"
+    );
+    ensure!(
+        link_id(&hashing_blob(&block)?) == decode_hash(&block.block_hash, "block hash")?,
+        "block data does not match its hash"
+    );
+    decode_hex_nonempty(&block.blob_hex, "block blob")?;
+    let header = daemon.header(tip, false).await?;
+    ensure!(
+        !header.orphan_status && header.hash.eq_ignore_ascii_case(&block.block_hash),
+        "tip header disagrees with block data"
+    );
+    let seed = daemon.header(randomx_seed_height(tip), false).await?;
+    ensure!(!seed.orphan_status, "RandomX seed header is orphaned");
+    decode_hash(&seed.hash, "RandomX seed hash")?;
+
+    // A block can legitimately contain only its coinbase. Bound the probe,
+    // looking back for a normal transaction to exercise split/pruned reads.
+    for offset in 0..=10 {
+        if !block.tx_hashes.is_empty() {
+            break;
+        }
+        ensure!(
+            offset < 10 && block.height > 0,
+            "no recent normal transaction available for RPC qualification"
+        );
+        block = daemon.block(block.height - 1, false).await?;
+        validate_block_header(&block)?;
+        ensure!(
+            link_id(&hashing_blob(&block)?) == decode_hash(&block.block_hash, "block hash")?,
+            "qualification block data does not match its hash"
+        );
+    }
+    let miner = daemon
+        .transactions(std::slice::from_ref(&block.miner_tx_hash), false)
+        .await?
+        .into_iter()
+        .next()
+        .context("daemon omitted miner transaction")?;
+    ensure!(
+        miner.tx_hash.is_empty() || miner.tx_hash.eq_ignore_ascii_case(&block.miner_tx_hash),
+        "wrong miner transaction returned"
+    );
+    ensure!(
+        !miner.in_pool && !miner.double_spend_seen && miner.block_height == block.height,
+        "miner transaction inclusion is inconsistent"
+    );
+    let encoded = if miner.as_hex.is_empty() {
+        &miner.pruned_as_hex
+    } else {
+        &miner.as_hex
+    };
+    let bytes = decode_hex_nonempty(encoded, "complete miner transaction")?;
+    // v2 coinbase has a one-byte null RingCT base and no prunable component.
+    ensure!(
+        bytes.len() > 2 && bytes[0] == 2 && bytes.last() == Some(&0),
+        "unsupported or truncated miner transaction"
+    );
+    let mut hashes = [0; 96];
+    hashes[..32].copy_from_slice(&cn_fast_hash(&bytes[..bytes.len() - 1]));
+    hashes[32..64].copy_from_slice(&cn_fast_hash(&[0]));
+    ensure!(
+        cn_fast_hash(&hashes) == decode_hash(&block.miner_tx_hash, "miner txid")?,
+        "miner transaction bytes do not match their ID"
+    );
+
+    let txid = &block.tx_hashes[0];
+    let tx = daemon
+        .transactions(std::slice::from_ref(txid), true)
+        .await?
+        .into_iter()
+        .next()
+        .context("daemon omitted qualification transaction")?;
+    ensure!(
+        tx.tx_hash.is_empty() || tx.tx_hash.eq_ignore_ascii_case(txid),
+        "wrong qualification transaction returned"
+    );
+    ensure!(
+        !tx.in_pool && !tx.double_spend_seen && tx.block_height == block.height,
+        "qualification transaction inclusion is inconsistent"
+    );
+    let (prefix, base, _, _) = split_pruned_transaction(&tx.pruned_as_hex)?;
+    let prunable = decode_hash(&tx.prunable_hash, "prunable hash")?;
+    ensure!(
+        pruned_transaction_id(&prefix, &base, prunable) == decode_hash(txid, "transaction ID")?,
+        "pruned transaction bytes do not match their ID"
+    );
+    Ok(tip)
+}
+
 /// Validate the exact address domain accepted by the fixed guest.
 pub fn validate_mainnet_address(address: &str) -> Result<AddressKind> {
     Ok(decode_mainnet_address(address)?.kind)
@@ -1284,6 +1395,7 @@ impl<'a> Cursor<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod failover;
     use super::*;
     use proptest::prelude::*;
     use serde_json::{Value, json};

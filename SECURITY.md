@@ -278,11 +278,12 @@ not lock these future reservations, so external use of the requester balance can
 the guarantee.
 
 `monero-wallet-rpc` can spend the wallet. Bind it to loopback, use authentication, firewall it, and
-run it as a dedicated OS account. The configured trusted daemon must be fully synchronized,
-mainnet, and not using an untrusted bootstrap response. It is the sole source of Monero chain,
-transaction, block, and difficulty data. Relay daemons are not consensus or integrity providers.
-Their heights are checked only before new bids; any unavailable or excessively skewed relay can
-deny new admission, but cannot change trusted data or interrupt committed recovery.
+run it as a dedicated OS account. The primary and every approved recovery relay must provide
+synchronized mainnet data without untrusted bootstrap responses. They are trusted for canonical
+chain and transaction data under the honest-provider assumption. Automatic witness-data checks
+and height agreement detect unsuitable endpoints but do not provide consensus verification.
+Any unavailable or excessively skewed relay can deny new admission. Primary failure creates an
+independent persistent bidding halt while qualified relays finish existing commitments.
 
 The complete witness is submitted as public stdin to Succinct and may be retained by network
 participants, while the signed request permits only the configured prover whitelist to bid. This
@@ -298,10 +299,14 @@ proof verification. A well-formed missing observation bypasses wallet proof veri
 official implementation otherwise reports an RPC error when its daemon cannot find the
 transaction. If the payment remains unconfirmed for two trusted-daemon blocks and that exact lookup
 is absent, the same immutable raw transaction is first resubmitted directly to the trusted daemon
-and is then sent to every configured propagation-only Monero node. Those nodes learn the same
+and is then sent to every configured Monero relay. Those nodes learn the same
 transaction already sent to the wallet's daemon. One clear remote send acknowledgement completes
-the one-time propagation fallback, but remote responses never supply trusted tip, block,
-difficulty, transaction-presence, or inclusion data.
+the one-time propagation fallback without proving inclusion. Following a primary failure, qualified
+relays also supply trusted recovery data and wallet connectivity under the honest-provider
+assumption. They can observe additional transaction lookups and wallet traffic. Primary failure
+persistently halts all fresh bids; recovery cannot clear that halt. Qualification checks witness
+capabilities and consistency, not independent Monero consensus or local RandomX computation. See
+[BIDDING_HALTS.md](docs/BIDDING_HALTS.md) for recovery and operator acknowledgement.
 
 Payment relay begins as soon as the auction-closed EVM award reaches configured finality. The minimum
 payment-time reserve nevertheless budgets three later Monero blocks: two to reach the fallback

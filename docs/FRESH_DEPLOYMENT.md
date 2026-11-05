@@ -50,6 +50,17 @@ wallet RPC service output. Host/kernel logs remain in the normal system journal.
 Both services restart exited processes after five seconds and start at boot.
 If you run a local `monerod`, enable automatic restart and boot startup for it too.
 
+Wallet RPC remains a separate process. Configure its initial daemon as the primary; the solver
+uses authenticated `set_daemon` before each daemon-dependent wallet operation to reapply the
+currently qualified primary or recovery relay, including after a wallet restart. Every configured
+relay must provide witness data and requested PoW hashes, not just transaction propagation.
+
+Review [BIDDING_HALTS.md](BIDDING_HALTS.md) before enabling bidding. Confirmed bond loss and primary
+Monero failure block new bids across service restarts until explicit acknowledgement; existing
+commitments keep recovering. Monitor the documented ERROR events and service restart loops.
+These units retain logs and restart processes but do not send operator notifications; configure
+your monitoring destination separately.
+
 ## Check persistence and retrieve logs
 
 After startup, synchronize the namespace and inspect its disk usage and recent solver

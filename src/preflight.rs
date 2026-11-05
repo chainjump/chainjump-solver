@@ -136,6 +136,7 @@ pub(crate) async fn preflight_with_quote(
     let wallet_validation = wallet.validate_address(&intent.recipient_address).await?;
     validate_wallet_recipient(intent.local_address_kind, &wallet_validation)?;
 
+    daemon.check_suitability().await?;
     let (monero_tip, network_difficulty) = trusted_daemon_state(daemon).await?;
     ensure_remote_daemon_heights(config, monero_tip, remote_daemons).await?;
     let (wallet_primary_address, wallet_height) = ensure_wallet_ready(wallet, monero_tip).await?;
@@ -449,7 +450,7 @@ pub(crate) async fn ensure_remote_daemon_heights(
             monero.remote_tip = remote_tip,
             monero.tip_skew_blocks = trusted_tip.abs_diff(remote_tip),
             monero.maximum_tip_skew_blocks = config.monero.maximum_tip_skew_blocks,
-            "validated propagation-only daemon height for new-bid admission"
+            "validated propagation daemon height for new-bid admission"
         );
     }
     Ok(())
@@ -675,7 +676,7 @@ fn qualification_timing(
     })
 }
 
-fn parse_wide_difficulty(value: &str) -> Result<u128> {
+pub(crate) fn parse_wide_difficulty(value: &str) -> Result<u128> {
     let digits = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))

@@ -112,18 +112,19 @@ decodes it again before any SP1 stdin upload.
 - the exact Rust 1.97.1 toolchain selected by `rust-toolchain.toml` and the checked-in `Cargo.lock`;
 - Foundry 1.7.1 commit `4072e48705af9d93e3c0f6e29e93b5e9a40caed8`, with Solidity 0.8.35 selected by `foundry.toml`;
 - the pinned `chainjump` repository as a sibling;
-- one fully synchronized, non-bootstrap Monero mainnet daemon which the operator trusts for all
-  chain, transaction, block, and difficulty data;
+- one fully synchronized, non-bootstrap primary Monero mainnet daemon which the operator trusts
+  for chain, transaction, block, difficulty and requested PoW-hash data;
 - one primary and at least one secondary Ethereum mainnet RPC entry, each with
   EIP-1898 block-hash/`requireCanonical` support; use independent services in production
   (repeated URLs are accepted for testing);
-- multiple HTTPS Monero propagation-only nodes, separate from the trusted daemon;
+- multiple independently hosted HTTPS Monero relay nodes, approved for the same data trust and
+  witness capabilities when recovering existing commitments after a primary failure;
 - authenticated `monero-wallet-rpc` bound to loopback, with the expected account open, unlocked,
   and refreshed through the trusted daemon height; and
 - authenticated or otherwise access-controlled RPC services; every non-loopback Ethereum, Monero
   daemon, and prover endpoint must use HTTPS.
 
-Monero wallet RPC supports the `get_address`, `get_height`, `transfer`, `sweep_single`, `freeze`,
+Monero wallet RPC supports the `set_daemon`, `get_address`, `get_height`, `transfer`, `sweep_single`, `freeze`,
 `thaw`, `frozen`, `incoming_transfers`, `store`, `relay_tx`, `check_tx_proof`, and
 `validate_address` calls used here. The daemon must support `get_block`,
 `get_block_header_by_height`, `get_info`, `get_transactions`, and `send_raw_transaction`. The solver requests
@@ -422,14 +423,19 @@ URLs cause redundant requests, not independent redundancy or outage coverage. No
 required. Use independently operated endpoints in production. Read/submission lists may overlap.
 The trusted Monero daemon and every Monero relay must still use distinct hostnames—not merely
 distinct URL paths or API keys on one host.
-`monero.daemon_url` is the sole trusted Monero data source.
-`monero.rebroadcast_daemon_urls` contains untrusted propagation-only nodes. During fresh-bid
-preflight, every relay must report a synchronized mainnet height within
-`maximum_tip_skew_blocks` of the trusted daemon; an unavailable or divergent relay blocks new bids
-and produces an error, but no autonomous committed recovery phase uses that admission check. The
-stopped-service terminal-payment command also queries every relay for one exact txid, but a relay
-observation is only a conservative reason to retain inputs. Relay responses never establish trusted
-confirmation or authorize release and never supply trusted blocks, hashes, or difficulty.
+`monero.daemon_url` is the primary data source. `monero.rebroadcast_daemon_urls` contains
+propagation nodes also approved as recovery data sources. Startup and bid preflight qualify the
+primary and every relay for synchronized mainnet data, requested PoW hashes and complete witness
+inputs; successful qualifications expire after 60 seconds. Every relay must be within
+`maximum_tip_skew_blocks` of the primary. An unavailable or divergent relay blocks new admission.
+A primary RPC failure durably halts new bids; qualified relays can finish existing commitments,
+including confirmation and witness construction. The wallet's daemon is selected through
+`set_daemon` before each daemon-dependent call, including after a wallet restart. Restart or return
+of the primary does not resume bidding: explicit acknowledgement and fresh qualification are
+required. See [the checks](docs/OPERATIONS.md#required-monero-rpc-behavior-pow-hashes) and
+[persistent bidding halts](docs/BIDDING_HALTS.md). The exceptional stopped-service
+`recover-terminal-payment` procedure retains its original-primary and all-relay checks; it does
+not use automatic rollover to authorize abandonment.
 
 There are no duplicated expected-address settings. The Ethereum signer and SP1 requester addresses
 are derived from their configured private-key files; the official wallet's account-zero primary
@@ -678,6 +684,13 @@ preserves all loss evidence and records an acknowledgement timestamp. Every reco
 acknowledged individually; bidding remains halted while any loss is unacknowledged, and any later
 loss halts it again.
 
+Primary Monero RPC failure creates a separate persistent halt. Qualified relay RPCs may finish
+existing transactions only; neither successful recovery nor a systemd restart enables new bids.
+After repairing the primary, stop the runner and use
+`resume-bidding --acknowledge-monero-rpc-failure`. This freshly qualifies the primary and every
+configured relay and leaves bond-loss and recovery holds intact. The authoritative list, operator
+signals and acknowledgement procedure are in [BIDDING_HALTS.md](docs/BIDDING_HALTS.md).
+
 An expired swap whose first Monero relay result was ambiguous can retain its exact payment inputs
 indefinitely. With the autonomous runner stopped, inspect that payment using only its swap ID:
 
@@ -740,7 +753,8 @@ either pre-bid phase thaws the recorded key images, deletes the uncommitted reco
 intent to fresh pricing and preflight. Once `bid_broadcast` is durable, recovery never replaces its
 bound Monero transaction.
 
-Every confirmation poll observes the exact txid through the trusted daemon before asking the wallet
+Every confirmation poll observes the exact txid through the selected qualified daemon (primary,
+or a recovery relay with bidding halted) before asking the wallet
 to verify its proof. A well-formed `missed_tx` response is an ordinary absent observation, not a
 wallet-proof failure. If the payment is still not included after two trusted-daemon Monero blocks,
 the solver offers the same stored raw bytes directly to the trusted daemon when that observation is
@@ -841,8 +855,8 @@ public-mempool copying is outside the operating model.
 Before every bid, the implementation checks:
 
 - exact fixed-guest mainnet address decoding, checksum, curve points, and wallet-RPC agreement;
-- one synchronized, non-bootstrap trusted Monero daemon, plus admission-only relay height checks
-  within the configured skew bound;
+- a synchronized, non-bootstrap primary Monero daemon and approved recovery relays, with
+  bounded-age witness-data/PoW-hash qualification and height checks within the configured skew;
 - an authenticated loopback official wallet whose account-zero primary address is a valid mainnet
   standard address, differs from the intent recipient, and whose height equals the trusted daemon
   height;

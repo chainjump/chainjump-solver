@@ -47,10 +47,18 @@ enum Command {
     InitState,
     /// Print non-secret durable state for one swap.
     Status { swap_id: String },
-    /// Acknowledge one investigated bond loss; all losses must be acknowledged before new bids.
+    /// Acknowledge an investigated persistent bidding halt with the runner stopped.
     ResumeBidding {
-        #[arg(long, value_name = "SWAP_ID")]
-        acknowledge_loss: String,
+        #[arg(
+            long,
+            value_name = "SWAP_ID",
+            required_unless_present = "acknowledge_monero_rpc_failure",
+            conflicts_with = "acknowledge_monero_rpc_failure"
+        )]
+        acknowledge_loss: Option<String>,
+        /// Requalify the primary and relays before acknowledging a primary RPC failure.
+        #[arg(long)]
+        acknowledge_monero_rpc_failure: bool,
     },
     /// Inspect or explicitly abandon an expired, relay-ambiguous Monero payment.
     RecoverTerminalPayment {
@@ -148,13 +156,35 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&status(&state, swap_id)?)?
                 );
             }
-            Command::ResumeBidding { acknowledge_loss } => {
+            Command::ResumeBidding {
+                acknowledge_loss,
+                acknowledge_monero_rpc_failure,
+            } => {
                 let state = open_state(&config)?;
-                let swap_id = parse_bytes32(&acknowledge_loss, "bond-loss swap ID")?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&resume_bidding(&state, swap_id)?)?
-                );
+                if acknowledge_monero_rpc_failure {
+                    let daemon =
+                        chainjump_solver::rpc::MoneroDaemon::with_failover(&config.monero, &state)?;
+                    daemon.acknowledge_primary_failure().await?;
+                    let store = state.session()?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "moneroRpcFailure": store.state.monero_rpc_failure,
+                            "newBiddingAllowed": store.state.ensure_new_bid_allowed().is_ok(),
+                        }))?
+                    );
+                } else {
+                    let swap_id = parse_bytes32(
+                        acknowledge_loss
+                            .as_deref()
+                            .expect("clap requires acknowledgement"),
+                        "bond-loss swap ID",
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&resume_bidding(&state, swap_id)?)?
+                    );
+                }
             }
             Command::RecoverTerminalPayment {
                 swap_id,
@@ -182,15 +212,16 @@ async fn main() -> Result<()> {
                 );
             }
             Command::Preflight { swap_id, bid_xmr } => {
-                let clients = connect_clients(&config).await?;
+                let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
                 let report = check_preflight(&config, &clients, swap_id, bid).await?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
             Command::Bid { swap_id, bid_xmr } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let bid = parse_xmr_amount(&bid_xmr, "bid XMR")?;
                 let receipt = place_bid(&config, &clients, &state, swap_id, bid).await?;
@@ -198,8 +229,8 @@ async fn main() -> Result<()> {
                 println!("confirmed in block: {}", receipt.block_number);
             }
             Command::ConfirmAward { swap_id } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "award confirmed through block {}",
@@ -207,8 +238,8 @@ async fn main() -> Result<()> {
                 );
             }
             Command::PreparePayment { swap_id } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "prepared payment: {}",
@@ -217,8 +248,8 @@ async fn main() -> Result<()> {
                 println!("payment broadcast by this command: no");
             }
             Command::RelayPayment { swap_id } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "relayed payment: {}",
@@ -226,8 +257,8 @@ async fn main() -> Result<()> {
                 );
             }
             Command::ConfirmPayment { swap_id } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "payment height: {}",
@@ -235,8 +266,8 @@ async fn main() -> Result<()> {
                 );
             }
             Command::BuildWitness { swap_id } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let output = ArtifactPaths::new(&config, swap_id).witness;
                 println!(
@@ -247,8 +278,8 @@ async fn main() -> Result<()> {
                 println!("proof request submitted: no");
             }
             Command::Settle { swap_id } => {
-                let clients = connect_swap_clients(&config).await?;
                 let state = open_state(&config)?;
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 let receipt = settle(&clients, &state, swap_id).await?;
                 println!("settlement transaction: {:#x}", receipt.transaction_hash);
@@ -305,13 +336,9 @@ fn open_state(config: &Config) -> Result<StateStore> {
     StateStore::open(&config.storage.state_file, &config.state_domain()?)
 }
 
-async fn connect_clients(config: &Config) -> Result<ProcessClients> {
+async fn connect_clients(config: &Config, state: &StateStore) -> Result<ProcessClients> {
     ensure_release_circuit_mode()?;
-    ProcessClients::new(config).await
-}
-
-async fn connect_swap_clients(config: &Config) -> Result<ProcessClients> {
-    connect_clients(config).await
+    ProcessClients::new(config, state).await
 }
 
 #[cfg(test)]
@@ -331,8 +358,36 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Command::ResumeBidding { acknowledge_loss } if acknowledge_loss == swap_id
+            Command::ResumeBidding { acknowledge_loss: Some(acknowledge_loss), acknowledge_monero_rpc_failure: false } if acknowledge_loss == swap_id
         ));
+    }
+
+    #[test]
+    fn persistent_halt_acknowledgement_requires_one_explicit_reason() {
+        let cli = Cli::try_parse_from([
+            "chainjump-solver",
+            "resume-bidding",
+            "--acknowledge-monero-rpc-failure",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::ResumeBidding {
+                acknowledge_loss: None,
+                acknowledge_monero_rpc_failure: true,
+            }
+        ));
+        assert!(Cli::try_parse_from(["chainjump-solver", "resume-bidding"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "chainjump-solver",
+                "resume-bidding",
+                "--acknowledge-monero-rpc-failure",
+                "--acknowledge-loss",
+                &format!("0x{}", "ab".repeat(32)),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

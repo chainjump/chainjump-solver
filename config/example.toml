@@ -198,45 +198,44 @@ receipt_timeout_seconds = 120
 deployment_block = 1
 
 [monero]
-# Sole trusted Monero mainnet daemon for blocks, transactions, hashes, height,
-# difficulty, mempool visibility, and payment inclusion. The solver does not
-# initially submit the raw payment directly to this URL: it calls relay_tx on
-# wallet_rpc_url, and monero-wallet-rpc forwards through its own configured
-# daemon. Configure that wallet to use daemon_url if this daemon should be the
-# initial propagation path. The solver compares wallet and daemon heights but
-# cannot verify which daemon the wallet uses. It also queries daemon_url to
-# resolve an ambiguous wallet relay response. The daemon must be fully
-# synchronized. Remote URLs require HTTPS; unencrypted HTTP is accepted only
-# on loopback.
+# Trusted primary Monero mainnet daemon. It must supply synchronized canonical
+# blocks, transactions, difficulty, and requested PoW hashes for witness creation.
+# Startup and preflight automatically qualify it and every relay below. Any
+# primary failure persistently halts new bids across restarts; qualified relays
+# may finish existing commitments only. Repair the primary and explicitly use
+# resume-bidding --acknowledge-monero-rpc-failure to resume. See docs/BIDDING_HALTS.md.
+# Remote URLs require HTTPS; unencrypted HTTP is accepted only on loopback.
 daemon_url = "https://monero-trusted.example.invalid"
 
-# At least two untrusted fallback propagation daemons. Before new bids, their
-# heights provide admission-only sanity signals; they never provide trusted
-# chain data. The solver records the trusted tip before the initial wallet relay
-# attempt. If the payment is still unconfirmed after that tip advances by two
-# blocks, it restores the exact stored transaction to daemon_url when absent,
-# then sends it to every URL below. One clear remote acceptance durably
-# completes this fallback but never establishes trusted presence or inclusion.
+# At least two propagation daemons, also trusted for recovery chain data after
+# primary failure. Every endpoint must supply witness data, including requested
+# PoW hashes, and pass automatic suitability/height checks before new bids.
+# The initial payment still uses wallet relay_tx. If it remains unconfirmed
+# after the observed tip advances by two blocks, the solver restores the exact
+# stored transaction to its selected daemon when absent, then sends it to every
+# URL below. Remote acceptance completes propagation, not proof of inclusion.
 # URLs must use HTTPS and all daemon hosts, including daemon_url, must be
 # distinct. Use independently hosted nodes rather than different DNS aliases
 # for one service. The stopped-service recover-terminal-payment command also
 # queries every URL for one exact txid; any sighting prevents manual thaw, while
-# absence never supplies trusted confirmation or automatically releases inputs.
+# absence never automatically releases inputs. That manual abandonment path
+# still requires the original primary and does not use automatic rollover.
 rebroadcast_daemon_urls = [
   "https://monero-relay-a.example.invalid",
   "https://monero-relay-b.example.invalid",
 ]
 
-# Maximum absolute tip-height difference allowed between each relay daemon and
-# the trusted daemon during fresh-bid admission. A missing or divergent relay
-# blocks new bids but does not stop recovery. Allowed range: 1..=3 blocks.
+# Maximum absolute tip-height difference for admission and recovery-provider
+# qualification. A missing/divergent relay blocks new bids; existing work needs
+# only one suitable provider. Allowed range: 1..=3 blocks.
 maximum_tip_skew_blocks = 3
 
 # URL of the official monero-wallet-rpc serving the funded mainnet wallet. The
-# initial payment broadcast is its relay_tx call, using the daemon configured in
-# monero-wallet-rpc rather than a direct send_raw_transaction to daemon_url. It
-# must use a loopback host; the solver spends only account zero and validates
-# that the wallet height matches daemon_url before admitting a bid.
+# initial payment broadcast is relay_tx. The solver sets its selected qualified
+# daemon through set_daemon before each daemon-dependent call, also after wallet
+# restart. Wallet RPC must allow this authenticated method and use a loopback
+# host. The solver spends only account zero and requires wallet height to match
+# the primary before admitting a bid. Keep wallet RPC running as a separate service.
 wallet_rpc_url = "http://127.0.0.1:18083"
 
 # Username supplied in response to the wallet RPC's HTTP authentication

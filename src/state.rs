@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr as _,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -329,7 +329,7 @@ pub struct SwapRecord {
     pub payment_inputs_reserved: bool,
     /// Trusted-daemon tip recorded before the first relay attempt.
     pub payment_relay_tip: Option<u64>,
-    /// First propagation-only node to clearly accept the exact transaction,
+    /// First propagation node to clearly accept the exact transaction,
     /// and the trusted tip at which the complete relay set was attempted.
     pub payment_rebroadcast_daemon: Option<String>,
     pub payment_rebroadcast_tip: Option<u64>,
@@ -1082,6 +1082,14 @@ impl OutputRebalance {
     }
 }
 
+/// Latest primary Monero incident and its explicit operator acknowledgement.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MoneroRpcFailure {
+    pub observed_at_unix_seconds: u64,
+    pub acknowledged_at_unix_seconds: Option<u64>,
+}
+
 /// Durable state bound to exactly one EVM deployment.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1095,6 +1103,9 @@ pub struct SolverState {
     /// Every unacknowledged loss rejects new bids across process restarts.
     /// Acknowledgement is monotonic and preserves the original evidence.
     bond_losses: BTreeMap<String, BondLoss>,
+    /// A primary Monero failure permits recovery only, even after restart.
+    #[serde(default)]
+    pub monero_rpc_failure: Option<MoneroRpcFailure>,
     #[serde(default)]
     pub(crate) output_rebalance: Option<OutputRebalance>,
     pub swaps: BTreeMap<String, SwapRecord>,
@@ -1108,6 +1119,7 @@ impl SolverState {
             ethereum_signer_address: domain.ethereum_signer_address.clone(),
             next_evm_nonce: None,
             bond_losses: BTreeMap::new(),
+            monero_rpc_failure: None,
             output_rebalance: None,
             swaps: BTreeMap::new(),
         }
@@ -1247,6 +1259,18 @@ impl SolverState {
     }
 
     fn validate(&self, domain: &StateDomain) -> Result<()> {
+        if let Some(failure) = &self.monero_rpc_failure {
+            ensure!(
+                failure.observed_at_unix_seconds != 0,
+                "Monero RPC failure timestamp is zero"
+            );
+            ensure!(
+                failure
+                    .acknowledged_at_unix_seconds
+                    .is_none_or(|time| time >= failure.observed_at_unix_seconds),
+                "Monero RPC acknowledgement predates the failure"
+            );
+        }
         ensure!(
             self.chain_id == domain.chain_id,
             "state belongs to a different EVM chain"
@@ -1550,6 +1574,7 @@ impl SolverState {
     }
 
     fn ensure_new_bid_allowed_except(&self, excluded_swap: Option<&str>) -> Result<()> {
+        self.ensure_primary_monero_available()?;
         if let Some(loss) = self.unacknowledged_bond_losses().next() {
             bail!(
                 "new bids are halted pending acknowledgement of {} confirmed bond loss(es), including {} ({:?} at block {}); investigate and fix the cause before using resume-bidding --acknowledge-loss {}",
@@ -1589,6 +1614,45 @@ impl SolverState {
             }),
             "new bids are disabled while terminal Monero inputs remain reserved"
         );
+        Ok(())
+    }
+
+    pub fn monero_rpc_halted(&self) -> bool {
+        self.monero_rpc_failure
+            .as_ref()
+            .is_some_and(|failure| failure.acknowledged_at_unix_seconds.is_none())
+    }
+
+    pub fn ensure_primary_monero_available(&self) -> Result<()> {
+        ensure!(
+            !self.monero_rpc_halted(),
+            "PRIMARY MONERO RPC FAILURE: NEW BIDS HALTED; relays are recovery-only. Repair the primary, stop the runner, then use resume-bidding --acknowledge-monero-rpc-failure"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn record_monero_rpc_failure(&mut self, now: u64) -> bool {
+        if self.monero_rpc_halted() {
+            return false;
+        }
+        self.monero_rpc_failure = Some(MoneroRpcFailure {
+            observed_at_unix_seconds: now,
+            acknowledged_at_unix_seconds: None,
+        });
+        true
+    }
+
+    pub(crate) fn acknowledge_monero_rpc_failure(&mut self, now: u64) -> Result<()> {
+        ensure!(
+            self.monero_rpc_halted(),
+            "no unacknowledged primary Monero RPC failure"
+        );
+        let failure = self.monero_rpc_failure.as_mut().expect("checked failure");
+        ensure!(
+            now >= failure.observed_at_unix_seconds,
+            "clock precedes Monero RPC failure"
+        );
+        failure.acknowledged_at_unix_seconds = Some(now);
         Ok(())
     }
 
@@ -1646,11 +1710,12 @@ impl SolverState {
 }
 
 /// The process-owned durable state repository.
+#[derive(Clone)]
 pub struct StateStore {
     path: PathBuf,
     domain: StateDomain,
-    state: Mutex<SolverState>,
-    durability_poisoned: AtomicBool,
+    state: Arc<Mutex<SolverState>>,
+    durability_poisoned: Arc<AtomicBool>,
 }
 
 /// A short, synchronous state access guard.
@@ -1664,6 +1729,19 @@ pub struct StateSession<'a> {
 }
 
 impl StateStore {
+    /// Losing the halt itself must not permit another worker to sign a bid.
+    /// If it cannot be made durable, poison this shared store and stop.
+    pub(crate) fn persist_monero_rpc_failure(&self, now: u64) -> Result<bool> {
+        let mut store = self.session()?;
+        let changed = store.state.record_monero_rpc_failure(now);
+        if changed && let Err(error) = store.save() {
+            self.durability_poisoned.store(true, Ordering::SeqCst);
+            return Err(error)
+                .context("cannot persist primary Monero failure halt; state is poisoned");
+        }
+        Ok(changed)
+    }
+
     /// Explicitly create the first durable snapshot for a new deployment.
     /// Existing files, including invalid state, are never replaced.
     pub fn initialize(path: &Path, domain: &StateDomain) -> Result<Self> {
@@ -1741,8 +1819,8 @@ impl StateStore {
         Ok(Self {
             path: path.to_path_buf(),
             domain: domain.clone(),
-            state: Mutex::new(state),
-            durability_poisoned: AtomicBool::new(false),
+            state: Arc::new(Mutex::new(state)),
+            durability_poisoned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1767,7 +1845,7 @@ impl StateStore {
     fn ensure_usable(&self) -> Result<()> {
         ensure!(
             !self.durability_poisoned.load(Ordering::Acquire),
-            "solver state store is poisoned after a replaced snapshot could not be made directory-durable; repair storage and restart the process"
+            "solver state store is poisoned because safety-critical state could not be made durable; preserve incident evidence and repair storage before restarting"
         );
         Ok(())
     }
@@ -2055,6 +2133,7 @@ fn log_state_changes(previous: &SolverState, current: &SolverState) {
     }
     if previous.next_evm_nonce != current.next_evm_nonce
         || previous.bond_losses != current.bond_losses
+        || previous.monero_rpc_failure != current.monero_rpc_failure
     {
         tracing::debug!(
             event = "state_global_changed",
@@ -2063,6 +2142,8 @@ fn log_state_changes(previous: &SolverState, current: &SolverState) {
             bond_loss_count.previous = previous.bond_losses.len(),
             bond_loss_count.current = current.bond_losses.len(),
             unacknowledged_bond_loss_count = current.unacknowledged_bond_loss_count(),
+            monero_rpc_halted = current.monero_rpc_halted(),
+            monero_rpc_failure = ?current.monero_rpc_failure,
             "persisted global solver-state changes"
         );
     }
@@ -2338,9 +2419,10 @@ fn is_canonical_nonzero_decimal(value: &str) -> bool {
 mod tests {
     use super::{
         BondLoss, BondLossReason, ExternalSettlementEvidence, MAX_STATE_FILE_BYTES,
-        OutputRebalance, PaymentPhase, ProofRequestCandidate, ProofSubmissionAttempt,
-        ProofSubmissionStatus, STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage, SharedStagePending,
-        SolverState, StatePersistence, SwapRecord, parent_directory, prepare_state_directory_with,
+        MoneroRpcFailure, OutputRebalance, PaymentPhase, ProofRequestCandidate,
+        ProofSubmissionAttempt, ProofSubmissionStatus, STATE_DIRECTORY_SYNC_ATTEMPTS, SharedStage,
+        SharedStagePending, SolverState, StatePersistence, SwapRecord, parent_directory,
+        prepare_state_directory_with,
     };
     use crate::config::StateDomain;
     use alloy::{
@@ -3485,6 +3567,77 @@ mod tests {
     }
 
     #[test]
+    fn monero_halt_is_shared_durable_and_independent_of_other_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let repository = repository_with_bid(&path);
+        let worker = repository.clone();
+        assert!(worker.persist_monero_rpc_failure(100).unwrap());
+        assert!(!repository.persist_monero_rpc_failure(101).unwrap());
+        {
+            let mut session = repository.session().unwrap();
+            assert!(session.state.ensure_new_bid_allowed_for(SWAP).is_err());
+            let record = session.state.record_mut(SWAP).unwrap();
+            record.bid_broadcast_acknowledged = true;
+            record.recovery_required = false;
+            session.save().unwrap();
+            assert!(session.state.ensure_new_bid_allowed().is_err());
+            session.state.acknowledge_monero_rpc_failure(102).unwrap();
+            session.state.ensure_new_bid_allowed().unwrap();
+            session.save().unwrap();
+        }
+        assert!(!worker.session().unwrap().state.monero_rpc_halted());
+        assert!(worker.persist_monero_rpc_failure(103).unwrap());
+        let reopened = super::StateStore::open(&path, &domain()).unwrap();
+        assert!(
+            reopened
+                .session()
+                .unwrap()
+                .state
+                .ensure_new_bid_allowed()
+                .is_err()
+        );
+        assert_eq!(
+            reopened.session().unwrap().state.monero_rpc_failure,
+            Some(MoneroRpcFailure {
+                observed_at_unix_seconds: 103,
+                acknowledged_at_unix_seconds: None,
+            })
+        );
+    }
+
+    #[test]
+    fn failed_monero_halt_write_poisoning_is_shared_by_all_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let repository = super::StateStore::initialize(&path, &domain()).unwrap();
+        let worker = repository.clone();
+        // Force an actual pre-replacement write failure, even when tests run as root.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(worker.persist_monero_rpc_failure(100).is_err());
+        assert!(repository.session().is_err());
+        assert!(worker.session().is_err());
+    }
+
+    #[test]
+    fn existing_state_without_monero_incident_loads_but_invalid_timestamps_fail() {
+        let state = SolverState::new(&domain());
+        let mut value = serde_json::to_value(&state).unwrap();
+        value.as_object_mut().unwrap().remove("monero_rpc_failure");
+        let mut state: SolverState = serde_json::from_value(value).unwrap();
+        state.validate(&domain()).unwrap();
+        assert!(!state.monero_rpc_halted());
+        state.record_monero_rpc_failure(0);
+        assert!(state.validate(&domain()).is_err());
+        state.monero_rpc_failure = Some(MoneroRpcFailure {
+            observed_at_unix_seconds: 100,
+            acknowledged_at_unix_seconds: Some(99),
+        });
+        assert!(state.validate(&domain()).is_err());
+    }
+
+    #[test]
     fn confirmed_bond_loss_blocks_fresh_bids_until_exact_acknowledgement() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
@@ -3519,8 +3672,14 @@ mod tests {
         assert!(!store.state.recovery_required());
         assert!(store.state.ensure_new_bid_allowed().is_err());
         assert!(store.state.acknowledge_bond_loss(OTHER_SWAP, 100).is_err());
+        store.state.record_monero_rpc_failure(99);
+        store.state.acknowledge_monero_rpc_failure(100).unwrap();
+        assert!(store.state.ensure_new_bid_allowed().is_err());
+        store.state.record_monero_rpc_failure(101);
         let loss = store.state.acknowledge_bond_loss(SWAP, 100).unwrap();
         assert_eq!(loss.acknowledged_at_unix_seconds, Some(100));
+        assert!(store.state.ensure_new_bid_allowed().is_err());
+        store.state.acknowledge_monero_rpc_failure(102).unwrap();
         let loss = store.state.acknowledge_bond_loss(SWAP, 200).unwrap();
         assert_eq!(loss.acknowledged_at_unix_seconds, Some(100));
         store

@@ -194,14 +194,13 @@ impl PricingConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MoneroConfig {
-    /// Fully synced trusted daemon used for all chain data.
+    /// Fully synced trusted primary. Any observed failure durably halts new bids.
     pub daemon_url: Url,
-    /// Untrusted propagation-only nodes. These never contribute chain data and
-    /// receive only an already-relayed raw transaction. Their reported heights
-    /// are admission-only sanity signals for new bids.
+    /// Independently hosted propagation nodes, also approved as trusted data
+    /// sources for recovering existing commitments after primary failure.
+    /// Every endpoint must pass the witness-data suitability checks.
     pub rebroadcast_daemon_urls: Vec<Url>,
-    /// Maximum admission-only tip difference between the trusted daemon and a
-    /// remote relay daemon.
+    /// Maximum tip difference for admission and recovery-provider qualification.
     pub maximum_tip_skew_blocks: u64,
     pub wallet_rpc_url: Url,
     pub wallet_rpc_username: Option<String>,
@@ -554,7 +553,7 @@ impl Config {
         ensure_distinct_hosts(
             std::iter::once(&self.monero.daemon_url)
                 .chain(self.monero.rebroadcast_daemon_urls.iter()),
-            "trusted and propagation-only Monero daemons",
+            "trusted and propagation Monero daemons",
         )?;
         ensure!(
             self.monero

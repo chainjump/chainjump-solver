@@ -49,6 +49,9 @@ async fn maintain_output_inventory_with(
     if let Some(pending) = pending {
         return recover_rebalance(daemon, wallet, state, pending).await;
     }
+    // A primary outage permits completion of already journaled transactions,
+    // but must not start another wallet-maintenance transaction on a relay.
+    open_state(state)?.state.ensure_primary_monero_available()?;
 
     // This snapshot both reapplies every durable reservation and removes stale
     // manual/crash freezes. Locked outputs are retained in the count; only an

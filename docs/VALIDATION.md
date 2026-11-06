@@ -1,5 +1,37 @@
 # Local validation record
 
+## Recovered primary remains available for fulfillment (2026-11-06 UTC)
+
+The primary-failure bidding halt previously also excluded the primary from every recovery operation,
+even after it returned. This could strand an existing commitment when the relays were unavailable.
+Recovery now prefers qualified relays after failure but retains a qualified, recovered primary as a
+last resort. A working recovery provider remains selected. Startup and 15-minute checks continue to
+refresh every provider; none of this acknowledges the incident or allows new bids/payment construction.
+
+A regression first failed against the old behavior. It now verifies normal rollover to a working
+relay, loss of that relay, primary recovery, exact stored-payment relay and complete witness building
+through the primary, rejection of fresh payment construction, and persistence of the bidding halt
+across restart. Ordinary recovery uses stored qualification results without extra full probes.
+
+The initial in-place test run was blocked by the protocol source guard because unrelated untracked
+protocol fixtures were present in the shared sibling checkout. Validation therefore used isolated
+solver/protocol worktrees at the pinned protocol revision `66a3168eae0922a5b862bbe681f5d1f25027f589`.
+The modified Rust files were compared byte-for-byte with the working solver checkout. The shared
+protocol work was neither staged nor changed.
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 309 tests passed (306 core unit and three integration), including 16 failover tests.
+- The recovered-primary regression passed again after adding complete-witness assertions.
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  all four CLI tests passed.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. The existing dependency
+  future-compatibility notice remains unchanged.
+
+The isolated Cargo runs used `--config 'build.build-dir="/root/experiment/.cargo-build"'` to share
+compiled dependencies. Validation used local fixtures; no live payment, proof request or service
+deployment was performed.
+
 ## Monero concurrency and payment relay review (2026-11-06 UTC)
 
 A second review closed three additional gaps:

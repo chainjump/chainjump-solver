@@ -426,6 +426,147 @@ async fn in_flight_suitability_cannot_erase_a_newer_rpc_failure() {
 }
 
 #[tokio::test]
+async fn recovered_primary_finishes_commitments_when_relays_are_down_without_resuming_bids() {
+    let fixture = Arc::new(network_fixture());
+    let primary_down = Arc::new(AtomicBool::new(false));
+    let relay_down = Arc::new(AtomicBool::new(false));
+    let block_reads = Arc::new(AtomicUsize::new(0));
+    let provider = |down: Arc<AtomicBool>| {
+        let fixture = Arc::clone(&fixture);
+        let block_reads = Arc::clone(&block_reads);
+        MockRpc::new(move |request| {
+            if down.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (_, body) = request_parts(request);
+            if body["method"] == "get_block" {
+                block_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(primary_response(request, &fixture))
+        })
+    };
+    let primary = provider(Arc::clone(&primary_down));
+    let relay = provider(Arc::clone(&relay_down));
+    let config = configuration(&primary, &[&relay]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let state = StateStore::initialize(&path, &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    daemon.refresh_suitability().await.unwrap();
+    primary_down.store(true, Ordering::Relaxed);
+    // Ordinary primary failure still rolls over immediately while a relay works.
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, relay.url);
+    relay_down.store(true, Ordering::Relaxed);
+    assert!(daemon.info().await.is_err());
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+
+    primary_down.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, primary.url);
+    assert_eq!(block_reads.load(Ordering::Relaxed), 2);
+    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(
+        state
+            .session()
+            .unwrap()
+            .state
+            .ensure_new_bid_allowed()
+            .is_err()
+    );
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let wallet_rpc = MockRpc::new({
+        let fixture = Arc::clone(&fixture);
+        let primary_url = primary.url.to_string();
+        let calls = Arc::clone(&calls);
+        move |request| {
+            let (_, body) = request_parts(request);
+            let method = body["method"].as_str().unwrap();
+            calls.lock().unwrap().push(method.to_owned());
+            let result = match method {
+                "set_daemon" => {
+                    assert_eq!(body["params"]["address"], primary_url);
+                    json!({})
+                }
+                "relay_tx" => {
+                    assert_eq!(body["params"]["hex"], "aabb");
+                    json!({"tx_hash": fixture.payment_txid_hex})
+                }
+                other => panic!("unexpected wallet method {other}"),
+            };
+            Some(json_rpc_result(&body, result))
+        }
+    });
+    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None)
+        .unwrap()
+        .with_daemon(daemon.clone());
+    assert_eq!(
+        wallet.relay_transfer("aabb").await.unwrap(),
+        fixture.payment_txid_hex
+    );
+    let Err(error) = wallet
+        .prepare_transfer(&crate::rpc::TransferRequest {
+            address: "must-not-be-sent",
+            amount: 1,
+            priority: 2,
+        })
+        .await
+    else {
+        panic!("new payment construction must remain halted");
+    };
+    assert!(error.to_string().contains("PRIMARY MONERO RPC FAILURE"));
+    assert_eq!(*calls.lock().unwrap(), ["set_daemon", "relay_tx"]);
+
+    let witness = daemon
+        .with_endpoint(|endpoint| {
+            let fixture = Arc::clone(&fixture);
+            async move {
+                WitnessBuilder::new(&endpoint)
+                    .build(
+                        fixture.statement.clone(),
+                        fixture.payment_txid,
+                        &fixture.proof_text,
+                    )
+                    .await
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(witness.public_values.txid, fixture.payment_txid);
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+
+    drop(wallet);
+    drop(daemon);
+    drop(state);
+    let state = StateStore::open(&path, &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    // Startup still refreshes recovery eligibility, including a returned primary,
+    // without acknowledging the durable halt or requiring every relay to work.
+    assert!(daemon.refresh_suitability().await.is_err());
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+    assert!(
+        state
+            .session()
+            .unwrap()
+            .state
+            .ensure_new_bid_allowed()
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
     for broken in [
         "pow_missing",

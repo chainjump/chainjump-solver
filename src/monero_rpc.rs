@@ -27,6 +27,7 @@ use crate::{
 pub(crate) const SUITABILITY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const QUALIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
+const NO_PROVIDER: usize = usize::MAX;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Monero RPC provider {index} failed: {source:#}")]
@@ -108,7 +109,11 @@ impl MoneroDaemon {
                 state: state.clone(),
                 maximum_skew: config.maximum_tip_skew_blocks,
                 highest_tip: AtomicU64::new(0),
-                selected: AtomicUsize::new(0),
+                selected: AtomicUsize::new(if state.session()?.state.monero_rpc_halted() {
+                    NO_PROVIDER
+                } else {
+                    0
+                }),
             })),
         })
     }
@@ -124,11 +129,12 @@ impl MoneroDaemon {
             Source::Endpoint { .. } => operation(self.clone()).await,
             Source::Pool(pool) => {
                 let mut order = Vec::new();
-                if !pool.halted()? {
+                let halted = pool.halted()?;
+                if !halted {
                     order.push(0);
                 }
                 let selected = pool.selected.load(Ordering::Relaxed);
-                if selected > 0 {
+                if selected < pool.endpoints.len() && !order.contains(&selected) {
                     order.push(selected);
                 }
                 for index in 1..pool.endpoints.len() {
@@ -136,12 +142,19 @@ impl MoneroDaemon {
                         order.push(index);
                     }
                 }
+                // The persistent halt governs new exposure, not fulfillment.
+                // Prefer relays after failure, but retain a recovered primary
+                // as a last resort. Once selected, keep a working recovery
+                // provider instead of retrying dead alternatives on every read.
+                if halted && !order.contains(&0) {
+                    order.push(0);
+                }
                 let mut last = None;
                 for index in order {
                     // Another task may have latched the halt while this task
                     // was waiting for qualification or its endpoint lock.
                     let halted = pool.halted()?;
-                    if (index == 0 && halted) || (index > 0 && !halted) {
+                    if index > 0 && !halted {
                         continue;
                     }
                     if let Err(error) = pool.ensure_qualified(index).await {
@@ -149,7 +162,7 @@ impl MoneroDaemon {
                         continue;
                     }
                     let halted = pool.halted()?;
-                    if (index == 0 && halted) || (index > 0 && !halted) {
+                    if index > 0 && !halted {
                         continue;
                     }
                     let endpoint = Self::endpoint(
@@ -158,15 +171,20 @@ impl MoneroDaemon {
                     );
                     match operation(endpoint).await {
                         Ok(value) => {
-                            let previous = pool.selected.swap(index, Ordering::Relaxed);
-                            if index != previous {
-                                tracing::warn!(
-                                    event = "monero_recovery_provider_selected",
-                                    provider.index = index,
-                                    previous_provider.index = previous,
-                                    new_bidding_halted = pool.halted()?,
-                                    "using a qualified Monero RPC for existing commitments only"
-                                );
+                            // A primary read started before the failure must
+                            // not undo another worker's recovery selection.
+                            if index != 0 || halted || !pool.halted()? {
+                                let previous = pool.selected.swap(index, Ordering::Relaxed);
+                                if index != previous {
+                                    tracing::warn!(
+                                        event = "monero_recovery_provider_selected",
+                                        provider.index = index,
+                                        previous_provider.index =
+                                            (previous != NO_PROVIDER).then_some(previous),
+                                        new_bidding_halted = pool.halted()?,
+                                        "using a qualified Monero RPC for existing commitments only"
+                                    );
+                                }
                             }
                             return Ok(value);
                         }
@@ -239,14 +257,17 @@ impl MoneroDaemon {
     }
 
     /// Full probes run only at startup, on the independent periodic timer,
-    /// and during explicit acknowledgement. A halted primary stays excluded.
+    /// and during explicit acknowledgement. Recovery can use a returned primary
+    /// without clearing the persistent new-bid halt.
     pub async fn refresh_suitability(&self) -> Result<()> {
         if let Source::Pool(pool) = &self.source {
-            pool.check_all(!pool.halted()?).await?;
+            pool.check_all().await?;
         }
         Ok(())
     }
 
+    // Fresh wallet construction stays forbidden while the incident is
+    // unacknowledged, even if the primary is serving recovery again.
     pub(crate) fn ensure_primary_active(&self) -> Result<()> {
         if let Source::Pool(pool) = &self.source {
             pool.state
@@ -267,7 +288,7 @@ impl MoneroDaemon {
         );
         // Explicit operator action, with fresh suitability/height checks on
         // every provider. It never clears any bond-loss or recovery hold.
-        pool.check_all(true).await?;
+        pool.check_all().await?;
         let mut store = pool.state.session()?;
         store
             .state
@@ -385,7 +406,11 @@ impl Pool {
     }
 
     fn latch_primary_failure(&self) -> Result<()> {
-        if self.state.persist_monero_rpc_failure(unix_seconds()?)? {
+        let newly_halted = self.state.persist_monero_rpc_failure(unix_seconds()?)?;
+        let _ =
+            self.selected
+                .compare_exchange(0, NO_PROVIDER, Ordering::Relaxed, Ordering::Relaxed);
+        if newly_halted {
             tracing::error!(
                 event = "monero_primary_rpc_failed",
                 new_bidding_halted = true,
@@ -519,9 +544,9 @@ impl Pool {
         }
     }
 
-    async fn check_all(self: &Arc<Self>, include_primary: bool) -> Result<()> {
+    async fn check_all(self: &Arc<Self>) -> Result<()> {
         let mut tasks = JoinSet::new();
-        for index in usize::from(!include_primary)..self.endpoints.len() {
+        for index in 0..self.endpoints.len() {
             let pool = Arc::clone(self);
             tasks.spawn(async move { (index, pool.qualify(index).await) });
         }

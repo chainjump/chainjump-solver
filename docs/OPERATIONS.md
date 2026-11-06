@@ -80,7 +80,8 @@ new result when complete. A failed ordinary RPC triggers failover immediately. P
 recovery providers can retry actual RPCs after a 30-second cooldown, without a new capability probe.
 Wallet-error diagnosis uses only a direct `get_info` status check. Explicit operator acknowledgement
 forces full probes before clearing the primary-failure halt. During a persistent halt, scheduled
-checks continue for recovery relays and exclude the primary.
+checks continue for every provider. A recovered, qualified primary remains a last resort for
+existing commitments if relays cannot complete the operation; this does not clear the bidding halt.
 
 Standalone Monero diagnostic commands perform their initial qualification during client startup.
 Payment polling and wallet-output maintenance keep their existing interval

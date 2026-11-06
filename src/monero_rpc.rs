@@ -449,6 +449,7 @@ impl Pool {
     }
 
     async fn qualify(self: &Arc<Self>, index: usize) -> Result<u64> {
+        let started = Instant::now();
         let endpoint = MoneroDaemon::endpoint(self.endpoints[index].clone(), None);
         let result = timeout(QUALIFICATION_TIMEOUT, qualify_daemon(&endpoint))
             .await
@@ -459,6 +460,12 @@ impl Pool {
         let mut cached = self.qualifications[index].lock().await;
         match result {
             Ok(tip) => {
+                // Ordinary RPCs run alongside this probe. A later failure
+                // must not be erased by success from a probe already in flight.
+                ensure!(
+                    cached.failed_at.is_none_or(|failed| failed < started),
+                    "Monero provider {index} failed during its suitability check"
+                );
                 if tip.saturating_add(self.maximum_skew) < self.highest_tip.load(Ordering::Relaxed)
                 {
                     cached.failed_at = Some(Instant::now());
@@ -485,11 +492,17 @@ impl Pool {
                 // verified. Recovery may retry normal RPCs after cooldown;
                 // fresh admission still needs a successful scheduled check.
                 // Invalid or missing witness data does revoke qualification.
-                if error.downcast_ref::<reqwest::Error>().is_none()
-                    && error
+                let transient_transport =
+                    error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                        error.status().is_none_or(|status| {
+                            status.is_server_error()
+                                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                        })
+                    }) || error
                         .downcast_ref::<tokio::time::error::Elapsed>()
-                        .is_none()
-                {
+                        .is_some();
+                if !transient_transport {
                     cached.tip = None;
                 }
                 if index == 0 {

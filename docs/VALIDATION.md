@@ -1,5 +1,33 @@
 # Local validation record
 
+## Monero concurrency and payment relay review (2026-11-06 UTC)
+
+A second review closed three additional gaps:
+
+- A successful probe already in flight could erase a newer RPC failure and its retry cooldown.
+  Probe publication now preserves failures observed after that probe started.
+- Temporary HTTP errors were missing the typed transport cause needed to preserve previously
+  verified capabilities. HTTP 5xx, 408 and 429 now use the existing recovery cooldown; invalid
+  witness data and other HTTP failures still invalidate qualification. Error URLs remain stripped.
+- Wallet `set_daemon` could run after the final payment deadline check. Payment relay now completes
+  daemon selection first and holds it through final award/deadline validation and the exact send.
+  This also avoids recording relay ambiguity when daemon selection fails before any send is possible.
+
+The first two new regressions failed before their fixes. The payment regression advances its
+simulated clock during daemon selection, rejects the expired payment without sending it, and
+verifies that an allowed send performs no hidden selection RPC after the final deadline check.
+The full-probe schedule and persistent bidding-halt requirements are unchanged.
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 308 tests passed (305 core unit and three integration), including 15 failover tests.
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  all four CLI tests passed.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. The existing dependency
+  future-compatibility notice remains unchanged.
+
+Validation used local fixtures; no live provider failover, payment or service deployment was performed.
+
 ## Monero cache and recovery review (2026-11-06 UTC)
 
 Review of the scheduled suitability change reproduced and fixed three regressions:

@@ -30,10 +30,11 @@ checks keep refreshing relay eligibility while a persistent primary halt remains
 Status responses must stay within the configured skew of the highest observed tip; stale responses
 trigger rollover using the data already requested, without another capability probe.
 
-A brief connection failure or timeout during a scheduled check preserves a provider's previously
-verified capabilities for recovery after the normal 30-second retry cooldown. New admission still
-requires a successful scheduled check. An endpoint that has never passed qualification, or that
-returns unusable witness data, remains ineligible until a full check succeeds.
+A brief connection failure, timeout or temporary HTTP error (5xx, 408 or 429) during a scheduled
+check preserves a provider's previously verified capabilities for recovery after the normal
+30-second retry cooldown. New admission still requires a successful scheduled check. An endpoint
+that has never passed qualification, or that returns unusable witness data, remains ineligible
+until a full check succeeds. A probe already in flight cannot clear a newer observed RPC failure.
 
 The solver persists the primary-failure halt before selecting a relay. It does not automatically
 return to the primary when it recovers. Relay reads, exact signed-payment relay, confirmation and
@@ -45,7 +46,9 @@ Once a witness is durably cached, proof/settlement recovery does not need a work
 `monero-wallet-rpc` remains a separate service. The solver calls `set_daemon` before each
 daemon-dependent wallet operation, with TLS certificate verification for HTTPS, and serializes
 selection with the operation. This reapplies the choice even if the wallet restarts with its
-original primary configuration. A wallet error alone is not proof of a daemon outage: the selected
+original primary configuration. Payment relay completes daemon selection before its final award
+and deadline checks, and holds that selection through sending the stored transaction.
+A wallet error alone is not proof of a daemon outage: the selected
 daemon is probed directly. Wallet mutations and raw-transaction broadcasts return errors to the
 workflow before another attempt, allowing it to recheck the settlement deadline. Recovery uses
 the already persisted transaction.

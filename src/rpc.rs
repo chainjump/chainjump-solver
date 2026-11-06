@@ -176,6 +176,14 @@ impl HttpJsonClient {
                 rpc.response_body = crate::logging::redact_text(&response_body),
                 "Monero RPC returned a non-success HTTP response"
             );
+            // Preserve the typed status error as well as the bounded response
+            // diagnostic, so scheduled qualification can distinguish temporary
+            // HTTP outages from invalid witness data. Never retain the URL.
+            if let Err(error) = response.error_for_status_ref() {
+                return Err(error.without_url()).with_context(|| {
+                    format!("{operation} RPC HTTP failure {status}: {response_body}")
+                });
+            }
             bail!("{operation} RPC HTTP failure {status}: {response_body}");
         }
         match serde_json::from_slice(&bytes) {
@@ -639,6 +647,14 @@ pub struct MoneroWallet {
     http: WalletHttpClient,
 }
 
+/// Daemon selection is complete and held stable while the workflow rechecks
+/// its payment deadline. Sending consumes this guard without another setup RPC.
+pub(crate) struct WalletRelay<'a> {
+    http: &'a WalletHttpClient,
+    provider_index: Option<usize>,
+    _daemon_operation: tokio::sync::MutexGuard<'a, ()>,
+}
+
 #[derive(Clone)]
 struct WalletHttpClient {
     inner: HttpJsonClient,
@@ -648,9 +664,9 @@ struct WalletHttpClient {
 
 impl WalletHttpClient {
     async fn json_rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
-        let Some(daemon) = &self.daemon else {
+        if self.daemon.is_none() {
             return self.inner.json_rpc(method, params).await;
-        };
+        }
         let depends_on_daemon = matches!(
             method,
             "get_height"
@@ -664,6 +680,15 @@ impl WalletHttpClient {
             return self.inner.json_rpc(method, params).await;
         }
         let _guard = self.daemon_operation.lock().await;
+        let index = self.select_daemon(method).await?;
+        self.json_rpc_selected(method, params, index).await
+    }
+
+    // The caller must hold daemon_operation through selection and the call.
+    async fn select_daemon(&self, method: &str) -> Result<Option<usize>> {
+        let Some(daemon) = &self.daemon else {
+            return Ok(None);
+        };
         let (url, index) = daemon.wallet_endpoint().await?;
         if matches!(method, "transfer" | "sweep_single") {
             daemon.ensure_primary_active()?;
@@ -671,23 +696,36 @@ impl WalletHttpClient {
         // Reapply for each daemon-dependent call: wallet RPC can restart with
         // its original config while this solver process and its cache survive.
         // Keep selection and the call serialized across every swap worker.
-        let result = async {
-            self.inner
-                .json_rpc::<Value>(
-                    "set_daemon",
-                    json!({
-                        "address": url.as_str(),
-                        "trusted": true,
-                        "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
-                        "ssl_allow_any_cert": false,
-                    }),
-                )
-                .await
-                .context("selecting the wallet's qualified Monero daemon")?;
-            self.inner.json_rpc(method, params).await
-        }
-        .await;
+        let result = self
+            .inner
+            .json_rpc::<Value>(
+                "set_daemon",
+                json!({
+                    "address": url.as_str(),
+                    "trusted": true,
+                    "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
+                    "ssl_allow_any_cert": false,
+                }),
+            )
+            .await
+            .context("selecting the wallet's qualified Monero daemon");
         if result.is_err() {
+            daemon.check_after_wallet_error(index).await;
+        }
+        result?;
+        Ok(Some(index))
+    }
+
+    async fn json_rpc_selected<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        index: Option<usize>,
+    ) -> Result<T> {
+        let result = self.inner.json_rpc(method, params).await;
+        if result.is_err()
+            && let (Some(daemon), Some(index)) = (&self.daemon, index)
+        {
             daemon.check_after_wallet_error(index).await;
         }
         // Never retry a wallet mutation here. The workflow owns exact-byte
@@ -1043,20 +1081,17 @@ impl MoneroWallet {
     }
 
     pub async fn relay_transfer(&self, tx_metadata: &str) -> Result<String> {
-        let result: RelayTransfer = self
-            .http
-            .json_rpc("relay_tx", json!({"hex": tx_metadata}))
-            .await?;
-        ensure!(
-            is_hash(&result.tx_hash),
-            "wallet returned malformed relayed txid"
-        );
-        tracing::info!(
-            event = "monero_payment_relay_accepted",
-            payment.txid = result.tx_hash,
-            "wallet accepted the stored payment for relay"
-        );
-        Ok(result.tx_hash)
+        self.prepare_relay().await?.send(tx_metadata).await
+    }
+
+    pub(crate) async fn prepare_relay(&self) -> Result<WalletRelay<'_>> {
+        let guard = self.http.daemon_operation.lock().await;
+        let provider_index = self.http.select_daemon("relay_tx").await?;
+        Ok(WalletRelay {
+            http: &self.http,
+            provider_index,
+            _daemon_operation: guard,
+        })
     }
 
     /// Verify a supplied transaction proof against the transaction fetched by
@@ -1099,6 +1134,25 @@ impl MoneroWallet {
             "wallet verified durable payment proof against its daemon"
         );
         Ok(checked)
+    }
+}
+
+impl WalletRelay<'_> {
+    pub(crate) async fn send(self, tx_metadata: &str) -> Result<String> {
+        let result: RelayTransfer = self
+            .http
+            .json_rpc_selected("relay_tx", json!({"hex": tx_metadata}), self.provider_index)
+            .await?;
+        ensure!(
+            is_hash(&result.tx_hash),
+            "wallet returned malformed relayed txid"
+        );
+        tracing::info!(
+            event = "monero_payment_relay_accepted",
+            payment.txid = result.tx_hash,
+            "wallet accepted the stored payment for relay"
+        );
+        Ok(result.tx_hash)
     }
 }
 

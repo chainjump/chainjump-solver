@@ -16,6 +16,10 @@ struct MockRpc {
 
 impl MockRpc {
     fn new(handler: impl Fn(&str) -> Option<String> + Send + 'static) -> Self {
+        Self::with_status(move |request| handler(request).map(|body| (200, body)))
+    }
+
+    fn with_status(handler: impl Fn(&str) -> Option<(u16, String)> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -38,10 +42,10 @@ impl MockRpc {
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let request = read_http_request(&mut stream);
-                if let Some(body) = handler(&request) {
+                if let Some((status, body)) = handler(&request) {
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -323,6 +327,102 @@ async fn transient_scheduled_failure_preserves_recovery_but_capability_loss_does
     transport_down.store(true, Ordering::Relaxed);
     assert!(daemon.info().await.is_err());
     assert_eq!(block_reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn http_outage_during_scheduled_check_does_not_revoke_verified_capabilities() {
+    let fixture = Arc::new(network_fixture());
+    let down = Arc::new(AtomicBool::new(false));
+    let primary = MockRpc::new(|_| None);
+    let relay = MockRpc::with_status({
+        let fixture = Arc::clone(&fixture);
+        let down = Arc::clone(&down);
+        move |request| {
+            Some(if down.load(Ordering::Relaxed) {
+                (503, "temporarily unavailable".to_owned())
+            } else {
+                (200, primary_response(request, &fixture))
+            })
+        }
+    });
+    let config = configuration(&primary, &[&relay]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.refresh_suitability().await.is_err());
+    daemon.info().await.unwrap();
+    down.store(true, Ordering::Relaxed);
+    assert!(daemon.refresh_suitability().await.is_err());
+    assert!(daemon.info().await.is_err());
+    down.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+}
+
+#[tokio::test]
+async fn in_flight_suitability_cannot_erase_a_newer_rpc_failure() {
+    let fixture = Arc::new(network_fixture());
+    let armed = Arc::new(AtomicBool::new(false));
+    let block_down = Arc::new(AtomicBool::new(false));
+    let (entered, wait_entered) = tokio::sync::oneshot::channel();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let primary = MockRpc::new(|_| None);
+    let relay = MockRpc::new({
+        let fixture = Arc::clone(&fixture);
+        let armed = Arc::clone(&armed);
+        let block_down = Arc::clone(&block_down);
+        let entered = Mutex::new(Some(entered));
+        move |request| {
+            let (_, body) = request_parts(request);
+            if body["method"] == "get_block" && block_down.load(Ordering::Relaxed) {
+                return None;
+            }
+            if armed.load(Ordering::Relaxed)
+                && body["method"] == "get_block_header_by_height"
+                && body["params"]["height"] == fixture.seed_height
+                && let Some(entered) = entered.lock().unwrap().take()
+            {
+                block_down.store(true, Ordering::Relaxed);
+                entered.send(()).unwrap();
+                wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Some(primary_response(request, &fixture))
+        }
+    });
+    let backup = MockRpc::healthy(Arc::clone(&fixture));
+    let config = configuration(&primary, &[&relay, &backup]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.refresh_suitability().await.is_err());
+    let pinned = daemon
+        .with_endpoint(|endpoint| async move { Ok(endpoint) })
+        .await
+        .unwrap();
+    armed.store(true, Ordering::Relaxed);
+    let refresh = tokio::spawn({
+        let daemon = daemon.clone();
+        async move { daemon.refresh_suitability().await }
+    });
+    wait_entered.await.unwrap();
+    // Queue a normal block read behind the paused seed request, ahead of the
+    // probe's remaining transaction reads. This fails after its block probe
+    // passed, so the later probe completion must preserve the newer failure.
+    let failed_read = pinned.block(fixture.payment_height, true);
+    tokio::pin!(failed_read);
+    tokio::select! {
+        biased;
+        _ = &mut failed_read => panic!("block request bypassed the paused endpoint"),
+        () = tokio::task::yield_now() => {}
+    }
+    release.send(()).unwrap();
+    assert!(failed_read.await.is_err());
+    assert!(refresh.await.unwrap().is_err());
+    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, backup.url);
 }
 
 #[tokio::test]
@@ -661,6 +761,95 @@ async fn broadcast_failure_returns_to_workflow_before_retry_on_relay() {
     // A new workflow attempt can now enforce its deadline before this call.
     daemon.send_raw_transaction("aabb").await.unwrap();
     assert_eq!(*sends.lock().unwrap(), [1, 1]);
+}
+
+#[tokio::test]
+async fn wallet_daemon_selection_precedes_the_final_payment_deadline_check() {
+    use crate::workflow::ensure_before_settlement_deadline;
+    use alloy::primitives::U256;
+
+    let fixture = Arc::new(network_fixture());
+    let primary = MockRpc::healthy(Arc::clone(&fixture));
+    let relay = MockRpc::healthy(Arc::clone(&fixture));
+    let config = configuration(&primary, &[&relay]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    daemon.refresh_suitability().await.unwrap();
+
+    let clock = Arc::new(AtomicUsize::new(99));
+    let expire_during_selection = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let wallet_rpc = MockRpc::new({
+        let fixture = Arc::clone(&fixture);
+        let clock = Arc::clone(&clock);
+        let expire = Arc::clone(&expire_during_selection);
+        let calls = Arc::clone(&calls);
+        move |request| {
+            let (_, body) = request_parts(request);
+            let method = body["method"].as_str().unwrap();
+            calls.lock().unwrap().push(method.to_owned());
+            let result = match method {
+                "set_daemon" => {
+                    if expire.load(Ordering::Relaxed) {
+                        clock.store(100, Ordering::Relaxed);
+                    }
+                    json!({})
+                }
+                "relay_tx" => {
+                    assert!(
+                        clock.load(Ordering::Relaxed) < 100,
+                        "payment relayed after deadline"
+                    );
+                    assert_eq!(body["params"]["hex"], "aabb");
+                    json!({"tx_hash": fixture.payment_txid_hex})
+                }
+                other => panic!("unexpected wallet method {other}"),
+            };
+            Some(json_rpc_result(&body, result))
+        }
+    });
+    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None)
+        .unwrap()
+        .with_daemon(daemon);
+    let expired: Result<String> = async {
+        let prepared = wallet.prepare_relay().await?;
+        ensure_before_settlement_deadline(
+            U256::from(100),
+            clock.load(Ordering::Relaxed) as u64,
+            "relay",
+        )?;
+        prepared.send("aabb").await
+    }
+    .await;
+    assert!(
+        expired
+            .unwrap_err()
+            .to_string()
+            .contains("settlement deadline")
+    );
+    assert_eq!(*calls.lock().unwrap(), ["set_daemon"]);
+    assert!(!state.session().unwrap().state.monero_rpc_halted());
+
+    expire_during_selection.store(false, Ordering::Relaxed);
+    clock.store(99, Ordering::Relaxed);
+    let prepared = wallet.prepare_relay().await.unwrap();
+    ensure_before_settlement_deadline(
+        U256::from(100),
+        clock.load(Ordering::Relaxed) as u64,
+        "relay",
+    )
+    .unwrap();
+    // Any hidden selection after this final check would expire the payment.
+    expire_during_selection.store(true, Ordering::Relaxed);
+    assert_eq!(
+        prepared.send("aabb").await.unwrap(),
+        fixture.payment_txid_hex
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["set_daemon", "set_daemon", "relay_tx"]
+    );
 }
 
 #[tokio::test]

@@ -1789,6 +1789,9 @@ pub async fn relay_payment(
     let (current_monero_tip, _) = trusted_daemon_state(daemon).await?;
     let (wallet_primary_address, _) = ensure_wallet_ready(wallet, current_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
+    // Daemon selection can itself be slow. Complete it before the final EVM
+    // deadline check, and keep selection locked through the exact-byte relay.
+    let wallet_relay = wallet.prepare_relay().await?;
     // Re-read the EVM binding state after the trusted Monero daemon and wallet
     // calls, immediately before relaying the durable transaction.
     let (_, snapshot) = revalidate_award_anchor(contract, swap_id, &record).await?;
@@ -1827,7 +1830,7 @@ pub async fn relay_payment(
         .payment_tx_metadata
         .clone()
         .context("payment state omitted relay metadata")?;
-    match wallet.relay_transfer(&metadata).await {
+    match wallet_relay.send(&metadata).await {
         Ok(relayed) => ensure!(
             format!("0x{}", relayed.to_ascii_lowercase()) == expected,
             "wallet relayed a different payment transaction"

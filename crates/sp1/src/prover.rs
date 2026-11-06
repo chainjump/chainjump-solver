@@ -465,10 +465,6 @@ async fn drive_proof(
     let started = Instant::now();
     let key = format!("0x{}", hex::encode(swap_id));
     let managed_artifacts = ArtifactPaths::new(config, swap_id);
-    {
-        let store = open_state(state)?;
-        managed_artifacts.ensure_available_for_swap(config, &store.state.swaps, swap_id)?;
-    }
     let context = network_proof_context(service.prover(config).await?, state, swap_id)?;
     ensure_context_program_registered(&context).await?;
     ensure_stdin_uri(state, swap_id, &context).await?;
@@ -1890,17 +1886,6 @@ async fn poll_candidates(
                 "avoided duplicate network fetch in same candidate poll"
             );
             continue;
-        }
-        {
-            let store = open_state(state)?;
-            output_paths
-                .managed
-                .ensure_downloaded_proof_available_for_swap(
-                    config,
-                    &store.state.swaps,
-                    swap_id,
-                    request_id.into(),
-                )?;
         }
         tracing::debug!(
             event = "sp1_network_candidate_poll_started",

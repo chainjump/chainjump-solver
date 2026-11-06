@@ -2137,10 +2137,6 @@ pub async fn build_witness(
 ) -> Result<String> {
     let started = Instant::now();
     let artifacts = ArtifactPaths::new(config, swap_id);
-    {
-        let store = open_state(state)?;
-        artifacts.ensure_available_for_swap(config, &store.state.swaps, swap_id)?;
-    }
     let output_path = artifacts.witness.as_path();
     tracing::info!(
         event = "witness_build_started",

@@ -44,10 +44,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(phase: PaymentPhase, receipt: ReceiptCase, acknowledge: bool, terminal: bool) -> Self {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
+        config.storage.state_file = path.clone();
         let domain = config.state_domain_for_signer(signer.address());
         let state = StateStore::initialize(&path, &domain).unwrap();
         install_committed_record(&state, &config, &signer, phase);
@@ -70,6 +71,10 @@ impl Fixture {
 
             // Another swap has already paid XMR and is ready to sign settlement.
             let mut ready = record.clone();
+            let artifacts = ArtifactPaths::new(&config, READY_SWAP);
+            ready.witness_path = Some(artifacts.witness);
+            ready.sdk_proof_path = Some(artifacts.sdk_proof);
+            ready.evm_proof_path = Some(artifacts.evm_proof);
             ready.phase = PaymentPhase::ProofReady;
             ready.intent_deadline_timestamp = Some(500);
             ready.bid_nonce_consumed = true;

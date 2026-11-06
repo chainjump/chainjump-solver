@@ -1,5 +1,25 @@
 # Local validation record
 
+## Artifact startup validation and retained directory (2026-11-06 UTC)
+
+State loading now requires each saved witness, SDK proof, and EVM proof path to match its derived
+per-swap path. Configuration loading retains the operational-file and directory checks. Removed
+repeated cross-swap path/alias scans from witness construction, proof polling, and terminal cleanup.
+The documented trusted-host model reserves artifact-file management to the solver. Cleanup retains
+the artifact directory, including when empty, and still syncs file deletions before forgetting a swap.
+This supersedes the historical directory-removal and repeated alias-check behavior below.
+
+- Workspace all-target tests: 359 passed. The optional real-wallet test remained ignored and
+  `prover::tests::reviewed_elf_and_both_vkey_identities_are_fail_closed` was skipped as before; the
+  program, SDK version, and embedded key are unchanged.
+- Regressions cover startup rejection of cross-swap/wrong-kind/external recorded paths, missing
+  terminal artifacts, cleanup isolation, retained empty-directory reuse, directory-sync failure and
+  retry, and terminal cleanup after restart. Receipt-recovery fixtures now use their actual state
+  location and distinct managed paths for each swap; all receipt-recovery tests passed.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting, and `git diff --check`
+  passed. The existing `proc-macro-error2` future-compatibility warning remains.
+- Net reduction: 159 production Rust lines and 10 test lines, including comments and blank lines.
+
 ## Unified proof-download retries (2026-11-06 UTC)
 
 Download, decoding, public-values, and cryptographic failures now share the existing durable retry

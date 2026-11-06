@@ -277,8 +277,8 @@ repository's isolated testing-only requester is not part of this production solv
   hard-kill after the bounded response is installed and after each final proof file is installed but
   before `ProofReady`; make the remote URI unavailable and confirm restart re-verifies the local
   request-specific response. Rehearse exact per-swap cleanup, a crash between the terminal
-  save and cleanup, after artifact unlink but before the artifact-directory sync, and after removing
-  an empty artifact directory but before syncing its parent. Inject unlink and directory-sync
+  save and cleanup and after artifact unlink but before the artifact-directory sync. Verify the
+  empty artifact directory remains and is reused by subsequent swaps. Inject unlink and directory-sync
   failures and verify the terminal record remains scheduled until a retry durably completes cleanup.
   Also rehearse an over-threshold condition. Confirm unknown files are not deleted, recovery
   continues, and every fresh bid fails closed until usage falls below the cap.
@@ -316,7 +316,8 @@ repository's isolated testing-only requester is not part of this production solv
 - Verify the derived sibling `<state filename>.artifacts` namespace is a real directory, not a
   symlink, and contains no configuration, state, signer/requester key, wallet-password, reviewed-ELF,
   log, or unrelated export path. Confirm manual artifact commands expose no caller-selected output
-  and reject legacy cross-swap path/hard-link collisions before proving or writing.
+  and that startup rejects recorded artifact paths outside their derived per-swap names. Do not
+  externally move or link files in the solver-managed directory.
 - Verify the state filesystem supports directory fsync and alert on
   `state_persist_durability_uncertain`. Rehearse a pre-rename write failure and confirm the prior
   snapshot remains usable. Rehearse exhausted post-rename directory-sync failures and confirm the

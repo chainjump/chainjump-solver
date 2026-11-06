@@ -637,15 +637,16 @@ repeats every local proof check, and regenerates the SDK and EVM files. A retry 
 own interrupted partial before rebuilding. The sibling `<state filename>.artifacts` directory is
 an exclusive namespace:
 configuration loading rejects the configuration, state, signer/requester keys, wallet password,
-reviewed ELF, or log file inside it and rejects an existing symlink in its place. Before writing,
-the solver also rejects a final or partial path already recorded for another durable swap, including
-normalized-path and hard-link aliases. Manual `build-witness`, `chainjump-prover submit`, and
-`chainjump-prover resume` commands derive these paths and provide no arbitrary destination option.
+reviewed ELF, or log file inside it and rejects an existing symlink in its place. State loading
+requires every recorded artifact path to match its derived per-swap path. Only the solver manages
+files in this directory; writers and cleanup derive their paths without repeated cross-swap scans.
+Manual `build-witness`, `chainjump-prover submit`, and `chainjump-prover resume` commands derive
+these paths and provide no arbitrary destination option.
 After `settled` or `expired`, the runner removes that swap's exact `.witness`,
 `.proof`, `.evm-proof.hex`, request-specific recovery files, and corresponding partial files.
-It then syncs the artifact directory so those unlinks are durable. If the directory becomes empty,
-it removes it and syncs its containing directory. The terminal state record remains scheduled
-recovery work until every required removal and directory sync succeeds; startup retries cleanup and
+It then syncs the artifact directory so those unlinks are durable and retains the directory even
+when empty. The terminal state record remains scheduled recovery work until every required removal
+and directory sync succeeds; startup retries cleanup and
 defers a failed attempt to the swap's worker. Only then does the runner forget the record. Unknown
 files and artifacts belonging to other swaps are never removed. There is no artifact garbage
 collector or oldest-file eviction. If files in the managed directory reach

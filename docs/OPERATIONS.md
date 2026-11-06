@@ -449,19 +449,19 @@ file for investigation.
 The autonomous runner writes sensitive files below `<state-file>.artifacts/`. Before decoding a
 fulfilled response, it atomically saves the bounded bytes at a path containing both the swap ID and
 request ID. Restart prefers this recovery copy, repeats shape/public-values/vkey/Groth16/route
-verification, and regenerates the final files. It can also bounded-load and fully reverify an orphan
-SDK proof written before an interrupted state save. On terminal completion it removes only that
+verification, and regenerates the final files. On terminal completion it removes only that
 swap's derived witness, SDK proof, EVM proof, known request-specific recovery paths, and their exact
-partials. After unlinking, it syncs the artifact directory. If that directory is empty, it removes
-the directory and syncs its containing directory. The terminal record is forgotten only after this
-sequence succeeds; otherwise it remains scheduled recovery work, startup defers the failed cleanup
-to a retrying worker, and a retry after directory removal still syncs the parent before succeeding.
+partials. After unlinking, it syncs the artifact directory and leaves it in place, even when empty.
+The terminal record is forgotten only after deletion is durable; otherwise it remains scheduled
+recovery work and startup defers the failed cleanup to a retrying worker. A retry still syncs the
+directory when an earlier attempt already removed the files.
 Each artifact is first written owner-only to its exact `.partial` path, synced, and then atomically
-replaces the final path. A retry removes only that exact stale partial file. Before a write it rejects
-any final or partial destination recorded for a different durable swap, including normalized or
-hard-link aliases. The managed directory is reserved against all configured operational files and
-the loaded configuration itself. It does not scan unknown filesystem entries to infer orphan ownership,
-evict oldest files, or delete unknown files. Before fresh exposure it sums regular files in this
+replaces the final path. A retry removes only that exact stale partial file. State loading requires
+recorded artifact paths to match the paths derived from the state filename and swap ID. Every writer
+and cleanup operation uses that same layout. The solver exclusively manages this directory; do not
+move or link its files externally. Configuration loading reserves the managed directory against all
+configured operational files and the loaded configuration itself. It does not scan unknown filesystem
+entries to infer orphan ownership, evict oldest files, or delete unknown files. Before fresh exposure it sums regular files in this
 directory. At or above `storage.maximum_artifact_storage_mib`, new bidding stops while committed
 recovery continues.
 

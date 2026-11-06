@@ -1544,21 +1544,14 @@ fn remove_finished_swap(config: &Config, state: &StateStore, swap_id: [u8; 32]) 
     let artifacts = ArtifactPaths::new(config, swap_id);
     let proof_request_ids = {
         let store = open_state(state)?;
-        let proof_request_ids = store
+        store
             .state
             .record(&format_swap_id(swap_id))?
             .context("completed swap has no local state")?
             .proof_request_candidates
             .iter()
             .map(|candidate| parse_bytes32(&candidate.request_id, "proof request candidate ID"))
-            .collect::<Result<Vec<_>>>()?;
-        artifacts.ensure_removable_for_swap(
-            config,
-            &store.state.swaps,
-            swap_id,
-            &proof_request_ids,
-        )?;
-        proof_request_ids
+            .collect::<Result<Vec<_>>>()?
     };
     if let Err(error) = artifacts.remove(&proof_request_ids) {
         let error_chain = crate::logging::render_error(&error);
@@ -1860,6 +1853,7 @@ mod tests {
     ) -> Option<(String, String)> {
         let key = format_swap_id(TEST_SWAP);
         let payment = format_swap_id(TEST_PAYMENT);
+        let artifacts = ArtifactPaths::new(config, TEST_SWAP);
         let (bid_hash, bid_raw) = signed_bid(config, signer, TEST_SWAP, 42);
         let mut session = state.session().unwrap();
         let record = session.state.record_mut(&key).unwrap();
@@ -1887,7 +1881,7 @@ mod tests {
         record.payment_inputs_reserved = phase < PaymentPhase::PaymentConfirmed;
         record.payment_relay_tip = Some(20);
         record.payment_height = (phase >= PaymentPhase::PaymentConfirmed).then_some(21);
-        record.witness_path = Some("external-settlement.witness".into());
+        record.witness_path = Some(artifacts.witness);
         record.witness_sha256 = Some("61".repeat(32));
         record.payment_output_key = Some(format!("0x{}", "33".repeat(32)));
         record.proof_stdin_uri = Some("stdins/external-settlement".into());
@@ -1908,8 +1902,8 @@ mod tests {
                 artifact_next_retry_at: None,
             }];
             record.proof_request_id = Some(format_swap_id([0x71; 32]));
-            record.sdk_proof_path = Some("external-settlement.proof".into());
-            record.evm_proof_path = Some("external-settlement.evm-proof.hex".into());
+            record.sdk_proof_path = Some(artifacts.sdk_proof);
+            record.evm_proof_path = Some(artifacts.evm_proof);
         }
 
         let local_settlement = if phase == PaymentPhase::SettlementBroadcast {
@@ -2213,7 +2207,9 @@ mod tests {
         assert_eq!(active_swap_ids(&state).unwrap(), vec![swap_id]);
 
         fs::remove_dir(&artifacts.witness).unwrap();
+        let state = StateStore::open(&config.storage.state_file, &state_domain(&config)).unwrap();
         cleanup_finished_swaps(&config, &state).unwrap();
+        assert!(artifacts.witness.parent().unwrap().is_dir());
         assert!(
             state
                 .session()
@@ -2223,16 +2219,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!artifacts.witness.parent().unwrap().exists());
+        assert!(
+            fs::read_dir(artifacts.witness.parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
     fn external_settlement_before_proof_download_is_terminal_and_retains_ambiguity() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
         let state = StateStore::initialize(
-            &directory.path().join("state.json"),
+            &config.storage.state_file,
             &config.state_domain_for_signer(signer.address()),
         )
         .unwrap();
@@ -2266,11 +2268,12 @@ mod tests {
 
     #[test]
     fn external_settlement_before_local_signing_does_not_create_local_transaction_state() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
         let state = StateStore::initialize(
-            &directory.path().join("state.json"),
+            &config.storage.state_file,
             &config.state_domain_for_signer(signer.address()),
         )
         .unwrap();
@@ -2293,11 +2296,12 @@ mod tests {
 
     #[test]
     fn external_settlement_after_local_signing_preserves_consumed_local_nonce_state() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
         let state = StateStore::initialize(
-            &directory.path().join("state.json"),
+            &config.storage.state_file,
             &config.state_domain_for_signer(signer.address()),
         )
         .unwrap();
@@ -2336,11 +2340,12 @@ mod tests {
 
     #[test]
     fn external_settlement_cannot_hide_an_unconsumed_local_settlement_nonce() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
         let state = StateStore::initialize(
-            &directory.path().join("state.json"),
+            &config.storage.state_file,
             &config.state_domain_for_signer(signer.address()),
         )
         .unwrap();
@@ -2370,11 +2375,12 @@ mod tests {
 
     #[test]
     fn local_settlement_event_keeps_the_local_origin() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
         let state = StateStore::initialize(
-            &directory.path().join("state.json"),
+            &config.storage.state_file,
             &config.state_domain_for_signer(signer.address()),
         )
         .unwrap();
@@ -2444,11 +2450,12 @@ mod tests {
 
     #[test]
     fn settlement_event_with_a_different_payment_txid_is_terminal() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
+        config.storage.state_file = directory.path().join("state.json");
         let state = StateStore::initialize(
-            &directory.path().join("state.json"),
+            &config.storage.state_file,
             &config.state_domain_for_signer(signer.address()),
         )
         .unwrap();
@@ -2482,10 +2489,11 @@ mod tests {
 
     #[test]
     fn alternate_settlement_retains_relayed_payment_without_blocking_fresh_exposure() {
-        let config = config();
+        let mut config = config();
         let signer = test_signer();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
+        config.storage.state_file = path.clone();
         let domain = config.state_domain_for_signer(signer.address());
         let state = StateStore::initialize(&path, &domain).unwrap();
         install_committed_record(&state, &config, &signer, PaymentPhase::PaymentRelayed);

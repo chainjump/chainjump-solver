@@ -1,7 +1,6 @@
 //! Deterministic runner artifact paths and crash-safe private file installation.
 
 use std::{
-    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -19,7 +18,6 @@ const DOWNLOADED_PROOF_SUFFIX: &str = ".network-proof";
 trait ArtifactFilesystem {
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn sync_directory(&self, path: &Path) -> io::Result<()>;
-    fn remove_directory(&self, path: &Path) -> io::Result<()>;
 }
 
 struct OperatingSystemArtifactFilesystem;
@@ -32,10 +30,6 @@ impl ArtifactFilesystem for OperatingSystemArtifactFilesystem {
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
         File::open(path)?.sync_all()
     }
-
-    fn remove_directory(&self, path: &Path) -> io::Result<()> {
-        fs::remove_dir(path)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,7 +41,11 @@ pub struct ArtifactPaths {
 
 impl ArtifactPaths {
     pub fn new(config: &Config, swap_id: [u8; 32]) -> Self {
-        let directory = artifact_directory(config);
+        Self::from_state_path(&config.storage.state_file, swap_id)
+    }
+
+    pub(crate) fn from_state_path(state_file: &Path, swap_id: [u8; 32]) -> Self {
+        let directory = artifact_directory(state_file);
         let basename = hex::encode(swap_id);
         Self {
             witness: directory.join(format!("{basename}{WITNESS_SUFFIX}")),
@@ -72,60 +70,25 @@ impl ArtifactPaths {
         self.sdk_proof.with_file_name(name)
     }
 
-    /// Verify that this swap's deterministic files cannot collide with an
-    /// operational file or an artifact already owned by another durable swap.
-    #[doc(hidden)]
-    pub fn ensure_available_for_swap(
-        &self,
-        config: &Config,
-        swaps: &BTreeMap<String, SwapRecord>,
-        swap_id: [u8; 32],
-    ) -> Result<()> {
-        let targets = artifact_write_targets([
-            (&self.witness, "witness"),
-            (&self.sdk_proof, "SDK proof"),
-            (&self.evm_proof, "EVM proof"),
-        ])?;
-        ensure_targets_available_for_swap(config, swaps, swap_id, &targets)
-    }
-
-    /// Verify one request-specific recovery copy before contacting the proof
-    /// network for that known request ID.
-    #[doc(hidden)]
-    pub fn ensure_downloaded_proof_available_for_swap(
-        &self,
-        config: &Config,
-        swaps: &BTreeMap<String, SwapRecord>,
-        swap_id: [u8; 32],
-        request_id: [u8; 32],
-    ) -> Result<()> {
-        let recovery = self.downloaded_proof(request_id);
-        let targets = artifact_write_targets([(&recovery, "downloaded proof")])?;
-        ensure_targets_available_for_swap(config, swaps, swap_id, &targets)
-    }
-
-    pub(crate) fn ensure_removable_for_swap(
-        &self,
-        config: &Config,
-        swaps: &BTreeMap<String, SwapRecord>,
-        swap_id: [u8; 32],
-        proof_request_ids: &[[u8; 32]],
-    ) -> Result<()> {
-        let mut targets = artifact_write_targets([
-            (&self.witness, "witness"),
-            (&self.sdk_proof, "SDK proof"),
-            (&self.evm_proof, "EVM proof"),
-        ])?;
-        for request_id in proof_request_ids {
-            let recovery = self.downloaded_proof(*request_id);
-            targets.extend(artifact_write_targets([(&recovery, "downloaded proof")])?);
+    /// Check once when loading state. All writers derive these same paths;
+    /// the trusted local directory is not modified by another process.
+    pub(crate) fn validate_recorded_paths(&self, record: &SwapRecord) -> Result<()> {
+        for (recorded, expected, description) in [
+            (&record.witness_path, &self.witness, "witness"),
+            (&record.sdk_proof_path, &self.sdk_proof, "SDK proof"),
+            (&record.evm_proof_path, &self.evm_proof, "EVM proof"),
+        ] {
+            ensure!(
+                recorded.as_ref().is_none_or(|path| path == expected),
+                "recorded {description} path differs from its managed swap path"
+            );
         }
-        ensure_targets_available_for_swap(config, swaps, swap_id, &targets)
+        Ok(())
     }
 
     /// Remove only this completed swap's known files. Unknown files are never
     /// interpreted or deleted by the solver. Success means every unlink is
-    /// directory-durable, including removal of the artifact directory itself.
+    /// directory-durable. The shared artifact directory remains in place.
     pub fn remove(&self, proof_request_ids: &[[u8; 32]]) -> Result<()> {
         self.remove_with(proof_request_ids, &OperatingSystemArtifactFilesystem)
     }
@@ -161,22 +124,10 @@ impl ArtifactPaths {
             }
         }
         if let Some(directory) = self.witness.parent() {
-            let directory_removed_or_absent = match filesystem.sync_directory(directory) {
-                Ok(()) => match filesystem.remove_directory(directory) {
-                    Ok(()) => true,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => false,
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("removing empty artifact directory {}", directory.display())
-                        });
-                    }
-                },
-                // A retry after remove_dir succeeded but its parent fsync failed
-                // observes no artifact directory. Syncing the containing
-                // directory now establishes that absence before state ownership
-                // may be forgotten.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            match filesystem.sync_directory(directory) {
+                Ok(()) => {}
+                // A swap may finish without ever creating an artifact.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!(
@@ -185,16 +136,6 @@ impl ArtifactPaths {
                         )
                     });
                 }
-            };
-            if directory_removed_or_absent {
-                filesystem
-                    .sync_directory(output_parent(directory))
-                    .with_context(|| {
-                        format!(
-                            "syncing parent of removed or absent artifact directory {}",
-                            output_parent(directory).display()
-                        )
-                    })?;
             }
         }
         tracing::debug!(
@@ -389,7 +330,7 @@ fn output_parent(path: &Path) -> &Path {
 /// Refuse new exposure when the runner's artifact directory has reached the
 /// configured threshold. Existing work is never deleted or interrupted.
 pub(crate) fn ensure_artifact_capacity_for_new_bid(config: &Config) -> Result<()> {
-    let directory = artifact_directory(config);
+    let directory = artifact_directory(&config.storage.state_file);
     if !directory.exists() {
         tracing::debug!(
             event = "artifact_capacity_checked",
@@ -430,15 +371,13 @@ pub(crate) fn ensure_artifact_capacity_for_new_bid(config: &Config) -> Result<()
     Ok(())
 }
 
-fn artifact_directory(config: &Config) -> PathBuf {
-    let mut name = config
-        .storage
-        .state_file
+fn artifact_directory(state_file: &Path) -> PathBuf {
+    let mut name = state_file
         .file_name()
         .expect("validated state path must name a file")
         .to_os_string();
     name.push(".artifacts");
-    config.storage.state_file.with_file_name(name)
+    state_file.with_file_name(name)
 }
 
 /// Reserve the complete managed artifact directory for solver-owned files.
@@ -448,7 +387,7 @@ pub(crate) fn ensure_operational_paths_outside_artifact_directory(
     config: &Config,
     config_path: Option<&Path>,
 ) -> Result<()> {
-    let configured_directory = artifact_directory(config);
+    let configured_directory = artifact_directory(&config.storage.state_file);
     match fs::symlink_metadata(&configured_directory) {
         Ok(metadata) => {
             ensure!(
@@ -511,84 +450,6 @@ pub(crate) fn ensure_operational_paths_outside_artifact_directory(
     Ok(())
 }
 
-fn artifact_write_targets<const N: usize>(
-    artifacts: [(&Path, &'static str); N],
-) -> Result<Vec<(PathBuf, &'static str)>> {
-    let mut targets = Vec::with_capacity(N * 2);
-    for (path, description) in artifacts {
-        targets.push((path.to_path_buf(), description));
-        targets.push((
-            private_atomic_temporary_path(path)?,
-            match description {
-                "witness" => "witness partial",
-                "SDK proof" => "SDK proof partial",
-                "EVM proof" => "EVM proof partial",
-                "downloaded proof" => "downloaded proof partial",
-                _ => "artifact partial",
-            },
-        ));
-    }
-    Ok(targets)
-}
-
-fn ensure_targets_available_for_swap(
-    config: &Config,
-    swaps: &BTreeMap<String, SwapRecord>,
-    swap_id: [u8; 32],
-    targets: &[(PathBuf, &'static str)],
-) -> Result<()> {
-    ensure_operational_paths_outside_artifact_directory(config, None)?;
-    let owner = format!("0x{}", hex::encode(swap_id));
-    for (index, (left, left_description)) in targets.iter().enumerate() {
-        for (right, right_description) in targets.iter().skip(index + 1) {
-            ensure!(
-                !paths_alias(left, right)?,
-                "{left_description} path aliases the {right_description} path"
-            );
-        }
-    }
-
-    for (other_swap, record) in swaps {
-        if other_swap == &owner {
-            continue;
-        }
-        for (owned, owned_description) in [
-            (record.witness_path.as_deref(), "witness"),
-            (record.sdk_proof_path.as_deref(), "SDK proof"),
-            (record.evm_proof_path.as_deref(), "EVM proof"),
-        ] {
-            let Some(owned) = owned else {
-                continue;
-            };
-            let owned_targets = artifact_write_targets([(owned, owned_description)])?;
-            for (target, target_description) in targets {
-                for (owned_target, _) in &owned_targets {
-                    ensure!(
-                        !paths_alias(target, owned_target)?,
-                        "swap {owner} {target_description} path aliases swap {other_swap}'s {owned_description} artifact"
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn paths_alias(left: &Path, right: &Path) -> Result<bool> {
-    if resolve_path(left)? == resolve_path(right)? {
-        return Ok(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
-            return Ok(left.dev() == right.dev() && left.ino() == right.ino());
-        }
-    }
-    Ok(false)
-}
-
 fn resolve_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -648,13 +509,12 @@ mod tests {
     use super::{
         ensure_artifact_capacity_for_new_bid, private_atomic_temporary_path, write_private_atomic,
     };
-    use crate::{Config, state::SwapRecord};
+    use crate::Config;
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     enum ArtifactOperation {
         RemoveFile(PathBuf),
         SyncDirectory(PathBuf),
-        RemoveDirectory(PathBuf),
     }
 
     #[derive(Default)]
@@ -689,13 +549,6 @@ mod tests {
                 return Err(io::Error::other("injected artifact directory sync failure"));
             }
             std::fs::File::open(path)?.sync_all()
-        }
-
-        fn remove_directory(&self, path: &Path) -> io::Result<()> {
-            self.operations
-                .borrow_mut()
-                .push(ArtifactOperation::RemoveDirectory(path.to_path_buf()));
-            fs::remove_dir(path)
         }
     }
 
@@ -777,56 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn another_swap_cannot_own_a_managed_output_or_its_hard_link() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = config_with_state(&directory.path().join("solver.json"));
-        let current_swap = [0x11; 32];
-        let other_swap = [0x22; 32];
-        let current = ArtifactPaths::new(&config, current_swap);
-        let mut swaps = std::collections::BTreeMap::new();
-        let other = SwapRecord {
-            witness_path: Some(current.witness.clone()),
-            ..SwapRecord::default()
-        };
-        swaps.insert(format!("0x{}", hex::encode(other_swap)), other);
-        let error = current
-            .ensure_available_for_swap(&config, &swaps, current_swap)
-            .unwrap_err();
-        assert!(error.to_string().contains("aliases swap"));
-
-        fs::create_dir_all(current.witness.parent().unwrap()).unwrap();
-        fs::write(&current.witness, b"current witness").unwrap();
-        let hard_link = directory.path().join("legacy-other-swap-artifact");
-        fs::hard_link(&current.witness, &hard_link).unwrap();
-        let other = SwapRecord {
-            sdk_proof_path: Some(hard_link),
-            ..SwapRecord::default()
-        };
-        swaps.insert(format!("0x{}", hex::encode(other_swap)), other);
-        let error = current
-            .ensure_available_for_swap(&config, &swaps, current_swap)
-            .unwrap_err();
-        assert!(error.to_string().contains("aliases swap"));
-
-        let request_id = [0x33; 32];
-        let recovery = current.downloaded_proof(request_id);
-        swaps.clear();
-        let other = SwapRecord {
-            evm_proof_path: Some(recovery),
-            ..SwapRecord::default()
-        };
-        swaps.insert(format!("0x{}", hex::encode(other_swap)), other);
-        let error = current
-            .ensure_downloaded_proof_available_for_swap(&config, &swaps, current_swap, request_id)
-            .unwrap_err();
-        assert!(error.to_string().contains("aliases swap"));
-        let error = current
-            .ensure_removable_for_swap(&config, &swaps, current_swap, &[request_id])
-            .unwrap_err();
-        assert!(error.to_string().contains("aliases swap"));
-    }
-
-    #[test]
     fn private_artifact_directory_must_not_be_a_symlink() {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("target");
@@ -868,10 +671,13 @@ mod tests {
     }
 
     #[test]
-    fn terminal_cleanup_preserves_unknown_files() {
+    fn terminal_cleanup_preserves_other_files_and_retains_the_directory() {
         let directory = tempfile::tempdir().unwrap();
         let config = config_with_state(&directory.path().join("solver.json"));
         let paths = ArtifactPaths::new(&config, [0x11; 32]);
+        // An expired bid may never have created the artifact directory.
+        paths.remove(&[]).unwrap();
+        assert!(!paths.witness.parent().unwrap().exists());
         let request_id = [0x22; 32];
         let downloaded = paths.downloaded_proof(request_id);
         fs::create_dir_all(paths.witness.parent().unwrap()).unwrap();
@@ -888,6 +694,8 @@ mod tests {
         fs::write(&unknown, b"preserve").unwrap();
         let unknown_download = paths.downloaded_proof([0x33; 32]);
         fs::write(&unknown_download, b"preserve").unwrap();
+        let other_swap = ArtifactPaths::new(&config, [0x44; 32]);
+        fs::write(&other_swap.sdk_proof, b"another swap").unwrap();
 
         let artifact_directory = paths.witness.parent().unwrap().to_path_buf();
         let state_directory = artifact_directory.parent().unwrap().to_path_buf();
@@ -895,6 +703,7 @@ mod tests {
         paths.remove_with(&[request_id], &recording).unwrap();
         assert_eq!(fs::read(&unknown).unwrap(), b"preserve");
         assert_eq!(fs::read(&unknown_download).unwrap(), b"preserve");
+        assert_eq!(fs::read(&other_swap.sdk_proof).unwrap(), b"another swap");
         for path in [
             &paths.witness,
             &paths.sdk_proof,
@@ -915,51 +724,30 @@ mod tests {
                 operation == &ArtifactOperation::SyncDirectory(artifact_directory.clone())
             })
             .unwrap();
-        let directory_removal = operations
-            .iter()
-            .position(|operation| {
-                operation == &ArtifactOperation::RemoveDirectory(artifact_directory.clone())
-            })
-            .unwrap();
-        assert!(last_file_removal < directory_sync && directory_sync < directory_removal);
-        assert!(!operations.contains(&ArtifactOperation::SyncDirectory(state_directory.clone())));
+        assert!(last_file_removal < directory_sync);
+        assert_eq!(directory_sync, operations.len() - 1);
+        assert!(!operations.contains(&ArtifactOperation::SyncDirectory(state_directory)));
         drop(operations);
 
         fs::remove_file(&unknown).unwrap();
         fs::remove_file(&unknown_download).unwrap();
-        let retry = RecordingArtifactFilesystem::failing_sync_once(state_directory.clone());
+        fs::remove_file(&other_swap.sdk_proof).unwrap();
+        // Reuse the empty directory, then fail its sync after unlinking.
+        write_private_atomic(&paths.sdk_proof, b"replacement", "test proof").unwrap();
+        let retry = RecordingArtifactFilesystem::failing_sync_once(artifact_directory.clone());
         let error = paths.remove_with(&[], &retry).unwrap_err();
         assert!(format!("{error:#}").contains("injected artifact directory sync failure"));
-        assert!(!artifact_directory.exists());
-        let operations = retry.operations.borrow();
-        let directory_sync = operations
-            .iter()
-            .position(|operation| {
-                operation == &ArtifactOperation::SyncDirectory(artifact_directory.clone())
-            })
-            .unwrap();
-        let directory_removal = operations
-            .iter()
-            .position(|operation| {
-                operation == &ArtifactOperation::RemoveDirectory(artifact_directory.clone())
-            })
-            .unwrap();
-        let parent_sync = operations
-            .iter()
-            .position(|operation| {
-                operation == &ArtifactOperation::SyncDirectory(state_directory.clone())
-            })
-            .unwrap();
-        assert!(directory_sync < directory_removal && directory_removal < parent_sync);
-        drop(operations);
-
-        // Once remove_dir has succeeded, a retry sees the directory absent and
-        // must still fsync its parent before reporting durable success.
+        assert!(!paths.sdk_proof.exists());
+        assert!(artifact_directory.is_dir());
+        // A retry must still sync the directory when the files are already gone.
         paths.remove_with(&[], &retry).unwrap();
         assert_eq!(
             retry.operations.borrow().last(),
-            Some(&ArtifactOperation::SyncDirectory(state_directory))
+            Some(&ArtifactOperation::SyncDirectory(
+                artifact_directory.clone()
+            ))
         );
+        assert!(fs::read_dir(&artifact_directory).unwrap().next().is_none());
     }
 
     #[test]

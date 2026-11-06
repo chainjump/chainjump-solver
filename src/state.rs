@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     MAX_PROOF_NETWORK_URI_BYTES, MAX_PROOF_REQUEST_ATTEMPTS, MAX_SIGNED_PROOF_REQUEST_BYTES,
     OUTPUT_REBALANCE_FANOUT, PROOF_REQUEST_CLOCK_SKEW_SECONDS,
+    artifacts::ArtifactPaths,
     config::StateDomain,
     ethereum::SignedTransaction,
     monero::{
@@ -1788,6 +1789,11 @@ impl StateStore {
         let mut state = decode_state(&encoded, path)?;
         state.synchronize_next_evm_nonce()?;
         state.validate(domain)?;
+        for (swap_id, record) in &state.swaps {
+            ArtifactPaths::from_state_path(path, parse_hash(swap_id)?)
+                .validate_recorded_paths(record)
+                .with_context(|| format!("validating artifact paths for swap {swap_id}"))?;
+        }
         tracing::info!(
             event = "state_opened",
             state.path = %path.display(),
@@ -2706,6 +2712,49 @@ mod tests {
             deadline: 200,
             artifact_retry_count: 0,
             artifact_next_retry_at: None,
+        }
+    }
+
+    #[test]
+    fn startup_requires_saved_artifacts_to_match_the_swap_namespace() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let domain = domain();
+        let mut store = StateStore::open(&path, &domain).unwrap();
+        let artifacts =
+            super::ArtifactPaths::from_state_path(&path, super::parse_hash(SWAP).unwrap());
+        let record = SwapRecord {
+            phase: PaymentPhase::Expired,
+            witness_path: Some(artifacts.witness.clone()),
+            witness_sha256: Some("cc".repeat(32)),
+            payment_output_key: Some(TX.into()),
+            proof_stdin_uri: Some("stdins/test".into()),
+            proof_submission_attempts: vec![proof_attempt(ProofSubmissionStatus::Confirmed)],
+            proof_request_candidates: vec![proof_candidate(TX, 100)],
+            proof_request_id: Some(TX.into()),
+            sdk_proof_path: Some(artifacts.sdk_proof.clone()),
+            evm_proof_path: Some(artifacts.evm_proof.clone()),
+            ..SwapRecord::default()
+        };
+        store.state.swaps.insert(SWAP.into(), record.clone());
+        store.save().unwrap();
+        // Missing files are allowed: terminal cleanup can precede a restart.
+        super::StateStore::open(&path, &domain).unwrap();
+
+        let other =
+            super::ArtifactPaths::from_state_path(&path, super::parse_hash(OTHER_SWAP).unwrap());
+        for field in ["witness", "SDK proof", "EVM proof"] {
+            let mut invalid = record.clone();
+            match field {
+                "witness" => invalid.witness_path = Some(other.witness.clone()),
+                "SDK proof" => invalid.sdk_proof_path = Some(artifacts.witness.clone()),
+                "EVM proof" => invalid.evm_proof_path = Some(directory.path().join("export.hex")),
+                _ => unreachable!(),
+            }
+            store.state.swaps.insert(SWAP.into(), invalid);
+            store.save().unwrap();
+            let error = super::StateStore::open(&path, &domain).err().unwrap();
+            assert!(format!("{error:#}").contains(&format!("recorded {field} path differs")));
         }
     }
 

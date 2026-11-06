@@ -432,7 +432,12 @@ results without running full probes. Fresh-bid preflight still checks current he
 A primary RPC failure durably halts new bids and excludes the primary until operator acknowledgement;
 qualified relays can finish existing commitments,
 including confirmation and witness construction. The wallet's daemon is selected through
-`set_daemon` at wallet workflow boundaries under the existing operation lock, including after a wallet restart. Restart or return
+`set_daemon` at wallet workflow boundaries under the existing operation lock, including after a wallet restart.
+HTTPS selection keeps certificate verification enabled and supplies `monero.wallet_daemon_ca_file`
+(default `/etc/ssl/certs/ca-certificates.crt`, readable by the wallet RPC).
+If payment submission fails and the exact transaction cannot be observed, recovery selects a relay
+and persistently halts new bids, even when the primary's reads still work. The existing workflow
+rechecks deadlines before retrying the same payment through the wallet. Restart or return
 of the primary does not resume bidding: explicit acknowledgement and fresh qualification are
 required. See [the checks](docs/OPERATIONS.md#required-monero-rpc-behavior-pow-hashes) and
 [persistent bidding halts](docs/BIDDING_HALTS.md). The exceptional stopped-service

@@ -1,5 +1,48 @@
 # Local validation record
 
+## Further fulfillment review and real-wallet compatibility (2026-11-06 UTC)
+
+Continued reviewing the startup-only RPC changes against the pre-RPC baseline, tracing signed-bid
+recovery, awarded payment relay, confirmation, witness rebuilding, and cached proof/settlement paths.
+Two remaining problems were corrected:
+
+- Successful daemon reads could keep a failed payment submission retrying the primary indefinitely.
+  A failed submission whose exact transaction cannot be observed now selects a fallback and persists
+  the primary bidding halt. The existing workflow retries the same stored metadata through the wallet
+  after fresh EVM deadline checks. Initial and alternate-settlement relay share this behavior.
+- HTTPS `set_daemon` enabled TLS but omitted the certificate configuration required by official
+  Monero wallet RPC. An isolated, unfunded, offline wallet running installed v0.18.5.1 reproduced
+  the rejection. Selection now explicitly supplies `monero.wallet_daemon_ca_file`, defaulting to
+  `/etc/ssl/certs/ca-certificates.crt`, while retaining certificate verification. Both the default
+  and an overridden CA-bundle path succeed in the real-wallet regression. See the upstream
+  [wallet RPC implementation](https://github.com/monero-project/monero/blob/v0.18.5.1/src/wallet/wallet_rpc_server.cpp#L4442).
+
+Wallet selection returns the endpoint actually configured, so failure handling applies to the
+submission endpoint. Removed the extra direct-raw retry branch and the local-wallet failure tests
+and documentation. Startup-only checks, the existing wallet retry path, deadline checks, and the
+persistent bidding halt remain; there is no automatic return to a failed primary.
+
+New tests invoke the actual `relay_payment` workflow against local Ethereum, daemon, and wallet
+fixtures with valid durable awarded state. They cover submission failure while reads work, successive
+relay failures, restart with a persistent halt, exact payment preservation, and expiry during fallback
+selection preventing any further send. Existing exact-transaction reconciliation, queue,
+single-provider witness, startup, and cached-recovery regressions remain in the suite.
+
+The installed-wallet regression is opt-in because CI need not have `monero-wallet-rpc` installed:
+`cargo test --locked --offline -p chainjump-solver --lib -j 2 official_wallet_accepts_verified_https_daemon_selection -- --ignored --test-threads=1`.
+It starts its own temporary offline wallet, makes no payment, and changes no running service.
+This validates wallet configuration compatibility, not a funded end-to-end outage rehearsal.
+
+Final-source validation:
+
+- Core all-target tests: 315 passed (312 unit and three integration); the optional real-wallet
+  test was run separately and passed.
+- Solver CLI tests: four passed, for 320 passing tests across these runs.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting, and `git diff --check`
+  passed. The existing dependency future-compatibility notice remains unchanged.
+- Compared with `ff56fec`, production Rust decreased by five physical lines, including comments
+  and blank lines. The remaining additions are tests and documentation.
+
 ## Fulfillment review of the simplified RPC changes (2026-11-06 UTC)
 
 Reviewed the implementation at `697966d` against the pre-RPC baseline, concentrating on already

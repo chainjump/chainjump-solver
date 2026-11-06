@@ -663,18 +663,20 @@ impl MoneroDaemon {
 #[derive(Clone)]
 pub struct MoneroWallet {
     http: HttpJsonClient,
+    pub(crate) daemon_ca_file: std::path::PathBuf,
 }
 
 impl MoneroWallet {
     pub fn new(url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
         Ok(Self {
             http: HttpJsonClient::new(url, credentials)?,
+            daemon_ca_file: crate::config::default_wallet_daemon_ca_file(),
         })
     }
 
     pub(crate) async fn select_daemon(&self, daemon: &MoneroDaemon) -> Result<()> {
         let operation = crate::operation::acquire_monero_operation().await;
-        self.set_daemon(daemon, &operation).await
+        self.set_daemon(daemon, &operation).await.map(|_| ())
     }
 
     /// Call while holding the existing workflow wallet-operation gate.
@@ -682,9 +684,9 @@ impl MoneroWallet {
         &self,
         daemon: &MoneroDaemon,
         _operation: &crate::operation::OperationGuard,
-    ) -> Result<()> {
+    ) -> Result<MoneroDaemon> {
         if !daemon.managed() {
-            return Ok(());
+            return Ok(daemon.clone());
         }
         let endpoint = daemon.pin()?;
         let url = endpoint.url();
@@ -697,11 +699,12 @@ impl MoneroWallet {
                     "trusted": true,
                     "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
                     "ssl_allow_any_cert": false,
+                    "ssl_ca_file": if url.scheme() == "https" { self.daemon_ca_file.as_path() } else { std::path::Path::new("") },
                 }),
             )
             .await
             .context("selecting the wallet's Monero daemon")?;
-        Ok(())
+        Ok(endpoint)
     }
 
     pub async fn validate_address(&self, address: &str) -> Result<WalletAddressValidation> {

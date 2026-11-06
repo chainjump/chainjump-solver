@@ -1339,7 +1339,7 @@ async fn reconcile_alternate_settlement_payment_with_clients(
     }
 
     let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
-    wallet.set_daemon(daemon, &_wallet_operation).await?;
+    let wallet_daemon = wallet.set_daemon(daemon, &_wallet_operation).await?;
     ensure_wallet_ready(wallet, trusted_tip).await?;
     let expected = record
         .payment_txid
@@ -1380,7 +1380,7 @@ async fn reconcile_alternate_settlement_payment_with_clients(
     {
         Ok(checked) => checked,
         Err(proof_error) => {
-            relay_alternate_settlement_payment(wallet, daemon, &record, expected, &txid)
+            relay_prepared_payment(wallet, daemon, &wallet_daemon, &record)
                 .await
                 .with_context(|| {
                     format!(
@@ -1414,7 +1414,7 @@ async fn reconcile_alternate_settlement_payment_with_clients(
             );
             return Ok(false);
         }
-        relay_alternate_settlement_payment(wallet, daemon, &record, expected, &txid).await?;
+        relay_prepared_payment(wallet, daemon, &wallet_daemon, &record).await?;
         tracing::info!(
             event = "alternate_settlement_payment_relayed",
             swap_id = key,
@@ -1478,35 +1478,52 @@ async fn reconcile_alternate_settlement_payment_with_clients(
     Ok(true)
 }
 
-pub(crate) async fn relay_alternate_settlement_payment(
+/// The caller holds wallet selection under the operation gate and enforces any
+/// applicable payment deadline. Never retries a send inside this function.
+pub(crate) async fn relay_prepared_payment(
     wallet: &MoneroWallet,
     daemon: &MoneroDaemon,
+    wallet_daemon: &MoneroDaemon,
     record: &crate::state::SwapRecord,
-    expected: &str,
-    txid: &str,
 ) -> Result<()> {
+    let expected = record
+        .payment_txid
+        .as_deref()
+        .context("payment state omitted txid")?;
     let metadata = record
         .payment_tx_metadata
         .as_deref()
-        .context("alternate settlement state omitted relay metadata")?;
+        .context("payment state omitted relay metadata")?;
     match wallet.relay_transfer(metadata).await {
         Ok(relayed) => ensure!(
             format!("0x{}", relayed.to_ascii_lowercase()) == expected,
-            "wallet relayed a different payment after alternate settlement"
+            "wallet relayed a different prepared payment"
         ),
         Err(relay_error) => {
-            let observed = daemon
-                .transaction_observation(txid, true)
-                .await
+            tracing::warn!(
+                event = "payment_relay_response_ambiguous",
+                payment.txid = expected,
+                error = crate::logging::render_error(&relay_error),
+                "payment relay failed or lost its response; checking exact txid"
+            );
+            let observation = daemon
+                .transaction_observation(expected.trim_start_matches("0x"), true)
+                .await;
+            if !matches!(&observation, Ok(Some(_))) {
+                // Reads working does not establish that submission works. Move
+                // recovery to a relay, then return for a fresh deadline check.
+                wallet_daemon.failed(&relay_error)?;
+            }
+            let observed = observation
                 .with_context(|| {
                     format!(
-                        "terminal payment relay failed ({relay_error:#}); exact txid is not visible to the trusted daemon"
+                        "payment relay failed ({relay_error:#}); exact txid observation failed"
                     )
                 })?
-                .context("trusted daemon omitted the terminal local payment")?;
+                .context("prepared payment absent after relay failure; retry through the selected recovery RPC")?;
             ensure!(
                 !observed.double_spend_seen,
-                "trusted daemon marks the terminal local payment double-spent"
+                "daemon marks the prepared payment double-spent"
             );
         }
     }
@@ -1776,7 +1793,7 @@ pub async fn relay_payment(
         .state
         .ensure_shared_stage_turn(&key, SharedStage::MoneroWallet)?;
     let (current_monero_tip, _) = trusted_daemon_state(daemon).await?;
-    wallet.set_daemon(daemon, &_irreversible).await?;
+    let wallet_daemon = wallet.set_daemon(daemon, &_irreversible).await?;
     let (wallet_primary_address, _) = ensure_wallet_ready(wallet, current_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
     // Wallet selection is held stable by the existing operation gate through
@@ -1815,47 +1832,7 @@ pub async fn relay_payment(
             );
         }
     }
-    let metadata = record
-        .payment_tx_metadata
-        .clone()
-        .context("payment state omitted relay metadata")?;
-    match wallet.relay_transfer(&metadata).await {
-        Ok(relayed) => ensure!(
-            format!("0x{}", relayed.to_ascii_lowercase()) == expected,
-            "wallet relayed a different payment transaction"
-        ),
-        Err(relay_error) => {
-            let error_chain = crate::logging::render_error(&relay_error);
-            tracing::warn!(
-                event = "payment_relay_response_ambiguous",
-                swap_id = key,
-                payment.txid = expected,
-                error = error_chain,
-                "wallet relay failed or lost its response; checking exact txid through trusted daemon"
-            );
-            // A lost wallet-RPC response is safe to recover only when the
-            // exact precommitted txid is already visible to the daemon. A valid
-            // absence leaves this attempt unresolved without retiring the RPC.
-            let expected_unprefixed = expected.trim_start_matches("0x");
-            let observed = daemon
-                .transaction_observation(expected_unprefixed, true)
-                .await
-                .with_context(|| format!("wallet relay failed ({relay_error:#}); exact txid is not visible to the trusted daemon"))?
-                .context("trusted daemon omitted the precommitted payment after relay ambiguity")?;
-            ensure!(
-                !observed.double_spend_seen,
-                "daemon marks the precommitted payment double-spent"
-            );
-            tracing::info!(
-                event = "payment_relay_ambiguity_recovered",
-                swap_id = key,
-                payment.txid = expected,
-                payment.in_pool = observed.in_pool,
-                payment.block_height = observed.block_height,
-                "trusted daemon sees exact precommitted payment after ambiguous wallet response"
-            );
-        }
-    }
+    relay_prepared_payment(wallet, daemon, &wallet_daemon, &record).await?;
     let mut store = open_state(state)?;
     let record = store.state.record_mut(&key)?;
     if record.phase < PaymentPhase::PaymentRelayed {
@@ -3508,7 +3485,7 @@ fn ensure_payment_relay_deadline(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{Read as _, Write as _},
         net::TcpListener,
@@ -3525,7 +3502,7 @@ mod tests {
         payment_rebroadcast_due, read_hex_file,
         reconcile_alternate_settlement_payment_with_clients,
         reconcile_wallet_payment_reservations_locked, recover_terminal_payment_with_clients,
-        relay_alternate_settlement_payment, resume_bidding,
+        relay_prepared_payment, resume_bidding,
     };
     use crate::{
         Config, ETHEREUM_CHAIN_ID,
@@ -3557,7 +3534,7 @@ mod tests {
         format!("OutProofV2{}", "1".repeat(132))
     }
 
-    fn populate_payment_reservation(record: &mut SwapRecord) {
+    pub(crate) fn populate_payment_reservation(record: &mut SwapRecord) {
         record.phase = PaymentPhase::PaymentPrepared;
         record.bid_xmr_amount = Some(42);
         record.intent_recipient_address = Some("A".repeat(95));
@@ -3574,7 +3551,7 @@ mod tests {
         record.payment_inputs_reserved = true;
     }
 
-    fn valid_payment_blob() -> String {
+    pub(crate) fn valid_payment_blob() -> String {
         const PREFIX: &str = concat!(
             "0200010200100102030405060708090a0b0c0d0e0f105373b920e949c96b150788a24c",
             "caf02e1a207d1354b218aaf41ec4d8fcaadbbe03000352663c562d51bb25e2e5e4931",
@@ -3635,7 +3612,7 @@ mod tests {
         (directory, state, key)
     }
 
-    fn signed_bid(
+    pub(crate) fn signed_bid(
         config: &Config,
         signer: &PrivateKeySigner,
         swap_id: [u8; 32],
@@ -4506,19 +4483,14 @@ mod tests {
         let wallet = MoneroWallet::new(url, None).unwrap();
         let daemon = MoneroDaemon::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
         let record = SwapRecord {
+            payment_txid: Some(expected.clone()),
             payment_tx_metadata: Some("aabb".into()),
             ..SwapRecord::default()
         };
 
-        relay_alternate_settlement_payment(
-            &wallet,
-            &daemon,
-            &record,
-            &expected,
-            expected.trim_start_matches("0x"),
-        )
-        .await
-        .unwrap();
+        relay_prepared_payment(&wallet, &daemon, &daemon, &record)
+            .await
+            .unwrap();
         server.join().unwrap();
     }
 

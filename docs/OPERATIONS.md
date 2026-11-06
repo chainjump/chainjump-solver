@@ -72,6 +72,12 @@ The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` en
 requested; see the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
 This is a **daemon RPC** requirement; wallet RPC remains a separate authenticated loopback service.
 
+HTTPS wallet daemon selection supplies `monero.wallet_daemon_ca_file` with certificate verification
+enabled. Its default is `/etc/ssl/certs/ca-certificates.crt`, provided by Debian/Ubuntu's
+`ca-certificates` package. Set another absolute CA-bundle path if needed; the file must be readable
+by the wallet RPC process. Monero wallet RPC requires explicit certificate configuration when
+`set_daemon` enables TLS; leaving this field out can reject selection before any network request.
+
 Startup runs full automatic qualification once on all configured providers.
 Fresh-bid preflight reads the recorded qualification results and performs its existing fresh
 synchronization and height checks. Bid, payment and recovery paths never launch full suitability
@@ -83,7 +89,11 @@ failed witnesses and sends return to the existing recovery loop without a separa
 An observed provider failure notifies concurrent requests using that endpoint, allowing queued
 reads to follow rollover without accumulating another 30-second HTTP timeout for each swap.
 Normal queueing behind successful requests does not cause a primary-failure halt.
-Wallet errors use the normal workflow recovery path. Explicit operator acknowledgement
+If payment submission fails and the exact transaction cannot be observed, its selected endpoint is
+retired even when reads work. The primary's failure halt is persisted, and the existing workflow
+retries the same stored metadata through the wallet using a qualified relay, after fresh deadline
+checks. An already-visible exact transaction resolves the attempt without another send.
+Explicit operator acknowledgement
 only updates durable state; the next startup must qualify all endpoints before new bids resume. After primary
 failure, recovery uses qualified relays only, even if the primary returns or the solver restarts.
 If every eligible relay is unavailable, existing swaps wait for relay recovery or operator intervention.

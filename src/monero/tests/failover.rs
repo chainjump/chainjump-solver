@@ -91,150 +91,414 @@ fn configuration(primary: &MockRpc, relays: &[&MockRpc]) -> Config {
 }
 
 #[tokio::test]
-async fn fulfillment_does_not_abandon_primary_when_an_ambiguous_payment_is_absent() {
-    let fixture = Arc::new(network_fixture());
-    let missing = Arc::new(AtomicBool::new(false));
-    let primary = MockRpc::new({
-        let fixture = Arc::clone(&fixture);
-        let missing = Arc::clone(&missing);
-        move |request| {
-            let (path, body) = request_parts(request);
-            if missing.load(Ordering::Relaxed) && path == "/get_transactions" {
-                return Some(
-                    json!({
-                        "status": "OK", "untrusted": false,
-                        "txs": [], "missed_tx": body["txs_hashes"]
-                    })
-                    .to_string(),
-                );
-            }
-            Some(primary_response(request, &fixture))
-        }
-    });
-    let relay = MockRpc::new({
-        let missing = Arc::clone(&missing);
-        move |request| {
-            let (path, body) = request_parts(request);
-            if missing.load(Ordering::Relaxed) && path == "/get_transactions" {
-                return Some(
-                    json!({
-                        "status": "OK", "untrusted": false,
-                        "txs": [], "missed_tx": body["txs_hashes"]
-                    })
-                    .to_string(),
-                );
-            }
-            Some(primary_response(request, &fixture))
-        }
-    });
-    let config = configuration(&primary, &[&relay]);
-    let dir = tempfile::tempdir().unwrap();
-    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
-    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    daemon.initialize_suitability().await.unwrap();
-    missing.store(true, Ordering::Relaxed);
+#[ignore = "requires monero-wallet-rpc and a Debian/Ubuntu system CA bundle"]
+async fn official_wallet_accepts_verified_https_daemon_selection() {
+    use crate::rpc::HttpJsonClient;
+    use std::process::{Child, Command, Stdio};
 
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let wallet_rpc = MockRpc::new({
-        let sent = Arc::clone(&sent);
-        move |request| {
-            let (_, body) = request_parts(request);
-            assert_eq!(body["method"], "relay_tx");
-            let mut sent = sent.lock().unwrap();
-            sent.push(body["params"]["hex"].clone());
-            Some(
-                if sent.len() == 1 {
-                    json!({"jsonrpc": "2.0", "id": body["id"],
-                    "error": {"code": -1, "message": "relay outcome unknown"}})
-                } else {
-                    json!({"jsonrpc": "2.0", "id": body["id"],
-                    "result": {"tx_hash": "33".repeat(32)}})
-                }
-                .to_string(),
-            )
+    struct WalletProcess(Child);
+    impl Drop for WalletProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-    });
-    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap();
-    let expected = format!("0x{}", "33".repeat(32));
-    let record = crate::state::SwapRecord {
-        payment_tx_metadata: Some("aabb".into()),
-        ..Default::default()
-    };
-    assert!(
-        crate::workflow::relay_alternate_settlement_payment(
-            &wallet,
-            &daemon,
-            &record,
-            &expected,
-            &expected[2..]
-        )
-        .await
-        .is_err()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut process = WalletProcess(
+        Command::new("monero-wallet-rpc")
+            .args([
+                "--wallet-dir",
+                dir.path().to_str().unwrap(),
+                "--offline",
+                "--no-initial-sync",
+                "--rpc-bind-ip",
+                "127.0.0.1",
+                "--rpc-bind-port",
+                &port.to_string(),
+                "--disable-rpc-login",
+                "--log-file",
+                dir.path().join("rpc.log").to_str().unwrap(),
+                "--log-level",
+                "0",
+            ])
+            .current_dir(dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
     );
-    assert!(!state.session().unwrap().state.monero_rpc_halted());
-    assert_eq!(daemon.pin().unwrap().url(), &primary.url);
-    // The existing workflow may retry the identical payment after its deadline check.
-    crate::workflow::relay_alternate_settlement_payment(
-        &wallet,
-        &daemon,
-        &record,
-        &expected,
-        &expected[2..],
+    let wallet_url: url::Url = format!("http://127.0.0.1:{port}").parse().unwrap();
+    let rpc = HttpJsonClient::new(wallet_url.clone(), None).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if rpc
+                .json_rpc::<Value>("get_version", json!({}))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            assert!(
+                process.0.try_wait().unwrap().is_none(),
+                "isolated wallet RPC exited"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rpc.json_rpc::<Value>(
+        "create_wallet",
+        json!({
+            "filename": "unfunded-review-wallet", "password": "", "language": "English"
+        }),
     )
     .await
     .unwrap();
-    assert_eq!(*sent.lock().unwrap(), vec![json!("aabb"), json!("aabb")]);
+
+    let fixture = Arc::new(network_fixture());
+    let primary = MockRpc::healthy(Arc::clone(&fixture));
+    let relay = MockRpc::healthy(fixture);
+    let config = configuration(&primary, &[&relay]);
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    daemon.initialize_suitability().await.unwrap();
+    let mut endpoint = daemon.pin().unwrap();
+    // Only wallet configuration is under test; the unfunded wallet is offline.
+    // Qualification uses fixture data, then the selected URL exercises HTTPS.
+    endpoint.http = HttpJsonClient::new("https://127.0.0.1:1".parse().unwrap(), None).unwrap();
+    let mut wallet = MoneroWallet::new(wallet_url, None).unwrap();
+    let operation = crate::operation::acquire_monero_operation().await;
+    wallet.set_daemon(&endpoint, &operation).await.unwrap();
+    let ca_copy = dir.path().join("public-ca-bundle.pem");
+    std::fs::copy(&wallet.daemon_ca_file, &ca_copy).unwrap();
+    wallet.daemon_ca_file = ca_copy;
+    wallet.set_daemon(&endpoint, &operation).await.unwrap();
+    // Removing explicit certificate configuration reproduces the previous bug.
+    wallet.daemon_ca_file.clear();
+    let error = wallet
+        .set_daemon(&endpoint, &operation)
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("SSL"), "{error:#}");
+    assert!(!state.session().unwrap().state.monero_rpc_halted());
+}
+
+#[tokio::test]
+async fn awarded_payment_retries_through_failed_relays_without_changing_the_payment() {
+    exercise_awarded_payment_recovery(false).await;
+}
+
+#[tokio::test]
+async fn awarded_payment_never_sends_after_deadline_expires_during_fallback_selection() {
+    exercise_awarded_payment_recovery(true).await;
+}
+
+async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
+    use crate::{
+        ProcessClients,
+        ethereum::{Deployment, IEthXmrIntentSwap, tests::receipt_recovery_contract},
+        pricing::PriceOracle,
+        state::PaymentPhase,
+        workflow::{
+            relay_payment,
+            tests::{populate_payment_reservation, signed_bid, valid_payment_blob},
+        },
+    };
+    use alloy::{
+        primitives::{Address, B256, Bytes, U256},
+        signers::local::PrivateKeySigner,
+        sol_types::SolCall as _,
+    };
+
+    let fixture = Arc::new(network_fixture());
+    let blob = valid_payment_blob();
+    let txid = hex::encode(transaction_blob_id(&blob).unwrap());
+    let clock = Arc::new(AtomicUsize::new(100));
+    let provider = || {
+        let fixture = Arc::clone(&fixture);
+        let txid = txid.clone();
+        MockRpc::new(move |request| {
+            let (path, body) = request_parts(request);
+            if path == "/get_transactions" && body["txs_hashes"][0] == txid {
+                return Some(json!({"status": "OK", "txs": [], "missed_tx": [txid]}).to_string());
+            }
+            Some(primary_response(request, &fixture))
+        })
+    };
+    let primary = provider();
+    let relay = provider();
+    let second_relay = provider();
+    let config = configuration(&primary, &[&relay, &second_relay]);
+    let signer: PrivateKeySigner = format!("0x{}", "01".repeat(32)).parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let domain = config.state_domain_for_signer(signer.address());
+    let state = StateStore::initialize(&path, &domain).unwrap();
+    let swap_id = [0x44; 32];
+    let key = format!("0x{}", hex::encode(swap_id));
+    let (bid_hash, bid_raw) = signed_bid(&config, &signer, swap_id, 42);
+    let block_hash = |number: u64| B256::from(U256::from(number).to_be_bytes::<32>());
+    {
+        let mut session = state.session().unwrap();
+        let record = session.state.record_mut(&key).unwrap();
+        populate_payment_reservation(record);
+        record.phase = PaymentPhase::Awarded;
+        record.intent_deadline_timestamp = Some(1_000);
+        record.bid_transaction_hash = Some(bid_hash);
+        record.bid_raw_transaction = Some(bid_raw);
+        record.bid_nonce_consumed = true;
+        record.bid_broadcast_acknowledged = true;
+        record.award_anchor_block_number = Some(10);
+        record.award_anchor_block_hash = Some(format!("{:#x}", block_hash(10)));
+        record.award_confirmation_block = Some(11);
+        record.payment_txid = Some(format!("0x{txid}"));
+        record.payment_tx_blob = Some(blob.clone());
+        record.payment_input_key_images = transaction_blob_key_images(&blob).unwrap();
+        session.save().unwrap();
+    }
+    let ethereum = MockRpc::new({
+        let clock = Arc::clone(&clock);
+        let winner = signer.address();
+        move |request| {
+            let (_, body) = request_parts(request);
+            let result = match body["method"].as_str().unwrap() {
+                "eth_getBlockByNumber" => {
+                    let number = if body["params"][0] == "latest" {
+                        clock.load(Ordering::Relaxed) as u64
+                    } else {
+                        u64::from_str_radix(
+                            body["params"][0].as_str().unwrap().trim_start_matches("0x"),
+                            16,
+                        )
+                        .unwrap()
+                    };
+                    json!({"number": format!("0x{number:x}"), "timestamp": format!("0x{number:x}"),
+                        "hash": format!("{:#x}", block_hash(number)), "baseFeePerGas": "0x1"})
+                }
+                "eth_call" => json!(format!(
+                    "0x{}",
+                    hex::encode(IEthXmrIntentSwap::getSwapCall::abi_encode_returns(
+                        &IEthXmrIntentSwap::LiveSwapData {
+                            user: Address::repeat_byte(0x10),
+                            recipientAddress: Bytes::from(vec![b'A'; 95]),
+                            ethPrincipal: U256::from(1_000),
+                            bestSolver: winner,
+                            bestXmrAmount: 42,
+                            minPaymentHeight: 1,
+                            randomxDifficulty: 1,
+                            auctionEndTimestamp: U256::from(10),
+                            deadlineTimestamp: U256::from(1_000),
+                        }
+                    ))
+                )),
+                method => panic!("unexpected Ethereum method {method}"),
+            };
+            Some(json_rpc_result(&body, result))
+        }
+    });
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let wallet_rpc = MockRpc::new({
+        let selected = Mutex::new(0usize);
+        let urls = [
+            primary.url.to_string(),
+            relay.url.to_string(),
+            second_relay.url.to_string(),
+        ];
+        let fixture = Arc::clone(&fixture);
+        let sends = Arc::clone(&sends);
+        let clock = Arc::clone(&clock);
+        let txid = txid.clone();
+        move |request| {
+            let (_, body) = request_parts(request);
+            let result = match body["method"].as_str().unwrap() {
+                "set_daemon" => {
+                    let index = urls
+                        .iter()
+                        .position(|url| body["params"]["address"] == *url)
+                        .unwrap();
+                    *selected.lock().unwrap() = index;
+                    if index != 0 && expire_on_fallback {
+                        clock.store(1_000, Ordering::Relaxed);
+                    }
+                    json!({})
+                }
+                "get_address" => {
+                    let address =
+                        std::str::from_utf8(&fixture.statement.recipient_address).unwrap();
+                    json!({"address": address, "addresses": [{"address": address, "address_index": 0}]})
+                }
+                "get_height" => json!({"height": fixture.payment_height + 1}),
+                "relay_tx" => {
+                    let index = *selected.lock().unwrap();
+                    assert!(
+                        clock.load(Ordering::Relaxed) < 1_000,
+                        "send after settlement deadline"
+                    );
+                    assert_eq!(
+                        body["params"]["hex"], "aabb",
+                        "replacement payment metadata"
+                    );
+                    sends.lock().unwrap().push(index);
+                    if index < 2 {
+                        return Some(
+                            json!({"jsonrpc": "2.0", "id": body["id"],
+                            "error": {"code": -1, "message": "daemon submission failed"}})
+                            .to_string(),
+                        );
+                    }
+                    json!({"tx_hash": txid})
+                }
+                method => panic!("unexpected wallet method {method}"),
+            };
+            Some(json_rpc_result(&body, result))
+        }
+    });
+    let mut clients = ProcessClients {
+        ethereum: receipt_recovery_contract(
+            ethereum.url.clone(),
+            vec![],
+            signer,
+            config.ethereum.contract_address.parse().unwrap(),
+        ),
+        deployment: Deployment {
+            verifier: Address::repeat_byte(0x33),
+            program_vkey: B256::repeat_byte(0x44),
+            bond_bps: 500,
+            auction_seconds: 60,
+            minimum_settlement_window_seconds: 7_200,
+            maximum_settlement_window_seconds: 7_200,
+            verifier_selector: crate::SP1_GROTH16_SELECTOR,
+            minimum_gas_before_refund: U256::from(100_000),
+        },
+        monero: MoneroDaemon::with_failover(&config.monero, &state).unwrap(),
+        monero_relays: vec![],
+        wallet: MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap(),
+        prices: PriceOracle::new(&config.pricing).unwrap(),
+    };
+    clients.monero.initialize_suitability().await.unwrap();
+    let error = relay_payment(&config, &clients, &state, swap_id)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("payment absent"), "{error:#}");
+    assert_eq!(*sends.lock().unwrap(), [0]);
+    assert_eq!(clients.monero.pin().unwrap().url(), &relay.url);
+
+    // A restart must preserve the halt and the immutable prepared transaction.
+    let reopened = StateStore::open(&path, &domain).unwrap();
+    assert!(
+        reopened
+            .session()
+            .unwrap()
+            .state
+            .ensure_new_bid_allowed()
+            .is_err()
+    );
+    clients.monero = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    clients.monero.initialize_suitability().await.unwrap();
+    let result = relay_payment(&config, &clients, &state, swap_id).await;
+    if expire_on_fallback {
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("settlement deadline"),
+            "{error:#}"
+        );
+        assert_eq!(*sends.lock().unwrap(), [0]);
+    } else {
+        assert!(result.unwrap_err().to_string().contains("payment absent"));
+        assert_eq!(clients.monero.pin().unwrap().url(), &second_relay.url);
+        relay_payment(&config, &clients, &state, swap_id)
+            .await
+            .unwrap();
+        assert_eq!(*sends.lock().unwrap(), [0, 1, 2]);
+    }
+    let reopened = StateStore::open(&path, &domain).unwrap();
+    let session = reopened.session().unwrap();
+    let record = session.state.record(&key).unwrap().unwrap();
+    assert_eq!(
+        record.phase,
+        if expire_on_fallback {
+            PaymentPhase::Awarded
+        } else {
+            PaymentPhase::PaymentRelayed
+        }
+    );
+    assert_eq!(
+        record.payment_txid.as_deref(),
+        Some(format!("0x{txid}").as_str())
+    );
+    assert_eq!(record.payment_tx_blob.as_deref(), Some(blob.as_str()));
+    assert_eq!(record.payment_tx_metadata.as_deref(), Some("aabb"));
+    assert_eq!(record.payment_relay_tip, Some(fixture.payment_height));
+    assert!(record.payment_inputs_reserved);
+    assert!(session.state.monero_rpc_halted());
 }
 
 #[tokio::test]
 async fn fulfillment_recovers_an_ambiguous_wallet_send_from_the_relay() {
-    let fixture = Arc::new(network_fixture());
-    let down = Arc::new(AtomicBool::new(false));
-    let primary = MockRpc::new({
-        let fixture = Arc::clone(&fixture);
-        let down = Arc::clone(&down);
-        move |request| (!down.load(Ordering::Relaxed)).then(|| primary_response(request, &fixture))
-    });
-    let relay = MockRpc::healthy(Arc::clone(&fixture));
-    let config = configuration(&primary, &[&relay]);
-    let dir = tempfile::tempdir().unwrap();
-    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
-    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    daemon.initialize_suitability().await.unwrap();
-    down.store(true, Ordering::Relaxed);
-    let sends = Arc::new(AtomicUsize::new(0));
-    let wallet_rpc = MockRpc::new({
-        let sends = Arc::clone(&sends);
-        move |request| {
-            let (_, body) = request_parts(request);
-            assert_eq!(body["method"], "relay_tx");
-            assert_eq!(body["params"]["hex"], "aabb");
-            sends.fetch_add(1, Ordering::Relaxed);
-            Some(
-                json!({"jsonrpc": "2.0", "id": body["id"],
-                    "error": {"code": -1, "message": "wallet lost its relay response"}
-                })
-                .to_string(),
-            )
-        }
-    });
-    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap();
-    let record = crate::state::SwapRecord {
-        payment_tx_metadata: Some("aabb".into()),
-        ..Default::default()
-    };
-    crate::workflow::relay_alternate_settlement_payment(
-        &wallet,
-        &daemon,
-        &record,
-        &format!("0x{}", fixture.payment_txid_hex),
-        &fixture.payment_txid_hex,
-    )
-    .await
-    .unwrap();
-    assert_eq!(sends.load(Ordering::Relaxed), 1);
-    assert!(state.session().unwrap().state.monero_rpc_halted());
-    assert_eq!(daemon.pin().unwrap().url(), &relay.url);
+    for primary_failed in [false, true] {
+        let fixture = Arc::new(network_fixture());
+        let down = Arc::new(AtomicBool::new(false));
+        let primary = MockRpc::new({
+            let fixture = Arc::clone(&fixture);
+            let down = Arc::clone(&down);
+            move |request| {
+                if down.load(Ordering::Relaxed) {
+                    return None;
+                }
+                Some(primary_response(request, &fixture))
+            }
+        });
+        let relay = MockRpc::healthy(Arc::clone(&fixture));
+        let config = configuration(&primary, &[&relay]);
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+        let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+        daemon.initialize_suitability().await.unwrap();
+        down.store(primary_failed, Ordering::Relaxed);
+        let sends = Arc::new(AtomicUsize::new(0));
+        let wallet_rpc = MockRpc::new({
+            let sends = Arc::clone(&sends);
+            move |request| {
+                let (_, body) = request_parts(request);
+                assert_eq!(body["method"], "relay_tx");
+                assert_eq!(body["params"]["hex"], "aabb");
+                sends.fetch_add(1, Ordering::Relaxed);
+                Some(
+                    json!({"jsonrpc": "2.0", "id": body["id"],
+                        "error": {"code": -1, "message": "wallet lost its relay response"}
+                    })
+                    .to_string(),
+                )
+            }
+        });
+        let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap();
+        let record = crate::state::SwapRecord {
+            payment_txid: Some(format!("0x{}", fixture.payment_txid_hex)),
+            payment_tx_metadata: Some("aabb".into()),
+            ..Default::default()
+        };
+        crate::workflow::relay_prepared_payment(&wallet, &daemon, &daemon.pin().unwrap(), &record)
+            .await
+            .unwrap();
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            state.session().unwrap().state.monero_rpc_halted(),
+            primary_failed
+        );
+        assert_eq!(
+            daemon.pin().unwrap().url(),
+            if primary_failed {
+                &relay.url
+            } else {
+                &primary.url
+            }
+        );
+    }
 }
 
 #[tokio::test]

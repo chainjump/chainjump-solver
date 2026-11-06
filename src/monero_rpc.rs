@@ -120,6 +120,15 @@ impl MoneroDaemon {
         self.control.is_some()
     }
 
+    /// Attribute a failed wallet submission to the endpoint selected for that
+    /// attempt, even if another request has already moved the shared selection.
+    pub(crate) fn failed(&self, error: &anyhow::Error) -> Result<()> {
+        if let (Some(control), Some(index)) = (&self.control, self.pinned) {
+            control.failed(index, error)?;
+        }
+        Ok(())
+    }
+
     /// Retry reads only. Pinned witnesses and broadcasts return to the workflow
     /// on failure; they never mix providers or silently repeat a payment send.
     pub(crate) async fn request<T, F, Fut>(&self, operation: F) -> Result<T>
@@ -150,9 +159,7 @@ impl MoneroDaemon {
             match result {
                 Ok(value) => return Ok(value),
                 Err(error) => {
-                    if let (Some(control), Some(index)) = (&endpoint.control, endpoint.pinned) {
-                        control.failed(index, &error)?;
-                    }
+                    endpoint.failed(&error)?;
                     last = error;
                 }
             }

@@ -205,6 +205,9 @@ pub struct MoneroConfig {
     pub wallet_rpc_url: Url,
     pub wallet_rpc_username: Option<String>,
     pub wallet_rpc_password_file: Option<PathBuf>,
+    /// CA bundle read by the local wallet RPC when selecting an HTTPS daemon.
+    #[serde(default = "default_wallet_daemon_ca_file")]
+    pub wallet_daemon_ca_file: PathBuf,
     pub transfer_priority: u32,
     /// Exact decimal XMR held in addition to each payment amount for fees and
     /// used as the maximum accepted fee for one output-maintenance split.
@@ -219,6 +222,10 @@ pub struct MoneroConfig {
 
 const fn default_output_target_count() -> u32 {
     100
+}
+
+pub(crate) fn default_wallet_daemon_ca_file() -> PathBuf {
+    "/etc/ssl/certs/ca-certificates.crt".into()
 }
 
 /// Bid economics and timing risk limits. These are solver policy, never

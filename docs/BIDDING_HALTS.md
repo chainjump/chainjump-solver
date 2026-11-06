@@ -8,7 +8,7 @@ continue recovery; the halt prevents new exposure. Preserve the state file.
 | Halt | Trigger | How it clears |
 | --- | --- | --- |
 | Confirmed bond loss | A canonically confirmed deadline with this signer still winning, or a confirmed `SwapExpired` event whose final accepted bid belongs to this signer. Evidence is retained in `bond_losses`. | Investigate and fix the cause, then acknowledge each exact swap with `resume-bidding --acknowledge-loss 0xSWAP_ID`. |
-| Primary Monero RPC failure | An observed primary RPC error, timeout, or failed suitability check, including unusable PoW/data responses or an unsynchronized primary. The latest incident is retained in `monero_rpc_failure`. | Repair the primary, then use `resume-bidding --acknowledge-monero-rpc-failure`. This records acknowledgement locally; the next startup must qualify the primary and every configured relay before new bids can resume. |
+| Primary Monero RPC failure | An observed primary RPC error, timeout, failed suitability check, or failed payment submission through the primary whose exact transaction cannot be observed. Includes unusable PoW/data responses or an unsynchronized primary. The latest incident is retained in `monero_rpc_failure`. | Repair the primary, then use `resume-bidding --acknowledge-monero-rpc-failure`. This records acknowledgement locally; the next startup must qualify the primary and every configured relay before new bids can resume. |
 
 Acknowledging one reason leaves all others intact. A later incident sets the corresponding halt
 again. No additional compromise detector, balance-anomaly latch, or generic repeated-error latch is
@@ -25,7 +25,10 @@ and capable of supplying the full witness inputs, including requested PoW hashes
 Full capability checks run once at startup. There are no periodic rechecks. New-bid preflight
 reads the recorded results and still checks current synchronization and height agreement. Bid and
 payment paths never launch full probes. Observed daemon RPC failures take effect immediately.
-Wallet errors use normal workflow recovery. The separate operator acknowledgement command only
+Failed payment submission whose exact transaction cannot be observed retires the submission
+endpoint, even if its reads still work. The existing workflow selects a relay and rechecks the
+payment deadline before retrying identical stored metadata through the wallet.
+The separate operator acknowledgement command only
 updates durable state. The next startup performs fresh checks; a still-failing primary immediately
 sets the halt again.
 Status responses must stay within the configured skew of the highest observed tip; stale responses
@@ -35,10 +38,12 @@ Ordinary reads try qualified fallbacks immediately; failed witnesses and sends u
 workflow retry schedule. There is no separate RPC cooldown or provider failure timer.
 A detected provider failure also releases concurrent requests waiting on that provider, so they
 do not each incur another dead-node timeout. Queueing behind a healthy provider does not itself
-set the persistent halt. A missing-payment observation after an ambiguous wallet send, or a
-structured transaction rejection/no-propagation response, is handled as a transaction-recovery
-outcome without disabling the provider. Neither outcome establishes payment success. Busy,
-untrusted/bootstrap and malformed RPC responses still invoke rollover.
+set the persistent halt. A missing-payment observation alone does not retire a provider; failed
+submission followed by absence or an unavailable observation does. If the exact transaction is already
+visible, the existing reconciliation completes that relay attempt without another send. Structured
+raw-transaction rejection/no-propagation responses remain transaction outcomes; the later rebroadcast
+workflow offers the same bytes to the configured relays. Busy, untrusted/bootstrap and malformed RPC
+responses invoke rollover.
 Failed startup checks leave that endpoint ineligible until the operator repairs it and restarts
 the process. Startup publishes all results together after comparing heights; later RPC calls
 validate their actual responses without refreshing qualification.

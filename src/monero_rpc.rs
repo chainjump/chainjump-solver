@@ -11,7 +11,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::{sync::Mutex, task::JoinSet, time::timeout};
+use tokio::{
+    sync::{Mutex, OnceCell},
+    task::JoinSet,
+    time::timeout,
+};
 use url::Url;
 
 use crate::{
@@ -24,10 +28,8 @@ use crate::{
     state::StateStore,
 };
 
-pub(crate) const SUITABILITY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const QUALIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
-const NO_PROVIDER: usize = usize::MAX;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Monero RPC provider {index} failed: {source:#}")]
@@ -53,15 +55,10 @@ pub struct MoneroDaemon {
     source: Source,
 }
 
-#[derive(Default)]
-struct Qualification {
-    tip: Option<u64>,
-    failed_at: Option<Instant>,
-}
-
 struct Pool {
     endpoints: Vec<DaemonEndpoint>,
-    qualifications: Vec<Mutex<Qualification>>,
+    qualified: OnceCell<Vec<bool>>,
+    failures: Mutex<Vec<Option<Instant>>>,
     state: StateStore,
     maximum_skew: u64,
     highest_tip: AtomicU64,
@@ -89,8 +86,8 @@ impl MoneroDaemon {
         }
     }
 
-    /// Construct the pool without network access. Call `refresh_suitability`
-    /// at startup and periodically; transaction paths only consult its results.
+    /// Construct the pool without network access. Qualify once at startup;
+    /// transaction paths only consult the immutable results.
     pub fn with_failover(config: &MoneroConfig, state: &StateStore) -> Result<Self> {
         let endpoints = std::iter::once(&config.daemon_url)
             .chain(&config.rebroadcast_daemon_urls)
@@ -102,18 +99,13 @@ impl MoneroDaemon {
         );
         Ok(Self {
             source: Source::Pool(Arc::new(Pool {
-                qualifications: (0..endpoints.len())
-                    .map(|_| Mutex::new(Qualification::default()))
-                    .collect(),
+                qualified: OnceCell::new(),
+                failures: Mutex::new(vec![None; endpoints.len()]),
                 endpoints,
                 state: state.clone(),
                 maximum_skew: config.maximum_tip_skew_blocks,
                 highest_tip: AtomicU64::new(0),
-                selected: AtomicUsize::new(if state.session()?.state.monero_rpc_halted() {
-                    NO_PROVIDER
-                } else {
-                    0
-                }),
+                selected: AtomicUsize::new(0),
             })),
         })
     }
@@ -128,41 +120,18 @@ impl MoneroDaemon {
         match &self.source {
             Source::Endpoint { .. } => operation(self.clone()).await,
             Source::Pool(pool) => {
-                let mut order = Vec::new();
-                let halted = pool.halted()?;
-                if !halted {
-                    order.push(0);
-                }
                 let selected = pool.selected.load(Ordering::Relaxed);
-                if selected < pool.endpoints.len() && !order.contains(&selected) {
-                    order.push(selected);
-                }
-                for index in 1..pool.endpoints.len() {
-                    if !order.contains(&index) {
-                        order.push(index);
-                    }
-                }
-                // The persistent halt governs new exposure, not fulfillment.
-                // Prefer relays after failure, but retain a recovered primary
-                // as a last resort. Once selected, keep a working recovery
-                // provider instead of retrying dead alternatives on every read.
-                if halted && !order.contains(&0) {
-                    order.push(0);
-                }
+                let order = std::iter::once(selected)
+                    .chain((0..pool.endpoints.len()).filter(|index| *index != selected));
                 let mut last = None;
                 for index in order {
-                    // Another task may have latched the halt while this task
-                    // was waiting for qualification or its endpoint lock.
-                    let halted = pool.halted()?;
-                    if index > 0 && !halted {
-                        continue;
-                    }
                     if let Err(error) = pool.ensure_qualified(index).await {
                         last = Some(error);
                         continue;
                     }
-                    let halted = pool.halted()?;
-                    if index > 0 && !halted {
+                    // Read the durable halt after waiting for the cooldown lock.
+                    // No automatic return to the primary, including after restart.
+                    if (index == 0) == pool.halted()? {
                         continue;
                     }
                     let endpoint = Self::endpoint(
@@ -171,17 +140,15 @@ impl MoneroDaemon {
                     );
                     match operation(endpoint).await {
                         Ok(value) => {
-                            // A primary read started before the failure must
-                            // not undo another worker's recovery selection.
-                            if index != 0 || halted || !pool.halted()? {
+                            // A late primary success cannot undo fallback selection.
+                            if index != 0 {
                                 let previous = pool.selected.swap(index, Ordering::Relaxed);
                                 if index != previous {
                                     tracing::warn!(
                                         event = "monero_recovery_provider_selected",
                                         provider.index = index,
-                                        previous_provider.index =
-                                            (previous != NO_PROVIDER).then_some(previous),
-                                        new_bidding_halted = pool.halted()?,
+                                        previous_provider.index = previous,
+                                        new_bidding_halted = true,
                                         "using a qualified Monero RPC for existing commitments only"
                                     );
                                 }
@@ -238,36 +205,37 @@ impl MoneroDaemon {
         .await
     }
 
-    /// Admission consults the last startup/background results without RPCs.
+    /// Admission consults the startup results without RPCs.
     pub(crate) async fn ensure_suitable_for_new_bids(&self) -> Result<()> {
         if let Source::Pool(pool) = &self.source {
             pool.state
                 .session()?
                 .state
                 .ensure_primary_monero_available()?;
-            for (index, qualification) in pool.qualifications.iter().enumerate() {
-                let qualification = qualification.lock().await;
-                ensure!(
-                    qualification.tip.is_some() && qualification.failed_at.is_none(),
-                    "Monero provider {index} is awaiting a successful scheduled suitability check"
-                );
-            }
+            ensure!(
+                pool.qualified
+                    .get()
+                    .is_some_and(|results| results.iter().all(|ok| *ok)),
+                "Monero providers have not all passed startup suitability checks; repair and restart"
+            );
         }
         Ok(())
     }
 
-    /// Full probes run only at startup, on the independent periodic timer,
-    /// and during explicit acknowledgement. Recovery can use a returned primary
-    /// without clearing the persistent new-bid halt.
-    pub async fn refresh_suitability(&self) -> Result<()> {
+    /// Check every provider once per client startup, including the separate
+    /// operator acknowledgement command. Repeated calls never repeat probes.
+    pub async fn initialize_suitability(&self) -> Result<()> {
         if let Source::Pool(pool) = &self.source {
-            pool.check_all().await?;
+            let results = pool.qualified.get_or_try_init(|| pool.check_all()).await?;
+            ensure!(
+                results.iter().all(|ok| *ok),
+                "Monero startup suitability checks failed; see provider errors"
+            );
         }
         Ok(())
     }
 
-    // Fresh wallet construction stays forbidden while the incident is
-    // unacknowledged, even if the primary is serving recovery again.
+    // Fresh wallet construction stays forbidden until operator acknowledgement.
     pub(crate) fn ensure_primary_active(&self) -> Result<()> {
         if let Source::Pool(pool) = &self.source {
             pool.state
@@ -286,9 +254,9 @@ impl MoneroDaemon {
             pool.halted()?,
             "no unacknowledged primary Monero RPC failure"
         );
-        // Explicit operator action, with fresh suitability/height checks on
-        // every provider. It never clears any bond-loss or recovery hold.
-        pool.check_all().await?;
+        // The acknowledgement command creates its own client and runs startup
+        // checks. It never clears any bond-loss or recovery hold.
+        self.initialize_suitability().await?;
         let mut store = pool.state.session()?;
         store
             .state
@@ -345,7 +313,7 @@ impl MoneroDaemon {
                 let tip = info.height - 1;
                 let highest = pool.highest_tip.fetch_max(tip, Ordering::Relaxed);
                 // Validate the response already requested. A formerly qualified
-                // provider can stall between scheduled capability probes; reject
+                // provider can stall after startup qualification; reject
                 // it inside the tracked call so recovery tries another provider.
                 ensure!(
                     tip.saturating_add(pool.maximum_skew) >= highest,
@@ -406,11 +374,7 @@ impl Pool {
     }
 
     fn latch_primary_failure(&self) -> Result<()> {
-        let newly_halted = self.state.persist_monero_rpc_failure(unix_seconds()?)?;
-        let _ =
-            self.selected
-                .compare_exchange(0, NO_PROVIDER, Ordering::Relaxed, Ordering::Relaxed);
-        if newly_halted {
+        if self.state.persist_monero_rpc_failure(unix_seconds()?)? {
             tracing::error!(
                 event = "monero_primary_rpc_failed",
                 new_bidding_halted = true,
@@ -426,10 +390,7 @@ impl Pool {
         if index == 0 {
             self.latch_primary_failure()?;
         }
-        let mut cached = self.qualifications[index].lock().await;
-        // Retain the last capability result. Recovery can retry actual RPCs
-        // after the cooldown without adding a full probe to its critical path.
-        cached.failed_at = Some(Instant::now());
+        self.failures.lock().await[index] = Some(Instant::now());
         tracing::warn!(
             event = "monero_provider_unavailable",
             provider.index = index,
@@ -440,12 +401,11 @@ impl Pool {
     }
 
     async fn ensure_qualified(&self, index: usize) -> Result<()> {
-        let qualification = self.qualifications[index].lock().await;
         ensure!(
-            qualification.tip.is_some(),
-            "Monero provider {index} has not passed its scheduled suitability check"
+            self.qualified.get().is_some_and(|results| results[index]),
+            "Monero provider {index} has not passed its startup suitability check"
         );
-        if let Some(failed) = qualification.failed_at {
+        if let Some(failed) = self.failures.lock().await[index] {
             ensure!(
                 failed.elapsed() >= FAILURE_COOLDOWN,
                 "Monero provider {index} remains in failure cooldown"
@@ -473,111 +433,54 @@ impl Pool {
         result
     }
 
-    async fn qualify(self: &Arc<Self>, index: usize) -> Result<u64> {
-        let started = Instant::now();
-        let endpoint = MoneroDaemon::endpoint(self.endpoints[index].clone(), None);
-        let result = timeout(QUALIFICATION_TIMEOUT, qualify_daemon(&endpoint))
-            .await
-            .context("Monero suitability probe timed out")
-            .and_then(|result| result);
-        // Do not hold the result lock while probing: existing payments can
-        // keep using the previous result while the background check runs.
-        let mut cached = self.qualifications[index].lock().await;
-        match result {
-            Ok(tip) => {
-                // Ordinary RPCs run alongside this probe. A later failure
-                // must not be erased by success from a probe already in flight.
-                ensure!(
-                    cached.failed_at.is_none_or(|failed| failed < started),
-                    "Monero provider {index} failed during its suitability check"
-                );
-                if tip.saturating_add(self.maximum_skew) < self.highest_tip.load(Ordering::Relaxed)
-                {
-                    cached.failed_at = Some(Instant::now());
-                    cached.tip = None;
-                    if index == 0 {
-                        self.latch_primary_failure()?;
-                    }
-                    bail!("Monero provider {index} is behind the observed chain height");
-                }
-                cached.tip = Some(tip);
-                cached.failed_at = None;
-                self.highest_tip.fetch_max(tip, Ordering::Relaxed);
-                tracing::info!(
-                    event = "monero_provider_qualified",
-                    provider.index = index,
-                    monero.tip = tip,
-                    "Monero block, transaction, seed header and PoW-hash capabilities qualified"
-                );
-                Ok(tip)
-            }
-            Err(error) => {
-                cached.failed_at = Some(Instant::now());
-                // A transport outage does not revoke capabilities already
-                // verified. Recovery may retry normal RPCs after cooldown;
-                // fresh admission still needs a successful scheduled check.
-                // Invalid or missing witness data does revoke qualification.
-                let transient_transport =
-                    error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                        error.status().is_none_or(|status| {
-                            status.is_server_error()
-                                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                                || status == reqwest::StatusCode::REQUEST_TIMEOUT
-                        })
-                    }) || error
-                        .downcast_ref::<tokio::time::error::Elapsed>()
-                        .is_some();
-                if !transient_transport {
-                    cached.tip = None;
-                }
-                if index == 0 {
-                    self.latch_primary_failure()?;
-                }
-                tracing::warn!(
+    async fn check_all(&self) -> Result<Vec<bool>> {
+        let mut tasks = JoinSet::new();
+        for (index, endpoint) in self.endpoints.iter().cloned().enumerate() {
+            tasks.spawn(async move {
+                let endpoint = MoneroDaemon::endpoint(endpoint, None);
+                let result = timeout(QUALIFICATION_TIMEOUT, qualify_daemon(&endpoint))
+                    .await
+                    .context("Monero suitability probe timed out")
+                    .and_then(|result| result);
+                (index, result)
+            });
+        }
+        let mut tips = vec![None; self.endpoints.len()];
+        // Publish only after every probe and the final height comparison.
+        // Ordinary RPCs cannot race with partially qualified startup results.
+        while let Some(result) = tasks.join_next().await {
+            match result.context("Monero qualification task failed") {
+                Ok((index, Ok(tip))) => tips[index] = Some(tip),
+                Ok((index, Err(error))) => tracing::warn!(
                     event = "monero_provider_qualification_failed",
                     provider.index = index,
                     error = crate::logging::render_error(&error),
-                    "Monero RPC suitability check failed"
-                );
-                Err(error.context(format!("qualifying Monero provider {index}")))
+                    "Monero startup suitability check failed"
+                ),
+                Err(error) => tracing::warn!(
+                    error = crate::logging::render_error(&error),
+                    "Monero startup qualification task failed"
+                ),
             }
         }
-    }
-
-    async fn check_all(self: &Arc<Self>) -> Result<()> {
-        let mut tasks = JoinSet::new();
-        for index in 0..self.endpoints.len() {
-            let pool = Arc::clone(self);
-            tasks.spawn(async move { (index, pool.qualify(index).await) });
+        let highest = tips.iter().flatten().copied().max().unwrap_or(0);
+        self.highest_tip.store(highest, Ordering::Relaxed);
+        let qualified: Vec<bool> = tips
+            .iter()
+            .map(|tip| tip.is_some_and(|tip| tip.saturating_add(self.maximum_skew) >= highest))
+            .collect();
+        for (index, ok) in qualified.iter().enumerate() {
+            tracing::info!(
+                event = "monero_provider_startup_result",
+                provider.index = index,
+                qualified = ok,
+                monero.tip = tips[index],
+                "Monero startup qualification complete"
+            );
         }
-        let mut tips = Vec::new();
-        let mut failure = None;
-        // Drain every probe so primary failure is recorded even if a relay
-        // fails first. No cancellation can conceal that admission latch.
-        while let Some(result) = tasks.join_next().await {
-            match result.context("Monero qualification task failed") {
-                Ok((index, Ok(tip))) => tips.push((index, tip)),
-                Ok((_, Err(error))) | Err(error) => failure = Some(error),
-            }
+        if !qualified[0] {
+            self.latch_primary_failure()?;
         }
-        // A slower probe may reveal a higher tip after an earlier provider
-        // published success. Reconcile every success against the final height,
-        // even if another probe failed, so a skew error cannot leave stale
-        // providers eligible for admission or recovery until the next refresh.
-        let highest = self.highest_tip.load(Ordering::Relaxed);
-        for (index, tip) in &tips {
-            if tip.saturating_add(self.maximum_skew) < highest {
-                let error =
-                    anyhow::anyhow!("Monero provider {index} is behind the observed chain height");
-                self.failed(*index, &error).await?;
-                self.qualifications[*index].lock().await.tip = None;
-                failure = Some(error);
-            }
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        ensure!(!tips.is_empty(), "no Monero providers");
-        Ok(())
+        Ok(qualified)
     }
 }

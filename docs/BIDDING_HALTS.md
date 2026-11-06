@@ -22,28 +22,28 @@ propagation role and also become approved recovery data sources. They must be ho
 and capable of supplying the full witness inputs, including requested PoW hashes. See the
 [suitability checks](OPERATIONS.md#required-monero-rpc-behavior-pow-hashes).
 
-Full capability checks run at startup and every 15 minutes on their own timer. New-bid preflight
+Full capability checks run once at startup. There are no periodic rechecks. New-bid preflight
 reads the recorded results and still checks current synchronization and height agreement. Bid and
 payment paths never launch full probes. Observed RPC failures take effect immediately; wallet-error
-diagnosis uses a direct status lookup, and operator acknowledgement forces full checks. Scheduled
-checks keep refreshing provider eligibility while a persistent primary halt remains active.
+diagnosis uses a direct status lookup. The separate operator acknowledgement command performs
+startup checks before clearing the halt.
 Status responses must stay within the configured skew of the highest observed tip; stale responses
 trigger rollover using the data already requested, without another capability probe.
 
-A brief connection failure, timeout or temporary HTTP error (5xx, 408 or 429) during a scheduled
-check preserves a provider's previously verified capabilities for recovery after the normal
-30-second retry cooldown. New admission still requires a successful scheduled check. An endpoint
-that has never passed qualification, or that returns unusable witness data, remains ineligible
-until a full check succeeds. A probe already in flight cannot clear a newer observed RPC failure.
+A relay that passed startup checks can retry ordinary RPCs after a 30-second failure cooldown.
+Failed startup checks leave that endpoint ineligible until the operator repairs it and restarts
+the process. Startup publishes all results together after comparing heights; later RPC calls
+validate their actual responses without refreshing qualification.
 
-The solver persists the primary-failure halt before selecting a relay. Qualified relays are preferred
-after failure. If they cannot finish an operation, a recovered, qualified primary may serve existing
-commitments as a last resort, including after restart. A working recovery provider stays selected.
-This never acknowledges the incident or re-enables new bids. Operator acknowledgement remains
-required to resume new bidding; existing commitments do not need it. Reads, exact signed-payment
-relay, confirmation and witness construction may finish existing commitments. A failed witness read
-discards that attempt and starts the entire witness again on one qualified endpoint. Fresh bids, new payment construction
-and new wallet-output maintenance cannot start on a relay. Already journaled maintenance can finish.
+The solver persists the primary-failure halt before selecting a relay. It never automatically
+returns to the primary, including after restart. A working relay stays selected; other qualified
+relays are tried if it fails. If all eligible relays are unavailable, existing work waits for a relay
+to recover or for operator intervention. Operator acknowledgement is required to resume new bidding;
+existing commitments can recover through relays without it. Reads, exact signed-payment relay,
+confirmation and witness construction may finish existing commitments. A failed witness read
+discards that attempt and starts the entire witness again on one qualified endpoint. Fresh bids,
+new payment construction and new wallet-output maintenance cannot start on a relay.
+Already journaled maintenance can finish.
 Once a witness is durably cached, proof/settlement recovery does not need a working Monero endpoint.
 
 `monero-wallet-rpc` remains a separate service. The solver calls `set_daemon` before each

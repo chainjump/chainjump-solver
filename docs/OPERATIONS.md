@@ -72,16 +72,17 @@ The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` en
 requested; see the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
 This is a **daemon RPC** requirement; wallet RPC remains a separate authenticated loopback service.
 
-Startup and a separate 15-minute timer run full automatic qualification on all configured providers.
+Startup runs full automatic qualification once on all configured providers.
 Fresh-bid preflight reads the recorded qualification results and performs its existing fresh
 synchronization and height checks. Bid, payment and recovery paths never launch full suitability
-probes. Results remain usable while a background probe is in progress; that probe publishes its
-new result when complete. A failed ordinary RPC triggers failover immediately. Previously qualified
-recovery providers can retry actual RPCs after a 30-second cooldown, without a new capability probe.
+probes, and there is no periodic capability timer. Startup results are published together after
+height comparison. An endpoint that fails startup qualification stays ineligible until a new
+process performs startup checks. A failed ordinary primary RPC triggers failover immediately.
+Qualified recovery relays can retry actual RPCs after a 30-second cooldown, without a new capability probe.
 Wallet-error diagnosis uses only a direct `get_info` status check. Explicit operator acknowledgement
-forces full probes before clearing the primary-failure halt. During a persistent halt, scheduled
-checks continue for every provider. A recovered, qualified primary remains a last resort for
-existing commitments if relays cannot complete the operation; this does not clear the bidding halt.
+runs startup checks in that separate command before clearing the primary-failure halt. After primary
+failure, recovery uses qualified relays only, even if the primary returns or the solver restarts.
+If every eligible relay is unavailable, existing swaps wait for relay recovery or operator intervention.
 
 Standalone Monero diagnostic commands perform their initial qualification during client startup.
 Payment polling and wallet-output maintenance keep their existing interval

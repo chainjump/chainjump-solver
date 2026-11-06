@@ -176,14 +176,6 @@ impl HttpJsonClient {
                 rpc.response_body = crate::logging::redact_text(&response_body),
                 "Monero RPC returned a non-success HTTP response"
             );
-            // Preserve the typed status error as well as the bounded response
-            // diagnostic, so scheduled qualification can distinguish temporary
-            // HTTP outages from invalid witness data. Never retain the URL.
-            if let Err(error) = response.error_for_status_ref() {
-                return Err(error.without_url()).with_context(|| {
-                    format!("{operation} RPC HTTP failure {status}: {response_body}")
-                });
-            }
             bail!("{operation} RPC HTTP failure {status}: {response_body}");
         }
         match serde_json::from_slice(&bytes) {

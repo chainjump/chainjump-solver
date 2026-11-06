@@ -83,12 +83,11 @@ impl ProcessClients {
         &self.ethereum
     }
 
-    /// Startup qualification for standalone commands which use Monero. The
-    /// autonomous runner also invokes this work on its independent timer.
+    /// One-time startup qualification for commands which use Monero.
     /// Starting it separately lets proof/settlement workers proceed without
     /// waiting for Monero startup checks.
     pub async fn initialize_monero_suitability(&self) -> Result<()> {
-        self.monero.refresh_suitability().await
+        self.monero.initialize_suitability().await
     }
 
     /// Apply the simple provider-skew/fork circuit breaker before accepting new

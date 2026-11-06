@@ -1,5 +1,37 @@
 # Local validation record
 
+## Startup-only Monero qualification and one-way failover (2026-11-06 UTC)
+
+At operator request, full Monero suitability checks now run once per client startup. The separate
+acknowledgement command creates a fresh client and performs its startup checks before clearing the
+durable halt. There is no periodic timer, background requalification, or automatic return to a failed
+primary, even after restart. Qualified relays can finish existing commitments; an endpoint that fails
+startup qualification requires repair and process restart before it can become eligible.
+
+One immutable batch of startup results replaces mutable qualification caches and probe/RPC race
+handling. Ordinary relay failures retain the existing 30-second retry cooldown. Wallet daemon
+selection, exact-payment relay and final deadline checks are preserved. The 14 failover tests pass,
+covering once-only concurrent initialization, startup height agreement, primary exclusion after
+recovery/restart, relay outage recovery, durable bidding halts, witness retry and wallet relay ordering.
+Tests specific to the removed periodic refresh and recovered-primary behavior were removed or replaced.
+
+Validation in the shared checkout at the pinned protocol revision:
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 307 tests passed (304 core unit and three integration).
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  all four CLI tests passed.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. The existing dependency
+  future-compatibility notice remains unchanged.
+
+Compared with `b93f0e2`, production Rust decreased by 118 lines and tests by 209 lines, including
+comments and blank lines. The net production addition since before the RPC work is now 900 lines.
+Validation uses local fixtures; no live payment or service deployment was performed.
+
+Earlier records below describe historical implementations; their periodic rechecks and recovered-primary
+last-resort behavior are superseded by this change.
+
 ## Recovered primary remains available for fulfillment (2026-11-06 UTC)
 
 The primary-failure bidding halt previously also excluded the primary from every recovery operation,

@@ -200,11 +200,12 @@ deployment_block = 1
 [monero]
 # Trusted primary Monero mainnet daemon. It must supply synchronized canonical
 # blocks, transactions, difficulty, and requested PoW hashes for witness creation.
-# Full capability checks run at startup and every 15 minutes on their own timer.
+# Full capability checks run once at startup, with no periodic rechecks.
 # Bids and payments use the recorded results without running full probes;
 # preflight still checks fresh heights. Observed RPC errors are handled immediately. Any
 # primary failure persistently halts new bids across restarts; qualified relays
-# may finish existing commitments only. Repair the primary and explicitly use
+# may finish existing commitments only; the primary is not automatically reused.
+# Repair the primary and explicitly use
 # resume-bidding --acknowledge-monero-rpc-failure to resume. See docs/BIDDING_HALTS.md.
 # Remote URLs require HTTPS; unencrypted HTTP is accepted only on loopback.
 daemon_url = "https://monero-trusted.example.invalid"

@@ -412,10 +412,10 @@ pub(crate) async fn trusted_daemon_state(daemon: &MoneroDaemon) -> Result<(u64, 
     Ok((tip, difficulty))
 }
 
-/// Use remote relay heights only as an admission-health signal. They never
-/// supply blocks, transactions, difficulty, or witness data. This function is
-/// called only while admitting a new bid, so a disagreement cannot interrupt
-/// recovery of an existing commitment.
+/// Use these standalone relay clients only as an admission-health signal.
+/// Recovery data uses the separately qualified failover pool. This function
+/// runs only while admitting a new bid, so its all-relay agreement requirement
+/// cannot interrupt recovery of an existing commitment.
 pub(crate) async fn ensure_remote_daemon_heights(
     config: &Config,
     trusted_tip: u64,

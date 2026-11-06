@@ -1589,8 +1589,11 @@ mod tests {
     }
 
     fn network_fixture() -> NetworkFixture {
+        network_fixture_at_height(3_123_456)
+    }
+
+    fn network_fixture_at_height(payment_height: u64) -> NetworkFixture {
         const ADDRESS: &str = "4AdjxfpurQh3jkGXBaUCK19GEkqd6h4AfeYK9bfu4JT9eRNGSunPdhd43yGQYLWKxshBnnq8nRkFfPcUwfqpihwJM2iZnGr";
-        const PAYMENT_HEIGHT: u64 = 3_123_456;
         let (prefix, base) = pinned_pruned_parts();
         let payment_txid: [u8; 32] =
             hex::decode("40f0160a5586076f0ccd307c4b60a54da508886a90a00ca891f205636af1776d")
@@ -1613,11 +1616,11 @@ mod tests {
             encode_monero_base58(&signature)
         );
         let proof_text = format!("{OUT_PROOF_HEADER}{}", tuple.repeat(4));
-        let miner_transaction = test_miner_transaction(PAYMENT_HEIGHT);
+        let miner_transaction = test_miner_transaction(payment_height);
         let miner_txid = test_miner_txid(&miner_transaction);
         let other_txid = [0x99; 32];
         let block = DaemonBlock {
-            height: PAYMENT_HEIGHT,
+            height: payment_height,
             blob_hex: String::new(),
             block_hash: String::new(),
             major_version: 16,
@@ -1638,13 +1641,13 @@ mod tests {
                 swap_id: [0x11; 32],
                 recipient_address: ADDRESS.as_bytes().try_into().unwrap(),
                 winning_xmr_amount: 4_200_000_000,
-                min_payment_height: PAYMENT_HEIGHT,
+                min_payment_height: payment_height,
                 randomx_difficulty: 1,
             },
             payment_txid,
             payment_txid_hex: hex::encode(payment_txid),
-            payment_height: PAYMENT_HEIGHT,
-            seed_height: randomx_seed_height(PAYMENT_HEIGHT),
+            payment_height,
+            seed_height: randomx_seed_height(payment_height),
             pruned_transaction: format!("{prefix}{base}"),
             proof_text,
             miner_transaction,

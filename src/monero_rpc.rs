@@ -310,9 +310,6 @@ impl MoneroDaemon {
     }
 
     pub async fn info(&self) -> Result<DaemonInfo> {
-        let info = self
-            .call(|endpoint| async move { endpoint.info().await })
-            .await?;
         let pool = match &self.source {
             Source::Pool(pool)
             | Source::Endpoint {
@@ -321,11 +318,22 @@ impl MoneroDaemon {
             } => Some(pool),
             _ => None,
         };
-        if let Some(pool) = pool {
-            pool.highest_tip
-                .fetch_max(info.height - 1, Ordering::Relaxed);
-        }
-        Ok(info)
+        self.call(|endpoint| async move {
+            let info = endpoint.info().await?;
+            if let Some(pool) = pool {
+                let tip = info.height - 1;
+                let highest = pool.highest_tip.fetch_max(tip, Ordering::Relaxed);
+                // Validate the response already requested. A formerly qualified
+                // provider can stall between scheduled capability probes; reject
+                // it inside the tracked call so recovery tries another provider.
+                ensure!(
+                    tip.saturating_add(pool.maximum_skew) >= highest,
+                    "Monero provider is behind the observed chain height"
+                );
+            }
+            Ok(info)
+        })
+        .await
     }
     pub async fn block(&self, height: u64, pow: bool) -> Result<DaemonBlock> {
         self.call(|endpoint| async move { endpoint.block(height, pow).await })
@@ -473,7 +481,17 @@ impl Pool {
             }
             Err(error) => {
                 cached.failed_at = Some(Instant::now());
-                cached.tip = None;
+                // A transport outage does not revoke capabilities already
+                // verified. Recovery may retry normal RPCs after cooldown;
+                // fresh admission still needs a successful scheduled check.
+                // Invalid or missing witness data does revoke qualification.
+                if error.downcast_ref::<reqwest::Error>().is_none()
+                    && error
+                        .downcast_ref::<tokio::time::error::Elapsed>()
+                        .is_none()
+                {
+                    cached.tip = None;
+                }
                 if index == 0 {
                     self.latch_primary_failure()?;
                 }
@@ -481,7 +499,7 @@ impl Pool {
                     event = "monero_provider_qualification_failed",
                     provider.index = index,
                     error = crate::logging::render_error(&error),
-                    "Monero RPC is unsuitable for witness construction"
+                    "Monero RPC suitability check failed"
                 );
                 Err(error.context(format!("qualifying Monero provider {index}")))
             }
@@ -492,27 +510,36 @@ impl Pool {
         let mut tasks = JoinSet::new();
         for index in usize::from(!include_primary)..self.endpoints.len() {
             let pool = Arc::clone(self);
-            tasks.spawn(async move { pool.qualify(index).await });
+            tasks.spawn(async move { (index, pool.qualify(index).await) });
         }
         let mut tips = Vec::new();
         let mut failure = None;
         // Drain every probe so primary failure is recorded even if a relay
         // fails first. No cancellation can conceal that admission latch.
         while let Some(result) = tasks.join_next().await {
-            match result.context("Monero qualification task failed")? {
-                Ok(tip) => tips.push(tip),
-                Err(error) => failure = Some(error),
+            match result.context("Monero qualification task failed") {
+                Ok((index, Ok(tip))) => tips.push((index, tip)),
+                Ok((_, Err(error))) | Err(error) => failure = Some(error),
+            }
+        }
+        // A slower probe may reveal a higher tip after an earlier provider
+        // published success. Reconcile every success against the final height,
+        // even if another probe failed, so a skew error cannot leave stale
+        // providers eligible for admission or recovery until the next refresh.
+        let highest = self.highest_tip.load(Ordering::Relaxed);
+        for (index, tip) in &tips {
+            if tip.saturating_add(self.maximum_skew) < highest {
+                let error =
+                    anyhow::anyhow!("Monero provider {index} is behind the observed chain height");
+                self.failed(*index, &error).await?;
+                self.qualifications[*index].lock().await.tip = None;
+                failure = Some(error);
             }
         }
         if let Some(error) = failure {
             return Err(error);
         }
-        let low = *tips.iter().min().context("no Monero providers")?;
-        let high = *tips.iter().max().expect("nonempty tips");
-        ensure!(
-            high - low <= self.maximum_skew,
-            "Monero provider heights differ beyond the configured bound"
-        );
+        ensure!(!tips.is_empty(), "no Monero providers");
         Ok(())
     }
 }

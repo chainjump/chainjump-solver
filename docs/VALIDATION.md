@@ -1,5 +1,35 @@
 # Local validation record
 
+## Monero cache and recovery review (2026-11-06 UTC)
+
+Review of the scheduled suitability change reproduced and fixed three regressions:
+
+- A relay falling behind after qualification could remain selected during recovery. Normal status
+  responses now enforce the configured skew against the highest observed tip inside the failover
+  operation, without launching extra capability probes.
+- Parallel qualification could publish an early, lagging provider as eligible even though the final
+  batch reported a height disagreement. The completed batch now invalidates those results regardless
+  of completion order or another provider's failure, and latches a lagging primary.
+- A transient scheduled connection failure could strand recovery until the next 15-minute check.
+  Previously verified capabilities now survive transport failures for recovery after the existing
+  30-second cooldown. Actual capability loss still requires successful full requalification, and
+  fresh admission remains blocked after a failed check.
+
+The `prepare-payment` inspection command no longer starts unnecessary Monero probes. The full-probe
+schedule and explicit acknowledgement requirement are unchanged.
+
+- All three new regression tests were observed failing before their fixes. The suite also covers
+  both a lagging primary and a lagging relay in a batch containing a separate primary outage.
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 305 tests passed (302 core unit and three integration), including 12 failover tests.
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  all four CLI tests passed.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. The existing dependency
+  future-compatibility notice remains unchanged.
+
+Validation used local fixtures. No live service, deployment, wallet or provider configuration changed.
+
 ## Scheduled Monero suitability checks (2026-11-05 UTC)
 
 Full suitability probes now run at startup and on their own 15-minute timer. Bid admission and

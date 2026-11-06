@@ -239,7 +239,9 @@ async fn main() -> Result<()> {
             }
             Command::PreparePayment { swap_id } => {
                 let state = open_state(&config)?;
-                let clients = connect_monero_clients(&config, &state).await?;
+                // This command inspects the payment already stored before the
+                // bid and confirms the EVM award; it does not query Monero.
+                let clients = connect_clients(&config, &state).await?;
                 let swap_id = parse_bytes32(&swap_id, "swap ID")?;
                 println!(
                     "prepared payment: {}",

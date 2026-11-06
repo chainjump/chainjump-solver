@@ -27,6 +27,13 @@ reads the recorded results and still checks current synchronization and height a
 payment paths never launch full probes. Observed RPC failures take effect immediately; wallet-error
 diagnosis uses a direct status lookup, and operator acknowledgement forces full checks. Scheduled
 checks keep refreshing relay eligibility while a persistent primary halt remains active.
+Status responses must stay within the configured skew of the highest observed tip; stale responses
+trigger rollover using the data already requested, without another capability probe.
+
+A brief connection failure or timeout during a scheduled check preserves a provider's previously
+verified capabilities for recovery after the normal 30-second retry cooldown. New admission still
+requires a successful scheduled check. An endpoint that has never passed qualification, or that
+returns unusable witness data, remains ineligible until a full check succeeds.
 
 The solver persists the primary-failure halt before selecting a relay. It does not automatically
 return to the primary when it recovers. Relay reads, exact signed-payment relay, confirmation and

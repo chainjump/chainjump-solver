@@ -23,9 +23,9 @@ use crate::{
     workflow::reconcile_wallet_payment_reservations_locked,
 };
 
-/// Perform one bounded maintenance step. Failures are deliberately returned
-/// to the runner as retryable maintenance failures and never alter bid
-/// admission or stop swap workers.
+/// Perform one bounded maintenance step. Maintenance failures are retryable
+/// and do not stop swap workers. An observed primary daemon failure still
+/// invokes the shared persistent bidding halt.
 pub(crate) async fn maintain_output_inventory(
     config: &Config,
     clients: &ProcessClients,

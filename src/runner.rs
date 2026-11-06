@@ -199,8 +199,8 @@ async fn run_inner(
             // Existing workers are already running. A slow or unavailable
             // wallet therefore cannot delay proof or settlement recovery for
             // swaps which no longer need it. Fresh discovery remains paused
-            // until this best-effort startup attempt finishes, and every fresh
-            // bid repeats the same check as a mandatory preflight boundary.
+            // until these best-effort startup checks finish. Fresh bids repeat
+            // wallet reconciliation and consult the cached suitability results.
             startup_wallet_reconciliation_pending = false;
             if let Err(error) = clients.monero.refresh_suitability().await {
                 tracing::warn!(

@@ -156,6 +156,176 @@ async fn transaction_paths_use_background_results_without_suitability_probes() {
 }
 
 #[tokio::test]
+async fn recovery_skips_relay_that_falls_behind_after_qualification() {
+    let fixture = Arc::new(network_fixture());
+    let advanced = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let block_reads = Arc::new(AtomicUsize::new(0));
+    let provider = |index: usize| {
+        let fixture = Arc::clone(&fixture);
+        let advanced = Arc::clone(&advanced);
+        let failed = Arc::clone(&failed);
+        let block_reads = Arc::clone(&block_reads);
+        MockRpc::new(move |request| {
+            if index == 0 && failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (path, body) = request_parts(request);
+            if body["method"] == "get_block" {
+                block_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut response: Value =
+                serde_json::from_str(&primary_response(request, &fixture)).unwrap();
+            if path == "/get_info" && index != 1 && advanced.load(Ordering::Relaxed) {
+                response["height"] = json!(fixture.payment_height + 6);
+            }
+            Some(response.to_string())
+        })
+    };
+    let primary = provider(0);
+    let stale = provider(1);
+    let current = provider(2);
+    let config = configuration(&primary, &[&stale, &current]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    daemon.refresh_suitability().await.unwrap();
+    advanced.store(true, Ordering::Relaxed);
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 6
+    );
+
+    failed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 6
+    );
+    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, current.url);
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+    // Reject the stale response using data already requested, without full probes.
+    assert_eq!(block_reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn height_disagreement_invalidates_early_qualification_results() {
+    for stale_primary in [true, false] {
+        let fixture = Arc::new(network_fixture());
+        let current_fixture = Arc::new(network_fixture_at_height(fixture.payment_height + 5));
+        let stale = MockRpc::healthy(Arc::clone(&fixture));
+        let down = MockRpc::new(|_| None);
+        let (release, wait) = std::sync::mpsc::channel();
+        let current = MockRpc::new({
+            let fixture = Arc::clone(&current_fixture);
+            let pending_release = Mutex::new(Some(wait));
+            move |request| {
+                if let Some(wait) = pending_release.lock().unwrap().take() {
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Some(primary_response(request, &fixture))
+            }
+        });
+        let config = if stale_primary {
+            configuration(&stale, &[&current])
+        } else {
+            // An outright primary error must not skip the final comparison
+            // between successful recovery relays in the same batch.
+            configuration(&down, &[&stale, &current])
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+        let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+        let refresh = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { daemon.refresh_suitability().await }
+        });
+        // Let the lower provider finish and publish first, so success cannot
+        // depend on the order in which the parallel probes finish.
+        let selected = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok((url, _)) = daemon.wallet_endpoint().await {
+                    break url;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected, stale.url);
+        release.send(()).unwrap();
+        assert!(refresh.await.unwrap().is_err());
+        assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+        assert!(state.session().unwrap().state.monero_rpc_halted());
+        assert_eq!(daemon.wallet_endpoint().await.unwrap().0, current.url);
+        assert_eq!(
+            daemon.info().await.unwrap().height,
+            current_fixture.payment_height + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn transient_scheduled_failure_preserves_recovery_but_capability_loss_does_not() {
+    let fixture = Arc::new(network_fixture());
+    let transport_down = Arc::new(AtomicBool::new(false));
+    let pow_missing = Arc::new(AtomicBool::new(false));
+    let block_reads = Arc::new(AtomicUsize::new(0));
+    let primary = MockRpc::new(|_| None);
+    let provider = |transport_failure: bool| {
+        let fixture = Arc::clone(&fixture);
+        let transport_down = Arc::clone(&transport_down);
+        let pow_missing = Arc::clone(&pow_missing);
+        let block_reads = Arc::clone(&block_reads);
+        MockRpc::new(move |request| {
+            if transport_failure && transport_down.load(Ordering::Relaxed) {
+                return None;
+            }
+            let (_, body) = request_parts(request);
+            let mut response: Value =
+                serde_json::from_str(&primary_response(request, &fixture)).unwrap();
+            if body["method"] == "get_block" {
+                block_reads.fetch_add(1, Ordering::Relaxed);
+                if !transport_failure && pow_missing.load(Ordering::Relaxed) {
+                    response["result"]["block_header"]["pow_hash"] = json!("");
+                }
+            }
+            Some(response.to_string())
+        })
+    };
+    let transient = provider(true);
+    let incapable = provider(false);
+    let config = configuration(&primary, &[&transient, &incapable]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.refresh_suitability().await.is_err());
+    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, transient.url);
+
+    transport_down.store(true, Ordering::Relaxed);
+    pow_missing.store(true, Ordering::Relaxed);
+    assert!(daemon.refresh_suitability().await.is_err());
+    assert!(daemon.info().await.is_err());
+    transport_down.store(false, Ordering::Relaxed);
+    pow_missing.store(false, Ordering::Relaxed);
+    // A brief transport outage must not strand an existing payment until the
+    // 15-minute capability timer. Let the normal 30-second cooldown elapse.
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, transient.url);
+    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+
+    // The other provider really lost a required capability. It must remain
+    // ineligible after cooldown until a full scheduled check passes again.
+    transport_down.store(true, Ordering::Relaxed);
+    assert!(daemon.info().await.is_err());
+    assert_eq!(block_reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
 async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
     for broken in [
         "pow_missing",

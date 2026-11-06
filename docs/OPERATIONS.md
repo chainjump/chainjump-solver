@@ -80,6 +80,9 @@ height comparison. An endpoint that fails startup qualification stays ineligible
 process performs startup checks. A failed ordinary primary RPC triggers failover immediately.
 Ordinary reads try qualified fallbacks immediately. Witnesses stay on one endpoint per attempt;
 failed witnesses and sends return to the existing recovery loop without a separate RPC cooldown.
+An observed provider failure notifies concurrent requests using that endpoint, allowing queued
+reads to follow rollover without accumulating another 30-second HTTP timeout for each swap.
+Normal queueing behind successful requests does not cause a primary-failure halt.
 Wallet errors use the normal workflow recovery path. Explicit operator acknowledgement
 only updates durable state; the next startup must qualify all endpoints before new bids resume. After primary
 failure, recovery uses qualified relays only, even if the primary returns or the solver restarts.

@@ -33,6 +33,12 @@ trigger rollover using the data already requested, without another capability pr
 
 Ordinary reads try qualified fallbacks immediately; failed witnesses and sends use the existing
 workflow retry schedule. There is no separate RPC cooldown or provider failure timer.
+A detected provider failure also releases concurrent requests waiting on that provider, so they
+do not each incur another dead-node timeout. Queueing behind a healthy provider does not itself
+set the persistent halt. A missing-payment observation after an ambiguous wallet send, or a
+structured transaction rejection/no-propagation response, is handled as a transaction-recovery
+outcome without disabling the provider. Neither outcome establishes payment success. Busy,
+untrusted/bootstrap and malformed RPC responses still invoke rollover.
 Failed startup checks leave that endpoint ineligible until the operator repairs it and restarts
 the process. Startup publishes all results together after comparing heights; later RPC calls
 validate their actual responses without refreshing qualification.

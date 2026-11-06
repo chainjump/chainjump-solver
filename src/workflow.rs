@@ -1478,7 +1478,7 @@ async fn reconcile_alternate_settlement_payment_with_clients(
     Ok(true)
 }
 
-async fn relay_alternate_settlement_payment(
+pub(crate) async fn relay_alternate_settlement_payment(
     wallet: &MoneroWallet,
     daemon: &MoneroDaemon,
     record: &crate::state::SwapRecord,
@@ -1496,24 +1496,14 @@ async fn relay_alternate_settlement_payment(
         ),
         Err(relay_error) => {
             let observed = daemon
-                .transactions(&[txid.to_owned()], true)
+                .transaction_observation(txid, true)
                 .await
                 .with_context(|| {
                     format!(
                         "terminal payment relay failed ({relay_error:#}); exact txid is not visible to the trusted daemon"
                     )
                 })?
-                .into_iter()
-                .next()
                 .context("trusted daemon omitted the terminal local payment")?;
-            ensure!(
-                observed.tx_hash.is_empty() || observed.tx_hash.eq_ignore_ascii_case(txid),
-                "trusted daemon returned a different terminal local payment"
-            );
-            ensure!(
-                observed.in_pool || observed.block_height != 0,
-                "terminal local payment is neither in the pool nor included"
-            );
             ensure!(
                 !observed.double_spend_seen,
                 "trusted daemon marks the terminal local payment double-spent"
@@ -1844,24 +1834,14 @@ pub async fn relay_payment(
                 "wallet relay failed or lost its response; checking exact txid through trusted daemon"
             );
             // A lost wallet-RPC response is safe to recover only when the
-            // exact precommitted txid is already visible to the daemon.
+            // exact precommitted txid is already visible to the daemon. A valid
+            // absence leaves this attempt unresolved without retiring the RPC.
             let expected_unprefixed = expected.trim_start_matches("0x");
             let observed = daemon
-                .transactions(&[expected_unprefixed.to_owned()], true)
+                .transaction_observation(expected_unprefixed, true)
                 .await
                 .with_context(|| format!("wallet relay failed ({relay_error:#}); exact txid is not visible to the trusted daemon"))?
-                .into_iter()
-                .next()
                 .context("trusted daemon omitted the precommitted payment after relay ambiguity")?;
-            ensure!(
-                observed.tx_hash.is_empty()
-                    || observed.tx_hash.eq_ignore_ascii_case(expected_unprefixed),
-                "trusted daemon returned a different transaction after relay ambiguity"
-            );
-            ensure!(
-                observed.in_pool || observed.block_height != 0,
-                "precommitted payment is neither in the pool nor included"
-            );
             ensure!(
                 !observed.double_spend_seen,
                 "daemon marks the precommitted payment double-spent"

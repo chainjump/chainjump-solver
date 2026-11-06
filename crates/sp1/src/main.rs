@@ -56,7 +56,7 @@ enum Command {
             conflicts_with = "acknowledge_monero_rpc_failure"
         )]
         acknowledge_loss: Option<String>,
-        /// Requalify the primary and relays before acknowledging a primary RPC failure.
+        /// Acknowledge a primary RPC failure; the next startup requalifies all endpoints.
         #[arg(long)]
         acknowledge_monero_rpc_failure: bool,
     },

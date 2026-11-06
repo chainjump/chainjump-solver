@@ -11,11 +11,15 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::{sync::OnceCell, task::JoinSet, time::timeout};
+use tokio::{
+    sync::{OnceCell, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use url::Url;
 
 #[derive(Clone)]
@@ -28,7 +32,7 @@ pub struct MoneroDaemon {
 struct Failover {
     endpoints: Vec<MoneroDaemon>,
     qualified: OnceCell<Vec<bool>>,
-    selected: AtomicUsize,
+    selected: watch::Sender<usize>,
     highest_tip: AtomicU64,
     maximum_skew: u64,
     state: StateStore,
@@ -57,7 +61,7 @@ impl MoneroDaemon {
         client.control = Some(Arc::new(Failover {
             endpoints,
             qualified: OnceCell::new(),
-            selected: AtomicUsize::new(0),
+            selected: watch::channel(0).0,
             highest_tip: AtomicU64::new(0),
             maximum_skew: config.maximum_tip_skew_blocks,
             state: state.clone(),
@@ -83,7 +87,7 @@ impl MoneroDaemon {
             .get()
             .context("Monero startup checks are incomplete")?;
         let halted = control.state.session()?.state.monero_rpc_halted();
-        let selected = control.selected.load(Ordering::Relaxed);
+        let selected = *control.selected.borrow();
         let start = if halted { selected.max(1) } else { 0 };
         let candidates: Vec<_> = (start..qualified.len())
             .chain(0..start)
@@ -98,12 +102,14 @@ impl MoneroDaemon {
         let first = candidates
             .first()
             .context("no qualified Monero recovery endpoint available")?;
-        let _ = control.selected.compare_exchange(
-            selected,
-            first.pinned.expect("candidate has an endpoint index"),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        let first = first.pinned.expect("candidate has an endpoint index");
+        control.selected.send_if_modified(|current| {
+            if *current != selected || *current == first {
+                return false;
+            }
+            *current = first;
+            true
+        });
         Ok(candidates)
     }
 
@@ -123,7 +129,25 @@ impl MoneroDaemon {
     {
         let mut last = anyhow::anyhow!("no qualified Monero recovery endpoint available");
         for endpoint in self.candidates()? {
-            match operation(endpoint.clone()).await {
+            let result = if let (Some(control), Some(index)) = (&endpoint.control, endpoint.pinned)
+            {
+                let mut selection = control.selected.subscribe();
+                if *selection.borrow() != index {
+                    continue;
+                }
+                // A real endpoint failure releases its queued/in-flight reads.
+                // Queueing behind healthy work alone must not retire a provider.
+                tokio::select! {
+                    result = operation(endpoint.clone()) => result,
+                    _ = selection.changed() => {
+                        last = anyhow::anyhow!("Monero endpoint failed in another request");
+                        continue;
+                    }
+                }
+            } else {
+                operation(endpoint.clone()).await
+            };
+            match result {
                 Ok(value) => return Ok(value),
                 Err(error) => {
                     if let (Some(control), Some(index)) = (&endpoint.control, endpoint.pinned) {
@@ -197,9 +221,14 @@ impl Failover {
                 .find(|&i| qualified[i])
         {
             // A late failure from an old request cannot override a newer selection.
-            let _ =
-                self.selected
-                    .compare_exchange(index, next, Ordering::Relaxed, Ordering::Relaxed);
+            self.selected.send_if_modified(|current| {
+                if *current != index {
+                    return false;
+                }
+                // Notify even if the last eligible relay remains selected.
+                *current = next;
+                true
+            });
         }
         tracing::warn!(
             event = "monero_provider_unavailable",

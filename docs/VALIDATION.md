@@ -1,5 +1,48 @@
 # Local validation record
 
+## Fulfillment review of the simplified RPC changes (2026-11-06 UTC)
+
+Reviewed the implementation at `697966d` against the pre-RPC baseline, concentrating on already
+signed bids, exact payment relay, confirmation, witness construction and restart/proof recovery.
+Three reproducible issues were corrected:
+
+- Concurrent daemon requests could remain queued on a failed provider, incurring separate
+  30-second HTTP timeouts before reaching a working fallback. Shared endpoint selection now
+  notifies waiting/in-flight requests when an actual failure causes rollover. Ordinary reads
+  follow the fallback; pinned witnesses and broadcasts return to the workflow before retrying.
+  Healthy queueing alone does not cause a failure or persistent halt.
+- After an ambiguous wallet relay, a valid missing-transaction response could be treated as a
+  primary outage, unnecessarily excluding the working primary from all fulfillment. Both wallet
+  relay recovery paths now use exact-transaction observation. Absence leaves the payment unresolved
+  for the existing deadline-checked retry path. Transaction identity, inclusion/pool consistency
+  and double-spend checks remain enforced.
+- Raw transaction rejection or accepted-but-not-relayed responses could also unnecessarily
+  exclude a working primary. Transaction outcomes are now checked outside provider-failure
+  handling. Busy, malformed and untrusted/bootstrap responses still fail over. Rejection is
+  still returned as an error and never recorded as successful propagation. These status/flag
+  distinctions match the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
+
+The new regressions exercise a blackholed primary with three concurrent reads; healthy requests
+whose aggregate queue time exceeds 30 seconds; absent-payment recovery using identical stored
+metadata; a lost wallet response resolved through a relay; and complete witness construction from
+the primary after a transaction rejection while the relays are unavailable. The last case also
+checks that busy/bootstrap responses still establish the primary-failure halt.
+
+The review traced the final EVM deadline checks before wallet relay/raw rebroadcast, the persistent
+new-bid gate, single-endpoint witness retries, and cached-witness/proof recovery without Monero RPCs.
+The acknowledgement CLI help was corrected to describe state-only acknowledgement followed by
+startup qualification. Relative to `697966d`, production Rust increased by 23 physical lines and
+tests by 290, including comments and blank lines. No live payment or service deployment was performed.
+
+Final-source validation:
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  314 passed (311 unit and three integration), including 21 failover regressions.
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  four passed, for 318 tests across these suites.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting and `git diff --check`
+  passed. The existing dependency future-compatibility notice remains unchanged.
+
 ## Further Monero RPC simplification (2026-11-06 UTC)
 
 Endpoint selection and read retries now share one ordered candidate list; each ordinary read tries

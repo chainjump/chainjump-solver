@@ -603,9 +603,10 @@ impl MoneroDaemon {
     /// performs its normal transaction and sanity checks; acceptance alone is
     /// never treated as trusted chain evidence.
     pub async fn send_raw_transaction(&self, tx_blob: &str) -> Result<()> {
-        self.pin()?
+        ensure!(is_hex_blob(tx_blob), "raw Monero transaction is malformed");
+        let result = self
+            .pin()?
             .request(|daemon| async move {
-                ensure!(is_hex_blob(tx_blob), "raw Monero transaction is malformed");
                 let result: SendRawTransactionResult = daemon
                     .http
                     .endpoint(
@@ -617,31 +618,44 @@ impl MoneroDaemon {
                         }),
                     )
                     .await?;
-                validate_status(&result.status, result.untrusted)?;
                 ensure!(
-                    !result.double_spend
-                        && !result.fee_too_low
-                        && !result.invalid_input
-                        && !result.invalid_output
-                        && !result.low_mixin
-                        && !result.nonzero_unlock_time
-                        && !result.not_relayed
-                        && !result.overspend
-                        && !result.sanity_check_failed
-                        && !result.too_big
-                        && !result.too_few_outputs
-                        && !result.tx_extra_too_big,
-                    "remote Monero daemon rejected transaction propagation: {}",
-                    result.reason
+                    !result.untrusted,
+                    "Monero RPC response came from an untrusted bootstrap daemon"
                 );
-                tracing::info!(
-                    event = "monero_raw_transaction_accepted",
-                    transaction.encoded_bytes = tx_blob.len() / 2,
-                    "configured daemon accepted stored Monero transaction"
+                ensure!(
+                    matches!(result.status.as_str(), "OK" | "Failed"),
+                    "Monero RPC status is not OK: {}",
+                    result.status
                 );
-                Ok(())
+                Ok(result)
             })
-            .await
+            .await?;
+        // A transaction rejection is not an RPC outage. The same daemon may
+        // still supply the inclusion data needed to finish this payment.
+        ensure!(
+            result.status == "OK"
+                && !result.double_spend
+                && !result.fee_too_low
+                && !result.invalid_input
+                && !result.invalid_output
+                && !result.low_mixin
+                && !result.nonzero_unlock_time
+                && !result.not_relayed
+                && !result.overspend
+                && !result.sanity_check_failed
+                && !result.too_big
+                && !result.too_few_outputs
+                && !result.tx_extra_too_big,
+            "remote Monero daemon rejected transaction propagation ({}): {}",
+            result.status,
+            result.reason
+        );
+        tracing::info!(
+            event = "monero_raw_transaction_accepted",
+            transaction.encoded_bytes = tx_blob.len() / 2,
+            "configured daemon accepted stored Monero transaction"
+        );
+        Ok(())
     }
 }
 

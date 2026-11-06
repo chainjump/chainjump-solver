@@ -39,7 +39,8 @@ use tokio::time::timeout;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::{
-    MAX_PROOF_NETWORK_URI_BYTES, MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
+    CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_PGU_LIMIT, MAX_PROOF_NETWORK_URI_BYTES,
+    MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
 };
 
 /// A Groth16 network proof is normally only a few kilobytes. This generous
@@ -127,15 +128,6 @@ impl SignedProofRequest {
         ))
     }
 
-    pub(crate) fn execution_limits(&self) -> Result<(u64, u64)> {
-        let body = self
-            .0
-            .body
-            .as_ref()
-            .context("durable signed SP1 request omitted its body")?;
-        Ok((body.cycle_limit, body.gas_limit))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_recovery_binding(
         &self,
@@ -191,6 +183,8 @@ impl SignedProofRequest {
             self.0.format == MessageFormat::Binary as i32
                 && self.0.signature.len() == NETWORK_SIGNATURE_BYTES
                 && body.stdin_uri == expected_stdin_uri
+                && body.cycle_limit == CHAINJUMP_CYCLE_LIMIT
+                && body.gas_limit == CHAINJUMP_PGU_LIMIT
                 && body.domain.len() == PROOF_REQUEST_DOMAIN_BYTES
                 && body.auctioneer.len() == Address::len_bytes()
                 && body.executor.len() == Address::len_bytes()
@@ -664,33 +658,6 @@ pub(crate) async fn decode_proof_artifact_bounded(
     result
 }
 
-/// Decode a solver-written SDK proof without using the SDK's unbounded
-/// `load` helper. This is used only to recover an atomically installed final
-/// artifact whose corresponding state update may have been interrupted.
-pub(crate) async fn decode_saved_sdk_proof_bounded(
-    artifact: Vec<u8>,
-) -> Result<SP1ProofWithPublicValues> {
-    let started = Instant::now();
-    let artifact_bytes = artifact.len();
-    let deserialization =
-        tokio::task::spawn_blocking(move || deserialize_saved_sdk_proof_bounded(&artifact));
-    let result = match timeout(PROOF_DESERIALIZATION_TIMEOUT, deserialization).await {
-        Ok(Ok(result)) => Ok(result?),
-        Ok(Err(_)) => Err(RetryableArtifactError("SDK proof deserializer task failed").into()),
-        Err(_) => {
-            Err(RetryableArtifactError("SDK proof deserialization exceeded 10 seconds").into())
-        }
-    };
-    tracing::debug!(
-        event = "sp1_saved_proof_decoded",
-        artifact.bytes = artifact_bytes,
-        valid_shape = result.is_ok(),
-        elapsed_ms = started.elapsed().as_millis(),
-        "completed bounded saved-proof deserialization"
-    );
-    result
-}
-
 fn deserialize_proof_artifact_bounded(artifact: &[u8]) -> Result<SP1ProofWithPublicValues> {
     if artifact.len() > MAX_PROOF_ARTIFACT_BYTES {
         return Err(RetryableArtifactError("decoded input exceeds 8 MiB").into());
@@ -720,32 +687,6 @@ fn deserialize_proof_artifact_bounded(artifact: &[u8]) -> Result<SP1ProofWithPub
         })?;
     ensure_network_proof_shape_and_strip_raw(&mut proof, artifact)?;
     Ok(proof.into())
-}
-
-fn deserialize_saved_sdk_proof_bounded(artifact: &[u8]) -> Result<SP1ProofWithPublicValues> {
-    if artifact.len() > MAX_PROOF_ARTIFACT_BYTES {
-        return Err(RetryableArtifactError("saved SDK proof exceeds 8 MiB").into());
-    }
-    let mut proof: SP1ProofWithPublicValues = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .reject_trailing_bytes()
-        .with_limit(MAX_PROOF_ARTIFACT_BYTES as u64)
-        .deserialize(artifact)
-        .map_err(|_| {
-            DeterministicallyInvalidArtifact::malformed(
-                "bounded SDK proof decoding failed",
-                artifact,
-            )
-        })?;
-    if proof.tee_proof.is_some() {
-        return Err(DeterministicallyInvalidArtifact::malformed(
-            "saved network proof unexpectedly contains a TEE proof",
-            artifact,
-        )
-        .into());
-    }
-    ensure_sp1_proof_shape_and_strip_raw(&proof.sp1_version, &mut proof.proof, artifact)?;
-    Ok(proof)
 }
 
 fn ensure_network_proof_shape_and_strip_raw(
@@ -810,12 +751,11 @@ fn normalize_bounded_decimal(value: &mut String) -> bool {
     true
 }
 
-/// Empty remains valid only for recovery of requests signed by older solver
-/// versions. New requests are separately required to carry a nonempty list.
 fn prover_whitelist_has_valid_shape(whitelist: &[Vec<u8>]) -> bool {
-    whitelist
-        .iter()
-        .all(|address| address.len() == Address::len_bytes())
+    !whitelist.is_empty()
+        && whitelist
+            .iter()
+            .all(|address| address.len() == Address::len_bytes())
         && whitelist
             .iter()
             .map(Vec::as_slice)
@@ -872,13 +812,13 @@ mod tests {
         DeterministicallyInvalidArtifact, GROTH16_ENCODED_PROOF_HEX_BYTES,
         MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES, MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient,
         OneShotProofRequest, RetryableArtifactError, SignedProofRequest, append_artifact_chunk,
-        artifact_initial_capacity, deserialize_proof_artifact_bounded,
-        deserialize_saved_sdk_proof_bounded, ensure_bounded_ascii_uri,
+        artifact_initial_capacity, deserialize_proof_artifact_bounded, ensure_bounded_ascii_uri,
         ensure_network_proof_shape_and_strip_raw, fulfilled_proof_uri, normalize_bounded_decimal,
         prover_whitelist_has_valid_shape, validate_durable_signed_request,
     };
     use crate::{
-        MAX_PROOF_NETWORK_URI_BYTES, MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
+        CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_PGU_LIMIT, MAX_PROOF_NETWORK_URI_BYTES,
+        MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
     };
 
     const STDIN_URI: &str = "stdins/chainjump-test";
@@ -895,8 +835,8 @@ mod tests {
                 strategy: FulfillmentStrategy::Auction.into(),
                 stdin_uri: uri.to_owned(),
                 deadline: 200,
-                cycle_limit: 300,
-                gas_limit: 400,
+                cycle_limit: CHAINJUMP_CYCLE_LIMIT,
+                gas_limit: CHAINJUMP_PGU_LIMIT,
                 min_auction_period: 5,
                 whitelist: vec![
                     vec![0x90; Address::len_bytes()],
@@ -947,8 +887,8 @@ mod tests {
                 vk_hash: B256::repeat_byte(0x22),
                 stdin_uri: STDIN_URI,
                 deadline: 200,
-                cycle_limit: 300,
-                gas_limit: 400,
+                cycle_limit: CHAINJUMP_CYCLE_LIMIT,
+                gas_limit: CHAINJUMP_PGU_LIMIT,
                 minimum_auction_period: 5,
                 whitelist: &whitelist,
                 auctioneer: Address::repeat_byte(0x44),
@@ -976,7 +916,6 @@ mod tests {
         let encoded = request_with(STDIN_URI).encode_to_vec();
         validate_durable_signed_request(&encoded, STDIN_URI).unwrap();
         let signed = SignedProofRequest::decode(&encoded).unwrap();
-        assert_eq!(signed.execution_limits().unwrap(), (300, 400));
         signed
             .ensure_recovery_binding(
                 7,
@@ -984,8 +923,8 @@ mod tests {
                 B256::repeat_byte(0x22),
                 STDIN_URI,
                 200,
-                300,
-                400,
+                CHAINJUMP_CYCLE_LIMIT,
+                CHAINJUMP_PGU_LIMIT,
                 5,
                 &[0x88; 32],
                 9,
@@ -1001,8 +940,8 @@ mod tests {
                     B256::repeat_byte(0x22),
                     STDIN_URI,
                     200,
-                    300,
-                    400,
+                    CHAINJUMP_CYCLE_LIMIT,
+                    CHAINJUMP_PGU_LIMIT,
                     5,
                     &[0x88; 32],
                     10,
@@ -1043,11 +982,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_empty_whitelist_remains_recoverable() {
-        let mut request = request_with(STDIN_URI);
-        request.body.as_mut().unwrap().whitelist.clear();
-        validate_durable_signed_request(&request.encode_to_vec(), STDIN_URI).unwrap();
-        assert!(prover_whitelist_has_valid_shape(&[]));
+    fn durable_request_rejects_old_limits_and_empty_whitelist() {
+        let mutations: [fn(&mut RequestProofRequestBody); 3] = [
+            |body| body.cycle_limit = 6_500_000_000,
+            |body| body.gas_limit = 8_000_000_000,
+            |body| body.whitelist.clear(),
+        ];
+        for mutate in mutations {
+            let mut request = request_with(STDIN_URI);
+            mutate(request.body.as_mut().unwrap());
+            assert!(validate_durable_signed_request(&request.encode_to_vec(), STDIN_URI).is_err());
+        }
+        assert!(!prover_whitelist_has_valid_shape(&[]));
     }
 
     #[test]
@@ -1172,23 +1118,6 @@ mod tests {
             unreachable!("validated Groth16 proof")
         };
         assert!(groth16.raw_proof.is_empty());
-    }
-
-    #[test]
-    fn solver_sdk_artifact_is_loaded_with_the_same_bounds_and_shape_checks() {
-        let network = valid_network_proof();
-        let saved: sp1_sdk::SP1ProofWithPublicValues = network.into();
-        let artifact = bincode::serialize(&saved).unwrap();
-        let decoded = deserialize_saved_sdk_proof_bounded(&artifact).unwrap();
-        let SP1Proof::Groth16(groth16) = decoded.proof else {
-            unreachable!("validated Groth16 proof")
-        };
-        assert!(groth16.raw_proof.is_empty());
-
-        let mut with_tee = saved;
-        with_tee.tee_proof = Some(vec![1]);
-        let artifact = bincode::serialize(&with_tee).unwrap();
-        assert!(deserialize_saved_sdk_proof_bounded(&artifact).is_err());
     }
 
     #[test]

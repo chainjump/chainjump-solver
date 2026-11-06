@@ -1,5 +1,22 @@
 # Local validation record
 
+## Removal of earlier-release recovery (2026-11-06 UTC)
+
+Removed orphan final-SDK-proof recovery, previous-release proof-request limits, empty-whitelist
+recovery, and state-loading defaults for missing bid acknowledgement, Monero incident, and output
+maintenance fields. Current-version exact-request replay and request-specific proof-cache recovery
+remain. This supersedes the historical compatibility results below.
+
+- Core all-target tests: 316 passed; the optional real-wallet test remained ignored.
+- SP1 all-target tests: 46 passed with
+  `--skip prover::tests::reviewed_elf_and_both_vkey_identities_are_fail_closed`, for 362 passing tests
+  across the two runs. The initial workspace run was interrupted during that expensive key-derivation
+  test; the program, SDK version, and embedded key were unchanged. Embedded-key validation and the
+  retained-proof verification test passed.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting, and `git diff --check`
+  passed. The existing `proc-macro-error2` future-compatibility warning remains.
+- Net reduction: 204 production Rust lines and 71 test lines, including comments and blank lines.
+
 ## Further fulfillment review and real-wallet compatibility (2026-11-06 UTC)
 
 Continued reviewing the startup-only RPC changes against the pre-RPC baseline, tracing signed-bid

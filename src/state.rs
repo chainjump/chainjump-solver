@@ -299,8 +299,7 @@ pub struct SwapRecord {
     pub bid_raw_transaction: Option<String>,
     /// A private writer acknowledged these exact durable bytes. This permits
     /// later nonce allocations while inclusion is pending; it is never receipt
-    /// or award evidence. Older snapshots default to requiring exact replay.
-    #[serde(default)]
+    /// or award evidence.
     pub bid_broadcast_acknowledged: bool,
     /// A canonical receipt proved that the bid transaction consumed its EVM
     /// nonce. The receipt may be reverted only during terminal nonce cleanup.
@@ -1113,9 +1112,10 @@ pub struct SolverState {
     /// Acknowledgement is monotonic and preserves the original evidence.
     bond_losses: BTreeMap<String, BondLoss>,
     /// A primary Monero failure permits recovery only, even after restart.
-    #[serde(default)]
+    /// Require the field even when null; older snapshots are unsupported.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub monero_rpc_failure: Option<MoneroRpcFailure>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) output_rebalance: Option<OutputRebalance>,
     pub swaps: BTreeMap<String, SwapRecord>,
 }
@@ -2901,7 +2901,7 @@ mod tests {
     }
 
     #[test]
-    fn old_bid_snapshots_require_acknowledgement_after_exact_replay() {
+    fn bid_snapshots_require_an_explicit_acknowledgement_field() {
         let mut record = SwapRecord::default();
         populate_bid(&mut record, 7);
         record.phase = PaymentPhase::BidBroadcast;
@@ -2912,13 +2912,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("bid_broadcast_acknowledged");
-        let restored: SwapRecord = serde_json::from_value(encoded).unwrap();
-        restored.validate().unwrap();
-        assert!(!restored.bid_broadcast_acknowledged);
-        assert!(!restored.bid_nonce_consumed);
-        let mut state = SolverState::new(&domain());
-        state.swaps.insert(SWAP.into(), restored);
-        assert!(state.ensure_new_bid_allowed().is_err());
+        assert!(serde_json::from_value::<SwapRecord>(encoded).is_err());
     }
 
     #[test]
@@ -3320,7 +3314,7 @@ mod tests {
     }
 
     #[test]
-    fn state_without_output_rebalance_field_loads_with_no_pending_maintenance() {
+    fn state_requires_an_explicit_output_rebalance_field() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("solver.json");
         StateStore::open(&path, &domain()).unwrap().save().unwrap();
@@ -3328,8 +3322,7 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         encoded.as_object_mut().unwrap().remove("output_rebalance");
         fs::write(&path, serde_json::to_vec_pretty(&encoded).unwrap()).unwrap();
-        let store = StateStore::open(&path, &domain()).unwrap();
-        assert!(store.state.output_rebalance.is_none());
+        assert!(StateStore::open(&path, &domain()).is_err());
     }
 
     #[test]
@@ -3640,11 +3633,11 @@ mod tests {
     }
 
     #[test]
-    fn existing_state_without_monero_incident_loads_but_invalid_timestamps_fail() {
-        let state = SolverState::new(&domain());
+    fn state_requires_monero_incident_field_and_valid_timestamps() {
+        let mut state = SolverState::new(&domain());
         let mut value = serde_json::to_value(&state).unwrap();
         value.as_object_mut().unwrap().remove("monero_rpc_failure");
-        let mut state: SolverState = serde_json::from_value(value).unwrap();
+        assert!(serde_json::from_value::<SolverState>(value).is_err());
         state.validate(&domain()).unwrap();
         assert!(!state.monero_rpc_halted());
         state.record_monero_rpc_failure(0);

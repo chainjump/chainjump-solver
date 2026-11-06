@@ -633,12 +633,10 @@ requests retain and recover their exact original whitelist.
 
 After a lost response, recovery filters requester history by the exact stdin URI, Succinct Network
 program hash (distinct from the BN254-compressed EVM vkey), Groth16 mode, creation window, the
-cycle/PGU pair embedded in the durable signed request, auction
-period, and the transaction's requester nonce. New requests use the current fixed release limits;
-an exact request already signed with the immediately preceding release's limits remains eligible
-for replay and history recovery without being re-signed. It records every match rather than
-rejecting duplicates. Every
-fulfilled candidate is downloaded and checked for exact public values, Groth16 route, and local
+current release's fixed cycle/PGU pair, auction period, and the transaction's requester nonce.
+Requests signed with earlier limits or an empty prover whitelist are unsupported. Recovery records
+every match rather than rejecting duplicates. Every fulfilled candidate is downloaded and checked
+for exact public values, Groth16 route, and local
 proof validity; an invalid candidate is durably rejected and the remaining candidates continue.
 `chainjump-prover adopt-request` remains a last-resort diagnostic override, not normal recovery.
 The solver does not use the SDK's unbounded artifact download. Status RPC plus streamed artifact body

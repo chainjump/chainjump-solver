@@ -14,9 +14,8 @@ to use the next durable nonce while a receipt is pending.
 
 An unacknowledged submission without a confirmed receipt, recovery error,
 confirmed bond loss, unresolved wallet preparation, ambiguous proof submission,
-or settlement broadcast still blocks new exposure. Old state snapshots without
-the acknowledgement field load conservatively and attempt exact-byte replay
-before admission reopens.
+or settlement broadcast still blocks new exposure. State snapshots must contain
+the acknowledgement field; snapshots from older releases are unsupported.
 Unacknowledged transactions retain nonce-priority recovery; rebroadcasts never
 allocate another nonce. The existing inclusion-timeout and dedicated-EOA
 assumptions remain unchanged.

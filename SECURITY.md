@@ -70,8 +70,7 @@ is durable, and output count does not imply the wallet can fund all slots or any
 
 Autonomous witness and proof files live in a state-specific directory. A bounded fulfilled-proof
 response is atomically persisted under its swap and request ID before decoding or verification, so
-restart can re-run every local proof check without relying on the remote URI. A bounded orphan SDK
-proof is also fully reverified and its EVM bytes regenerated before adoption. Terminal cleanup
+restart can re-run every local proof check without relying on the remote URI. Terminal cleanup
 removes only the exact paths and request IDs derived from that swap, and startup repeats cleanup
 interrupted by a process exit. Each artifact is completed and synced at an owner-only exact
 `.partial` path before an atomic replacement at its final path; retry removes only that exact stale

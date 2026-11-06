@@ -258,9 +258,8 @@ windows plus 60 seconds for local work. The release fixes
 the request limits at 8,000,000,000 cycles and 10,000,000,000 PGU in code. The current complete
 local guest run measured 6,504,527,758 cycles and 7,877,040,142 PGU; a fresh fulfilled release
 proof is still required before deployment.
-New requests always use that pair. Restart recovery may replay and history-match an exact request
-already signed by the preceding release with its former 6,500,000,000-cycle and
-8,000,000,000-PGU pair; it never rewrites that authorization under the new limits.
+New requests and restart recovery require that same release pair. Requests signed with earlier
+resource limits are unsupported; drain all swaps before upgrading.
 
 `policy.minimum_settlement_window_seconds` and `policy.maximum_difficulty_multiplier` are
 operator-selectable admission limits. The minimum window must cover the award/payment/proof path,
@@ -634,9 +633,9 @@ proceeding.
 Witness and proof artifacts are first written and synced at exact `.partial` paths, then atomically
 replace the final path followed by a parent-directory sync. Each bounded SP1 response is likewise
 saved as an exact request-specific `.network-proof` before decoding. Restart prefers that copy,
-repeats every local proof check, and regenerates the SDK and EVM files; a fully written orphan SDK
-proof is a bounded, fully reverified fallback. A retry removes only its own interrupted partial
-before rebuilding. The sibling `<state filename>.artifacts` directory is an exclusive namespace:
+repeats every local proof check, and regenerates the SDK and EVM files. A retry removes only its
+own interrupted partial before rebuilding. The sibling `<state filename>.artifacts` directory is
+an exclusive namespace:
 configuration loading rejects the configuration, state, signer/requester keys, wallet password,
 reviewed ELF, or log file inside it and rejects an existing symlink in its place. Before writing,
 the solver also rejects a final or partial path already recorded for another durable swap, including
@@ -778,11 +777,10 @@ stalled payment to no additional Monero daemon.
 
 Proof recovery is automatic too. Stdin is uploaded before the paid boundary, then every attempt
 durably records its exact signed `RequestProof` bytes, fixed requester nonce, start, deadline, base
-fee, price cap, and configured prover whitelist before invocation. New requests use the explicit
-nonempty whitelist in `[proof]`; an older persisted request is recovered with its originally signed
-list, including a legacy open list, rather than being rewritten. The SP1 SDK's retrying high-level
-request method is deliberately not used. A crash before invocation leaves a provably prepared
-request which recovery sends; once invocation begins, the attempt remains ambiguous until a direct
+fee, price cap, and configured prover whitelist before invocation. New and recovered requests
+require a nonempty whitelist. Recovery reuses the exact signed list without rewriting it. The SP1
+SDK's retrying high-level request method is deliberately not used. A crash before invocation leaves
+a provably prepared request which recovery sends; once invocation begins, the attempt remains ambiguous until a direct
 response or exact history match.
 Recovery may retransmit only the identical signed bytes and never allocates a fresh nonce for that
 attempt. The shared SP1 client is acquired before the request start/deadline are chosen and remains

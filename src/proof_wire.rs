@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use prost::Message as _;
 
 use crate::{
-    MAX_PROOF_NETWORK_URI_BYTES, MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
+    CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_PGU_LIMIT, MAX_PROOF_NETWORK_URI_BYTES,
+    MAX_SIGNED_PROOF_REQUEST_BYTES, PROOF_REQUEST_DOMAIN_BYTES,
 };
 
 const BINARY_MESSAGE_FORMAT: i32 = 1;
@@ -94,6 +95,8 @@ pub(crate) fn validate_durable_signed_request(
         request.format == BINARY_MESSAGE_FORMAT
             && request.signature.len() == NETWORK_SIGNATURE_BYTES
             && body.stdin_uri == expected_stdin_uri
+            && body.cycle_limit == CHAINJUMP_CYCLE_LIMIT
+            && body.gas_limit == CHAINJUMP_PGU_LIMIT
             && body.domain.len() == PROOF_REQUEST_DOMAIN_BYTES
             && body.auctioneer.len() == EVM_ADDRESS_BYTES
             && body.executor.len() == EVM_ADDRESS_BYTES
@@ -110,13 +113,11 @@ pub(crate) fn validate_durable_signed_request(
     Ok(())
 }
 
-/// Empty remains accepted for crash recovery of proof requests persisted by
-/// solver releases which predate the configured whitelist. Every new request
-/// is required to contain a nonempty list by the SP1 integration crate.
 fn prover_whitelist_has_valid_shape(whitelist: &[Vec<u8>]) -> bool {
-    whitelist
-        .iter()
-        .all(|address| address.len() == EVM_ADDRESS_BYTES)
+    !whitelist.is_empty()
+        && whitelist
+            .iter()
+            .all(|address| address.len() == EVM_ADDRESS_BYTES)
         && whitelist
             .iter()
             .map(Vec::as_slice)
@@ -142,8 +143,8 @@ pub(crate) fn signed_test_request(
             strategy: 3,
             stdin_uri: stdin_uri.into(),
             deadline: 200,
-            cycle_limit: 1,
-            gas_limit: 1,
+            cycle_limit: CHAINJUMP_CYCLE_LIMIT,
+            gas_limit: CHAINJUMP_PGU_LIMIT,
             min_auction_period: 1,
             whitelist: vec![vec![0x99; EVM_ADDRESS_BYTES]],
             domain: vec![0; domain_length],
@@ -159,4 +160,28 @@ pub(crate) fn signed_test_request(
         }),
     };
     format!("0x{}", hex::encode(request.encode_to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_requests_require_current_limits_and_a_nonempty_whitelist() {
+        let uri = "stdins/test";
+        let signed = signed_test_request(uri, 32, 65);
+        let encoded = hex::decode(signed.strip_prefix("0x").unwrap()).unwrap();
+        validate_durable_signed_request(&encoded, uri).unwrap();
+
+        let mutations: [fn(&mut RequestProofRequestBody); 3] = [
+            |body| body.cycle_limit = 6_500_000_000,
+            |body| body.gas_limit = 8_000_000_000,
+            |body| body.whitelist.clear(),
+        ];
+        for mutate in mutations {
+            let mut request = RequestProofRequest::decode(encoded.as_slice()).unwrap();
+            mutate(request.body.as_mut().unwrap());
+            assert!(validate_durable_signed_request(&request.encode_to_vec(), uri).is_err());
+        }
+    }
 }

@@ -190,10 +190,7 @@ mod tests {
             hex::encode(Sha256::digest(proof_bytes)),
             "29ef3bdbd1795bc11d155f985dfd92680a02120e336e2598a99bda00c53c0830"
         );
-        let proof: SP1ProofWithPublicValues =
-            crate::proof_network::decode_saved_sdk_proof_bounded(proof_bytes.to_vec())
-                .await
-                .unwrap();
+        let proof: SP1ProofWithPublicValues = bincode::deserialize(proof_bytes).unwrap();
         let journal = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../chainjump/evidence/current-network-proof/public-values.hex"

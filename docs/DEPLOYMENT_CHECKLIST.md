@@ -51,8 +51,8 @@ repository's isolated testing-only requester is not part of this production solv
 
 ## 3. Deploy and bind the immutable contract
 
-- Use a new v0.5 deployment and its matching solver release. Finish old deployments' swaps with
-  their matching release; journals and witness state without an output key cannot migrate.
+- Use a new v0.5 deployment and its matching solver release. State and witness data from earlier
+  releases are unsupported.
 - The deployment must include the recipient-bound output nullifier:
   `usedOutputKey(bytes32)` takes `keccak256(abi.encode(recipientAddress, outputKey))`.
   Its unchanged selector does not distinguish the earlier raw-key behavior. Pin the reviewed
@@ -275,8 +275,7 @@ repository's isolated testing-only requester is not part of this production solv
   `.partial`, never accepts a partial final artifact, and regenerates it. For each paid-attempt slot,
   hard-kill after the bounded response is installed and after each final proof file is installed but
   before `ProofReady`; make the remote URI unavailable and confirm restart re-verifies the local
-  request-specific response. Also confirm a complete orphan SDK proof is bounded, fully reverified,
-  and used to regenerate EVM bytes. Rehearse exact per-swap cleanup, a crash between the terminal
+  request-specific response. Rehearse exact per-swap cleanup, a crash between the terminal
   save and cleanup, after artifact unlink but before the artifact-directory sync, and after removing
   an empty artifact directory but before syncing its parent. Inject unlink and directory-sync
   failures and verify the terminal record remains scheduled until a retry durably completes cleanup.

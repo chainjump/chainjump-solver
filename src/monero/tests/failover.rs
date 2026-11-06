@@ -149,7 +149,7 @@ async fn startup_qualification_is_once_only_and_transaction_paths_never_probe() 
         );
     }
     daemon.ensure_suitable_for_new_bids().await.unwrap();
-    daemon.wallet_endpoint().await.unwrap();
+    daemon.pin().unwrap();
     assert_eq!(block_reads.load(Ordering::Relaxed), 2);
     state
         .session()
@@ -213,7 +213,7 @@ async fn recovery_skips_relay_that_falls_behind_after_qualification() {
         daemon.info().await.unwrap().height,
         fixture.payment_height + 6
     );
-    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, current.url);
+    assert_eq!(daemon.pin().unwrap().url().clone(), current.url);
     assert!(state.session().unwrap().state.monero_rpc_halted());
     // Reject the stale response using data already requested, without full probes.
     assert_eq!(block_reads.load(Ordering::Relaxed), 3);
@@ -254,12 +254,12 @@ async fn height_disagreement_invalidates_early_qualification_results() {
         // Startup results are published as one batch, so a fast stale
         // endpoint cannot become eligible before the height comparison.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(daemon.wallet_endpoint().await.is_err());
+        assert!(daemon.pin().is_err());
         release.send(()).unwrap();
         assert!(refresh.await.unwrap().is_err());
         assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
         assert!(state.session().unwrap().state.monero_rpc_halted());
-        assert_eq!(daemon.wallet_endpoint().await.unwrap().0, current.url);
+        assert_eq!(daemon.pin().unwrap().url().clone(), current.url);
         assert_eq!(
             daemon.info().await.unwrap().height,
             current_fixture.payment_height + 1
@@ -292,7 +292,6 @@ async fn qualified_fallback_retries_ordinary_rpc_after_http_outage() {
     down.store(true, Ordering::Relaxed);
     assert!(daemon.info().await.is_err());
     down.store(false, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(31)).await;
     assert_eq!(
         daemon.info().await.unwrap().height,
         fixture.payment_height + 1
@@ -328,13 +327,11 @@ async fn primary_is_never_reselected_while_halted_even_if_every_relay_fails() {
     daemon.initialize_suitability().await.unwrap();
     primary_down.store(true, Ordering::Relaxed);
     daemon.info().await.unwrap();
-    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, relay.url);
+    assert_eq!(daemon.pin().unwrap().url().clone(), relay.url);
     let reads = primary_reads.load(Ordering::Relaxed);
     primary_down.store(false, Ordering::Relaxed);
     relay_down.store(true, Ordering::Relaxed);
-    // Even after the old primary cooldown would have expired, it cannot be
-    // reused as a last resort. Existing work waits for an approved fallback.
-    tokio::time::sleep(Duration::from_secs(31)).await;
+    // A returned primary is never reused, even when every fallback fails.
     assert!(daemon.info().await.is_err());
     assert_eq!(primary_reads.load(Ordering::Relaxed), reads);
     assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
@@ -351,9 +348,36 @@ async fn primary_is_never_reselected_while_halted_even_if_every_relay_fails() {
         daemon.info().await.unwrap().height,
         fixture.payment_height + 1
     );
-    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, relay.url);
+    assert_eq!(daemon.pin().unwrap().url().clone(), relay.url);
     assert_eq!(primary_reads.load(Ordering::Relaxed), reads);
     assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+}
+
+#[tokio::test]
+async fn startup_primary_outage_can_roll_past_a_relay_that_fails_its_first_read() {
+    let fixture = Arc::new(network_fixture());
+    let failed = Arc::new(AtomicBool::new(false));
+    let primary = MockRpc::new(|_| None);
+    let relay = MockRpc::new({
+        let fixture = Arc::clone(&fixture);
+        let failed = Arc::clone(&failed);
+        move |request| {
+            (!failed.load(Ordering::Relaxed)).then(|| primary_response(request, &fixture))
+        }
+    });
+    let backup = MockRpc::healthy(Arc::clone(&fixture));
+    let config = configuration(&primary, &[&relay, &backup]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.initialize_suitability().await.is_err());
+    failed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert_eq!(daemon.pin().unwrap().url(), &backup.url);
     assert!(state.session().unwrap().state.monero_rpc_halted());
 }
 
@@ -450,34 +474,39 @@ async fn fast_relay_failure_cannot_cancel_primary_failure_detection() {
 
 #[tokio::test]
 async fn ordinary_work_wait_does_not_fail_over_or_latch_primary_failure() {
-    let fixture = Arc::new(network_fixture());
-    let primary = MockRpc::healthy(Arc::clone(&fixture));
-    let relay = MockRpc::healthy(fixture);
+    let mut fixture = network_fixture();
+    fixture.statement.randomx_difficulty = 2;
+    let fixture = Arc::new(fixture);
+    let primary = MockRpc::new({
+        let fixture = Arc::clone(&fixture);
+        move |request| {
+            let mut response: Value =
+                serde_json::from_str(&primary_response(request, &fixture)).unwrap();
+            if response["result"]["block_header"].is_object() {
+                response["result"]["block_header"]["pow_hash"] = json!("ff".repeat(32));
+            }
+            Some(response.to_string())
+        }
+    });
+    let relay = MockRpc::healthy(Arc::clone(&fixture));
     let config = configuration(&primary, &[&relay]);
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
     daemon.initialize_suitability().await.unwrap();
-    let attempts = AtomicUsize::new(0);
-    let result: Result<()> = daemon
-        .with_endpoint(|_| {
-            attempts.fetch_add(1, Ordering::Relaxed);
-            async {
-                Err(QualifyingWorkPending {
-                    current_tip: 100,
-                    maximum_height: 164,
-                }
-                .into())
-            }
-        })
+    let endpoint = daemon.pin().unwrap();
+    let result = WitnessBuilder::new(&endpoint)
+        .build(
+            fixture.statement.clone(),
+            fixture.payment_txid,
+            &fixture.proof_text,
+        )
         .await;
-    assert!(
-        result
-            .unwrap_err()
-            .downcast_ref::<QualifyingWorkPending>()
-            .is_some()
-    );
-    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    let Err(error) = result else {
+        panic!("work should remain pending")
+    };
+    assert!(error.downcast_ref::<QualifyingWorkPending>().is_some());
+    assert_eq!(daemon.pin().unwrap().url(), &primary.url);
     state
         .session()
         .unwrap()
@@ -592,19 +621,25 @@ async fn witness_restarts_on_one_qualified_relay_after_primary_fails_mid_read() 
     let primary_before = primary_transactions.load(Ordering::Relaxed);
     let relay_before = relay_transactions.load(Ordering::Relaxed);
     break_block.store(true, Ordering::Relaxed);
-    let prepared = daemon
-        .with_endpoint(|endpoint| {
-            let fixture = Arc::clone(&fixture);
-            async move {
-                WitnessBuilder::new(&endpoint)
-                    .build(
-                        fixture.statement.clone(),
-                        fixture.payment_txid,
-                        &fixture.proof_text,
-                    )
-                    .await
-            }
-        })
+    let endpoint = daemon.pin().unwrap();
+    assert!(
+        WitnessBuilder::new(&endpoint)
+            .build(
+                fixture.statement.clone(),
+                fixture.payment_txid,
+                &fixture.proof_text
+            )
+            .await
+            .is_err()
+    );
+    // The existing recovery loop starts the whole witness again on the fallback.
+    let endpoint = daemon.pin().unwrap();
+    let prepared = WitnessBuilder::new(&endpoint)
+        .build(
+            fixture.statement.clone(),
+            fixture.payment_txid,
+            &fixture.proof_text,
+        )
         .await
         .unwrap();
     assert_eq!(prepared.public_values.txid, fixture.payment_txid);
@@ -653,7 +688,7 @@ async fn recovery_skips_reachable_but_incapable_relay_and_acknowledgement_requir
         daemon.info().await.unwrap().height,
         fixture.payment_height + 1
     );
-    assert_eq!(daemon.wallet_endpoint().await.unwrap().0, capable.url);
+    assert_eq!(daemon.pin().unwrap().url().clone(), capable.url);
     assert!(daemon.acknowledge_primary_failure().await.is_err());
     assert!(state.session().unwrap().state.monero_rpc_halted());
 }
@@ -741,17 +776,16 @@ async fn wallet_daemon_selection_precedes_the_final_payment_deadline_check() {
             Some(json_rpc_result(&body, result))
         }
     });
-    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None)
-        .unwrap()
-        .with_daemon(daemon);
+    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap();
     let expired: Result<String> = async {
-        let prepared = wallet.prepare_relay().await?;
+        let operation = crate::operation::acquire_monero_operation().await;
+        wallet.set_daemon(&daemon, &operation).await?;
         ensure_before_settlement_deadline(
             U256::from(100),
             clock.load(Ordering::Relaxed) as u64,
             "relay",
         )?;
-        prepared.send("aabb").await
+        wallet.relay_transfer("aabb").await
     }
     .await;
     assert!(
@@ -765,7 +799,8 @@ async fn wallet_daemon_selection_precedes_the_final_payment_deadline_check() {
 
     expire_during_selection.store(false, Ordering::Relaxed);
     clock.store(99, Ordering::Relaxed);
-    let prepared = wallet.prepare_relay().await.unwrap();
+    let operation = crate::operation::acquire_monero_operation().await;
+    wallet.set_daemon(&daemon, &operation).await.unwrap();
     ensure_before_settlement_deadline(
         U256::from(100),
         clock.load(Ordering::Relaxed) as u64,
@@ -775,7 +810,7 @@ async fn wallet_daemon_selection_precedes_the_final_payment_deadline_check() {
     // Any hidden selection after this final check would expire the payment.
     expire_during_selection.store(true, Ordering::Relaxed);
     assert_eq!(
-        prepared.send("aabb").await.unwrap(),
+        wallet.relay_transfer("aabb").await.unwrap(),
         fixture.payment_txid_hex
     );
     assert_eq!(
@@ -827,36 +862,31 @@ async fn wallet_reapplies_fallback_after_restart_and_serializes_selection_with_e
             Some(json_rpc_result(&body, result))
         }
     });
-    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None)
-        .unwrap()
-        .with_daemon(daemon);
+    let wallet = MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap();
+    wallet.select_daemon(&daemon).await.unwrap();
     wallet.height().await.unwrap();
     // Simulate a wallet restart reverting its daemon configuration.
     *selected.lock().unwrap() = primary.url.to_string();
     calls.lock().unwrap().clear();
-    let (sent, height) = tokio::join!(wallet.relay_transfer("aabb"), wallet.height());
+    let send = async {
+        let operation = crate::operation::acquire_monero_operation().await;
+        wallet.set_daemon(&daemon, &operation).await?;
+        wallet.relay_transfer("aabb").await
+    };
+    let read = async {
+        let operation = crate::operation::acquire_monero_operation().await;
+        wallet.set_daemon(&daemon, &operation).await?;
+        wallet.height().await
+    };
+    let (sent, height) = tokio::join!(send, read);
     assert_eq!(sent.unwrap(), fixture.payment_txid_hex);
     assert_eq!(height.unwrap(), fixture.payment_height + 1);
-    // Recovery may resend exact metadata, but must never construct a fresh
-    // payment or maintenance transaction through the selected relay.
     assert!(
-        wallet
-            .prepare_transfer(&crate::rpc::TransferRequest {
-                address: "must-not-be-sent",
-                amount: 1,
-                priority: 2,
-            })
-            .await
-            .is_err()
-    );
-    assert!(
-        wallet
-            .prepare_sweep_single(&crate::rpc::SweepSingleRequest {
-                address: "must-not-be-sent",
-                key_image: "must-not-be-sent",
-                priority: 2,
-            })
-            .await
+        state
+            .session()
+            .unwrap()
+            .state
+            .ensure_new_bid_allowed()
             .is_err()
     );
     let calls = calls.lock().unwrap();

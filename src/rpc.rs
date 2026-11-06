@@ -44,6 +44,10 @@ pub struct HttpJsonClient {
 }
 
 impl HttpJsonClient {
+    pub(crate) fn url(&self) -> &Url {
+        &self.base_url
+    }
+
     pub fn new(base_url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -268,158 +272,153 @@ struct JsonRpcError {
     data: Option<Value>,
 }
 
-/// Monero daemon endpoint.
-#[derive(Clone)]
-pub(crate) struct DaemonEndpoint {
-    http: HttpJsonClient,
-}
-
-impl DaemonEndpoint {
-    pub fn new(url: Url) -> Result<Self> {
-        Ok(Self {
-            http: HttpJsonClient::new(url, None)?,
-        })
-    }
-
-    pub(crate) fn url(&self) -> &Url {
-        &self.http.base_url
-    }
-
+impl MoneroDaemon {
     pub async fn info(&self) -> Result<DaemonInfo> {
-        let info: DaemonInfo = self.http.endpoint("get_info", &json!({})).await?;
-        validate_status(&info.status, info.untrusted)?;
-        ensure!(info.mainnet, "Monero daemon is not on mainnet");
-        ensure!(!info.busy_syncing, "Monero daemon is still syncing");
-        ensure!(
-            info.synchronized,
-            "Monero daemon does not report synchronized state"
-        );
-        ensure!(
-            info.height != 0,
-            "Monero daemon returned zero blockchain height"
-        );
-        ensure!(
-            is_hash(&info.top_block_hash),
-            "Monero daemon returned a malformed top block hash"
-        );
-        tracing::debug!(
-            event = "monero_daemon_info_validated",
-            chain.height = info.height,
-            chain.target_height = info.target_height,
-            chain.top_block_hash = info.top_block_hash,
-            chain.mainnet = info.mainnet,
-            chain.synchronized = info.synchronized,
-            "validated trusted Monero daemon status"
-        );
-        Ok(info)
+        self.request(|daemon| async move {
+            let info: DaemonInfo = daemon.http.endpoint("get_info", &json!({})).await?;
+            validate_status(&info.status, info.untrusted)?;
+            ensure!(info.mainnet, "Monero daemon is not on mainnet");
+            ensure!(!info.busy_syncing, "Monero daemon is still syncing");
+            ensure!(
+                info.synchronized,
+                "Monero daemon does not report synchronized state"
+            );
+            ensure!(
+                info.height != 0,
+                "Monero daemon returned zero blockchain height"
+            );
+            ensure!(
+                is_hash(&info.top_block_hash),
+                "Monero daemon returned a malformed top block hash"
+            );
+            tracing::debug!(
+                event = "monero_daemon_info_validated",
+                chain.height = info.height,
+                chain.target_height = info.target_height,
+                chain.top_block_hash = info.top_block_hash,
+                chain.mainnet = info.mainnet,
+                chain.synchronized = info.synchronized,
+                "validated trusted Monero daemon status"
+            );
+            daemon.observe_tip(info.height - 1)?;
+            Ok(info)
+        })
+        .await
     }
 
     pub async fn block(&self, height: u64, fill_pow_hash: bool) -> Result<DaemonBlock> {
-        let result: GetBlockResult = self
-            .http
-            .json_rpc(
-                "get_block",
-                json!({"height": height, "fill_pow_hash": fill_pow_hash}),
-            )
-            .await?;
-        validate_status(&result.status, result.untrusted)?;
-        let decoded: BlockJson =
-            serde_json::from_str(&result.json).context("decoding daemon's embedded block JSON")?;
-        ensure!(
-            result.block_header.height == height,
-            "daemon returned the wrong block height"
-        );
-        ensure!(
-            decoded.major_version == result.block_header.major_version,
-            "block version mismatch"
-        );
-        ensure!(
-            decoded.minor_version == result.block_header.minor_version,
-            "block minor version mismatch"
-        );
-        ensure!(
-            decoded.timestamp == result.block_header.timestamp,
-            "block timestamp mismatch"
-        );
-        ensure!(
-            decoded.prev_id == result.block_header.prev_hash,
-            "block previous hash mismatch"
-        );
-        ensure!(
-            decoded.nonce == result.block_header.nonce,
-            "block nonce mismatch"
-        );
-        ensure!(
-            u64::try_from(decoded.tx_hashes.len()).context("block transaction count overflow")?
-                == result.block_header.num_txes,
-            "block transaction count mismatch"
-        );
-        ensure!(
-            result
-                .miner_tx_hash
-                .eq_ignore_ascii_case(&result.block_header.miner_tx_hash),
-            "miner transaction hash mismatch"
-        );
-        let block = DaemonBlock {
-            height,
-            blob_hex: result.blob,
-            block_hash: result.block_header.hash,
-            major_version: result.block_header.major_version,
-            minor_version: result.block_header.minor_version,
-            timestamp: result.block_header.timestamp,
-            previous_hash: result.block_header.prev_hash,
-            nonce: result.block_header.nonce,
-            miner_tx_hash: result.miner_tx_hash,
-            tx_hashes: decoded.tx_hashes,
-            pow_hash: nonempty(result.block_header.pow_hash),
-            wide_difficulty: result.block_header.wide_difficulty,
-            orphan: result.block_header.orphan_status,
-        };
-        if fill_pow_hash {
+        self.request(|daemon| async move {
+            let result: GetBlockResult = daemon
+                .http
+                .json_rpc(
+                    "get_block",
+                    json!({"height": height, "fill_pow_hash": fill_pow_hash}),
+                )
+                .await?;
+            validate_status(&result.status, result.untrusted)?;
+            let decoded: BlockJson = serde_json::from_str(&result.json)
+                .context("decoding daemon's embedded block JSON")?;
             ensure!(
-                block.pow_hash.as_deref().is_some_and(is_hash),
-                "daemon omitted or malformed requested RandomX PoW hash"
+                result.block_header.height == height,
+                "daemon returned the wrong block height"
             );
-        }
-        tracing::debug!(
-            event = "monero_block_validated",
-            block.height = block.height,
-            block.hash = block.block_hash,
-            block.timestamp = block.timestamp,
-            block.transaction_count = block.tx_hashes.len(),
-            block.orphan = block.orphan,
-            block.pow_hash_requested = fill_pow_hash,
-            block.pow_hash_present = block.pow_hash.is_some(),
-            block.wide_difficulty = block.wide_difficulty,
-            "validated trusted Monero block"
-        );
-        Ok(block)
+            ensure!(
+                decoded.major_version == result.block_header.major_version,
+                "block version mismatch"
+            );
+            ensure!(
+                decoded.minor_version == result.block_header.minor_version,
+                "block minor version mismatch"
+            );
+            ensure!(
+                decoded.timestamp == result.block_header.timestamp,
+                "block timestamp mismatch"
+            );
+            ensure!(
+                decoded.prev_id == result.block_header.prev_hash,
+                "block previous hash mismatch"
+            );
+            ensure!(
+                decoded.nonce == result.block_header.nonce,
+                "block nonce mismatch"
+            );
+            ensure!(
+                u64::try_from(decoded.tx_hashes.len())
+                    .context("block transaction count overflow")?
+                    == result.block_header.num_txes,
+                "block transaction count mismatch"
+            );
+            ensure!(
+                result
+                    .miner_tx_hash
+                    .eq_ignore_ascii_case(&result.block_header.miner_tx_hash),
+                "miner transaction hash mismatch"
+            );
+            let block = DaemonBlock {
+                height,
+                blob_hex: result.blob,
+                block_hash: result.block_header.hash,
+                major_version: result.block_header.major_version,
+                minor_version: result.block_header.minor_version,
+                timestamp: result.block_header.timestamp,
+                previous_hash: result.block_header.prev_hash,
+                nonce: result.block_header.nonce,
+                miner_tx_hash: result.miner_tx_hash,
+                tx_hashes: decoded.tx_hashes,
+                pow_hash: nonempty(result.block_header.pow_hash),
+                wide_difficulty: result.block_header.wide_difficulty,
+                orphan: result.block_header.orphan_status,
+            };
+            if fill_pow_hash {
+                ensure!(
+                    block.pow_hash.as_deref().is_some_and(is_hash),
+                    "daemon omitted or malformed requested RandomX PoW hash"
+                );
+            }
+            tracing::debug!(
+                event = "monero_block_validated",
+                block.height = block.height,
+                block.hash = block.block_hash,
+                block.timestamp = block.timestamp,
+                block.transaction_count = block.tx_hashes.len(),
+                block.orphan = block.orphan,
+                block.pow_hash_requested = fill_pow_hash,
+                block.pow_hash_present = block.pow_hash.is_some(),
+                block.wide_difficulty = block.wide_difficulty,
+                "validated trusted Monero block"
+            );
+            Ok(block)
+        })
+        .await
     }
 
     pub async fn header(&self, height: u64, fill_pow_hash: bool) -> Result<BlockHeader> {
-        let result: GetHeaderResult = self
-            .http
-            .json_rpc(
-                "get_block_header_by_height",
-                json!({"height": height, "fill_pow_hash": fill_pow_hash}),
-            )
-            .await?;
-        validate_status(&result.status, result.untrusted)?;
-        ensure!(
-            result.block_header.height == height,
-            "daemon returned the wrong block height"
-        );
-        tracing::debug!(
-            event = "monero_block_header_validated",
-            block.height = result.block_header.height,
-            block.hash = result.block_header.hash,
-            block.timestamp = result.block_header.timestamp,
-            block.orphan = result.block_header.orphan_status,
-            block.pow_hash_requested = fill_pow_hash,
-            block.wide_difficulty = result.block_header.wide_difficulty,
-            "validated trusted Monero block header"
-        );
-        Ok(result.block_header)
+        self.request(|daemon| async move {
+            let result: GetHeaderResult = daemon
+                .http
+                .json_rpc(
+                    "get_block_header_by_height",
+                    json!({"height": height, "fill_pow_hash": fill_pow_hash}),
+                )
+                .await?;
+            validate_status(&result.status, result.untrusted)?;
+            ensure!(
+                result.block_header.height == height,
+                "daemon returned the wrong block height"
+            );
+            tracing::debug!(
+                event = "monero_block_header_validated",
+                block.height = result.block_header.height,
+                block.hash = result.block_header.hash,
+                block.timestamp = result.block_header.timestamp,
+                block.orphan = result.block_header.orphan_status,
+                block.pow_hash_requested = fill_pow_hash,
+                block.wide_difficulty = result.block_header.wide_difficulty,
+                "validated trusted Monero block header"
+            );
+            Ok(result.block_header)
+        })
+        .await
     }
 
     pub async fn transactions(
@@ -427,44 +426,47 @@ impl DaemonEndpoint {
         hashes: &[String],
         prune: bool,
     ) -> Result<Vec<DaemonTransaction>> {
-        ensure!(!hashes.is_empty(), "transaction request must not be empty");
-        let result: GetTransactionsResult = self
-            .http
-            .endpoint(
-                "get_transactions",
-                &json!({
-                    "txs_hashes": hashes,
-                    "decode_as_json": false,
-                    "prune": prune,
-                    // Monero leaves `as_hex` empty whenever `split` is true.
-                    // Payment transactions need the split-pruned form. A
-                    // miner transaction is requested unsplit, although some
-                    // monerod releases still put its complete (non-prunable)
-                    // coinbase blob in `pruned_as_hex`.
-                    "split": prune,
-                }),
-            )
-            .await?;
-        validate_status(&result.status, result.untrusted)?;
-        ensure!(
-            result.missed_tx.is_empty(),
-            "daemon did not find transactions: {:?}",
-            result.missed_tx
-        );
-        ensure!(
-            result.txs.len() == hashes.len(),
-            "daemon returned the wrong transaction count"
-        );
-        tracing::debug!(
-            event = "monero_transactions_validated",
-            transaction.count = result.txs.len(),
-            transaction.pruned = prune,
-            transaction.pool_count = result.txs.iter().filter(|tx| tx.in_pool).count(),
-            transaction.double_spend_count =
-                result.txs.iter().filter(|tx| tx.double_spend_seen).count(),
-            "validated requested Monero transactions"
-        );
-        Ok(result.txs)
+        self.request(|daemon| async move {
+            ensure!(!hashes.is_empty(), "transaction request must not be empty");
+            let result: GetTransactionsResult = daemon
+                .http
+                .endpoint(
+                    "get_transactions",
+                    &json!({
+                        "txs_hashes": hashes,
+                        "decode_as_json": false,
+                        "prune": prune,
+                        // Monero leaves `as_hex` empty whenever `split` is true.
+                        // Payment transactions need the split-pruned form. A
+                        // miner transaction is requested unsplit, although some
+                        // monerod releases still put its complete (non-prunable)
+                        // coinbase blob in `pruned_as_hex`.
+                        "split": prune,
+                    }),
+                )
+                .await?;
+            validate_status(&result.status, result.untrusted)?;
+            ensure!(
+                result.missed_tx.is_empty(),
+                "daemon did not find transactions: {:?}",
+                result.missed_tx
+            );
+            ensure!(
+                result.txs.len() == hashes.len(),
+                "daemon returned the wrong transaction count"
+            );
+            tracing::debug!(
+                event = "monero_transactions_validated",
+                transaction.count = result.txs.len(),
+                transaction.pruned = prune,
+                transaction.pool_count = result.txs.iter().filter(|tx| tx.in_pool).count(),
+                transaction.double_spend_count =
+                    result.txs.iter().filter(|tx| tx.double_spend_seen).count(),
+                "validated requested Monero transactions"
+            );
+            Ok(result.txs)
+        })
+        .await
     }
 
     /// Observe one exact transaction without treating a well-formed `missed_tx`
@@ -476,61 +478,64 @@ impl DaemonEndpoint {
         hash: &str,
         prune: bool,
     ) -> Result<Option<DaemonTransaction>> {
-        ensure!(
-            is_hash(hash) && hash == hash.to_ascii_lowercase(),
-            "observed Monero transaction ID must be canonical lowercase hex"
-        );
-        let result: GetTransactionsResult = self
-            .http
-            .endpoint(
-                "get_transactions",
-                &json!({
-                    "txs_hashes": [hash],
-                    "decode_as_json": false,
-                    "prune": prune,
-                    "split": prune,
-                }),
-            )
-            .await?;
-        validate_status(&result.status, result.untrusted)?;
+        self.request(|daemon| async move {
+            ensure!(
+                is_hash(hash) && hash == hash.to_ascii_lowercase(),
+                "observed Monero transaction ID must be canonical lowercase hex"
+            );
+            let result: GetTransactionsResult = daemon
+                .http
+                .endpoint(
+                    "get_transactions",
+                    &json!({
+                        "txs_hashes": [hash],
+                        "decode_as_json": false,
+                        "prune": prune,
+                        "split": prune,
+                    }),
+                )
+                .await?;
+            validate_status(&result.status, result.untrusted)?;
 
-        let transaction = match (result.txs.as_slice(), result.missed_tx.as_slice()) {
-            ([transaction], []) => {
-                ensure!(
-                    transaction.tx_hash == hash,
-                    "daemon returned a different observed transaction"
-                );
-                ensure!(
-                    transaction.in_pool || transaction.block_height != 0,
-                    "daemon returned an observed transaction that is neither pooled nor included"
-                );
-                // `monerod` omits `block_height` from an in-pool transaction's
-                // JSON representation, so serde's field default represents the
-                // missing inclusion height as zero.
-                ensure!(
-                    !transaction.in_pool || transaction.block_height == 0,
-                    "daemon returned a pooled transaction with an inclusion height"
-                );
-                Some(transaction.clone())
-            }
-            ([], [missed]) => {
-                ensure!(
-                    missed == hash,
-                    "daemon reported a different missing transaction"
-                );
-                None
-            }
-            _ => bail!("daemon returned inconsistent exact-transaction observation counts"),
-        };
-        tracing::debug!(
-            event = "monero_transaction_observation_validated",
-            payment.txid = hash,
-            payment.found = transaction.is_some(),
-            payment.in_pool = transaction.as_ref().is_some_and(|tx| tx.in_pool),
-            payment.block_height = transaction.as_ref().map(|tx| tx.block_height),
-            "validated one exact Monero transaction observation"
-        );
-        Ok(transaction)
+            let transaction = match (result.txs.as_slice(), result.missed_tx.as_slice()) {
+                ([transaction], []) => {
+                    ensure!(
+                        transaction.tx_hash == hash,
+                        "daemon returned a different observed transaction"
+                    );
+                    ensure!(
+                        transaction.in_pool || transaction.block_height != 0,
+                        "daemon returned an observed transaction that is neither pooled nor included"
+                    );
+                    // `monerod` omits `block_height` from an in-pool transaction's
+                    // JSON representation, so serde's field default represents the
+                    // missing inclusion height as zero.
+                    ensure!(
+                        !transaction.in_pool || transaction.block_height == 0,
+                        "daemon returned a pooled transaction with an inclusion height"
+                    );
+                    Some(transaction.clone())
+                }
+                ([], [missed]) => {
+                    ensure!(
+                        missed == hash,
+                        "daemon reported a different missing transaction"
+                    );
+                    None
+                }
+                _ => bail!("daemon returned inconsistent exact-transaction observation counts"),
+            };
+            tracing::debug!(
+                event = "monero_transaction_observation_validated",
+                payment.txid = hash,
+                payment.found = transaction.is_some(),
+                payment.in_pool = transaction.as_ref().is_some_and(|tx| tx.in_pool),
+                payment.block_height = transaction.as_ref().map(|tx| tx.block_height),
+                "validated one exact Monero transaction observation"
+            );
+            Ok(transaction)
+        })
+        .await
     }
 
     /// Return the trusted daemon's status for every exact payment input key
@@ -540,157 +545,138 @@ impl DaemonEndpoint {
         &self,
         key_images: &[String],
     ) -> Result<Vec<KeyImageSpentStatus>> {
-        ensure!(
-            !key_images.is_empty(),
-            "key-image request must not be empty"
-        );
-        let mut unique = std::collections::HashSet::new();
-        for key_image in key_images {
-            ensure_key_image(key_image)?;
+        self.request(|daemon| async move {
             ensure!(
-                unique.insert(key_image),
-                "key-image request contains a duplicate"
+                !key_images.is_empty(),
+                "key-image request must not be empty"
             );
-        }
-        let result: IsKeyImageSpentResult = self
-            .http
-            .endpoint("is_key_image_spent", &json!({"key_images": key_images}))
-            .await?;
-        validate_status(&result.status, result.untrusted)?;
-        ensure!(
-            result.spent_status.len() == key_images.len(),
-            "daemon returned the wrong key-image status count"
-        );
-        let statuses = result
-            .spent_status
-            .into_iter()
-            .map(|status| match status {
-                0 => Ok(KeyImageSpentStatus::Unspent),
-                1 => Ok(KeyImageSpentStatus::SpentInBlockchain),
-                2 => Ok(KeyImageSpentStatus::SpentInPool),
-                _ => bail!("daemon returned an unknown key-image spent status"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        tracing::debug!(
-            event = "monero_key_image_statuses_validated",
-            input.count = statuses.len(),
-            input.unspent_count = statuses
-                .iter()
-                .filter(|status| **status == KeyImageSpentStatus::Unspent)
-                .count(),
-            input.pool_spent_count = statuses
-                .iter()
-                .filter(|status| **status == KeyImageSpentStatus::SpentInPool)
-                .count(),
-            input.chain_spent_count = statuses
-                .iter()
-                .filter(|status| **status == KeyImageSpentStatus::SpentInBlockchain)
-                .count(),
-            "validated exact Monero key-image spent statuses"
-        );
-        Ok(statuses)
+            let mut unique = std::collections::HashSet::new();
+            for key_image in key_images {
+                ensure_key_image(key_image)?;
+                ensure!(
+                    unique.insert(key_image),
+                    "key-image request contains a duplicate"
+                );
+            }
+            let result: IsKeyImageSpentResult = daemon
+                .http
+                .endpoint("is_key_image_spent", &json!({"key_images": key_images}))
+                .await?;
+            validate_status(&result.status, result.untrusted)?;
+            ensure!(
+                result.spent_status.len() == key_images.len(),
+                "daemon returned the wrong key-image status count"
+            );
+            let statuses = result
+                .spent_status
+                .into_iter()
+                .map(|status| match status {
+                    0 => Ok(KeyImageSpentStatus::Unspent),
+                    1 => Ok(KeyImageSpentStatus::SpentInBlockchain),
+                    2 => Ok(KeyImageSpentStatus::SpentInPool),
+                    _ => bail!("daemon returned an unknown key-image spent status"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            tracing::debug!(
+                event = "monero_key_image_statuses_validated",
+                input.count = statuses.len(),
+                input.unspent_count = statuses
+                    .iter()
+                    .filter(|status| **status == KeyImageSpentStatus::Unspent)
+                    .count(),
+                input.pool_spent_count = statuses
+                    .iter()
+                    .filter(|status| **status == KeyImageSpentStatus::SpentInPool)
+                    .count(),
+                input.chain_spent_count = statuses
+                    .iter()
+                    .filter(|status| **status == KeyImageSpentStatus::SpentInBlockchain)
+                    .count(),
+                "validated exact Monero key-image spent statuses"
+            );
+            Ok(statuses)
+        })
+        .await
     }
 
     /// Ask this daemon to propagate an already-signed transaction. The daemon
     /// performs its normal transaction and sanity checks; acceptance alone is
     /// never treated as trusted chain evidence.
     pub async fn send_raw_transaction(&self, tx_blob: &str) -> Result<()> {
-        ensure!(is_hex_blob(tx_blob), "raw Monero transaction is malformed");
-        let result: SendRawTransactionResult = self
-            .http
-            .endpoint(
-                "send_raw_transaction",
-                &json!({
-                    "tx_as_hex": tx_blob,
-                    "do_not_relay": false,
-                    "do_sanity_checks": true,
-                }),
-            )
-            .await?;
-        validate_status(&result.status, result.untrusted)?;
-        ensure!(
-            !result.double_spend
-                && !result.fee_too_low
-                && !result.invalid_input
-                && !result.invalid_output
-                && !result.low_mixin
-                && !result.nonzero_unlock_time
-                && !result.not_relayed
-                && !result.overspend
-                && !result.sanity_check_failed
-                && !result.too_big
-                && !result.too_few_outputs
-                && !result.tx_extra_too_big,
-            "remote Monero daemon rejected transaction propagation: {}",
-            result.reason
-        );
-        tracing::info!(
-            event = "monero_raw_transaction_accepted",
-            transaction.encoded_bytes = tx_blob.len() / 2,
-            "configured daemon accepted stored Monero transaction"
-        );
-        Ok(())
+        self.pin()?
+            .request(|daemon| async move {
+                ensure!(is_hex_blob(tx_blob), "raw Monero transaction is malformed");
+                let result: SendRawTransactionResult = daemon
+                    .http
+                    .endpoint(
+                        "send_raw_transaction",
+                        &json!({
+                            "tx_as_hex": tx_blob,
+                            "do_not_relay": false,
+                            "do_sanity_checks": true,
+                        }),
+                    )
+                    .await?;
+                validate_status(&result.status, result.untrusted)?;
+                ensure!(
+                    !result.double_spend
+                        && !result.fee_too_low
+                        && !result.invalid_input
+                        && !result.invalid_output
+                        && !result.low_mixin
+                        && !result.nonzero_unlock_time
+                        && !result.not_relayed
+                        && !result.overspend
+                        && !result.sanity_check_failed
+                        && !result.too_big
+                        && !result.too_few_outputs
+                        && !result.tx_extra_too_big,
+                    "remote Monero daemon rejected transaction propagation: {}",
+                    result.reason
+                );
+                tracing::info!(
+                    event = "monero_raw_transaction_accepted",
+                    transaction.encoded_bytes = tx_blob.len() / 2,
+                    "configured daemon accepted stored Monero transaction"
+                );
+                Ok(())
+            })
+            .await
     }
 }
 
 /// Monero wallet endpoint.
 #[derive(Clone)]
 pub struct MoneroWallet {
-    http: WalletHttpClient,
+    http: HttpJsonClient,
 }
 
-/// Daemon selection is complete and held stable while the workflow rechecks
-/// its payment deadline. Sending consumes this guard without another setup RPC.
-pub(crate) struct WalletRelay<'a> {
-    http: &'a WalletHttpClient,
-    provider_index: Option<usize>,
-    _daemon_operation: tokio::sync::MutexGuard<'a, ()>,
-}
-
-#[derive(Clone)]
-struct WalletHttpClient {
-    inner: HttpJsonClient,
-    daemon: Option<MoneroDaemon>,
-    daemon_operation: Arc<Mutex<()>>,
-}
-
-impl WalletHttpClient {
-    async fn json_rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
-        if self.daemon.is_none() {
-            return self.inner.json_rpc(method, params).await;
-        }
-        let depends_on_daemon = matches!(
-            method,
-            "get_height"
-                | "get_balance"
-                | "transfer"
-                | "sweep_single"
-                | "relay_tx"
-                | "check_tx_proof"
-        );
-        if !depends_on_daemon {
-            return self.inner.json_rpc(method, params).await;
-        }
-        let _guard = self.daemon_operation.lock().await;
-        let index = self.select_daemon(method).await?;
-        self.json_rpc_selected(method, params, index).await
+impl MoneroWallet {
+    pub fn new(url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
+        Ok(Self {
+            http: HttpJsonClient::new(url, credentials)?,
+        })
     }
 
-    // The caller must hold daemon_operation through selection and the call.
-    async fn select_daemon(&self, method: &str) -> Result<Option<usize>> {
-        let Some(daemon) = &self.daemon else {
-            return Ok(None);
-        };
-        let (url, index) = daemon.wallet_endpoint().await?;
-        if matches!(method, "transfer" | "sweep_single") {
-            daemon.ensure_primary_active()?;
+    pub(crate) async fn select_daemon(&self, daemon: &MoneroDaemon) -> Result<()> {
+        let operation = crate::operation::acquire_monero_operation().await;
+        self.set_daemon(daemon, &operation).await
+    }
+
+    /// Call while holding the existing workflow wallet-operation gate.
+    pub(crate) async fn set_daemon(
+        &self,
+        daemon: &MoneroDaemon,
+        _operation: &crate::operation::OperationGuard,
+    ) -> Result<()> {
+        if !daemon.managed() {
+            return Ok(());
         }
-        // Reapply for each daemon-dependent call: wallet RPC can restart with
-        // its original config while this solver process and its cache survive.
-        // Keep selection and the call serialized across every swap worker.
-        let result = self
-            .inner
-            .json_rpc::<Value>(
+        let endpoint = daemon.pin()?;
+        let url = endpoint.url();
+        let _: Value = self
+            .http
+            .json_rpc(
                 "set_daemon",
                 json!({
                     "address": url.as_str(),
@@ -700,46 +686,8 @@ impl WalletHttpClient {
                 }),
             )
             .await
-            .context("selecting the wallet's qualified Monero daemon");
-        if result.is_err() {
-            daemon.check_after_wallet_error(index).await;
-        }
-        result?;
-        Ok(Some(index))
-    }
-
-    async fn json_rpc_selected<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-        index: Option<usize>,
-    ) -> Result<T> {
-        let result = self.inner.json_rpc(method, params).await;
-        if result.is_err()
-            && let (Some(daemon), Some(index)) = (&self.daemon, index)
-        {
-            daemon.check_after_wallet_error(index).await;
-        }
-        // Never retry a wallet mutation here. The workflow owns exact-byte
-        // recovery and the distinction between preparation and possible relay.
-        result
-    }
-}
-
-impl MoneroWallet {
-    pub fn new(url: Url, credentials: Option<RpcCredentials>) -> Result<Self> {
-        Ok(Self {
-            http: WalletHttpClient {
-                inner: HttpJsonClient::new(url, credentials)?,
-                daemon: None,
-                daemon_operation: Arc::new(Mutex::new(())),
-            },
-        })
-    }
-
-    pub(crate) fn with_daemon(mut self, daemon: MoneroDaemon) -> Self {
-        self.http.daemon = Some(daemon);
-        self
+            .context("selecting the wallet's Monero daemon")?;
+        Ok(())
     }
 
     pub async fn validate_address(&self, address: &str) -> Result<WalletAddressValidation> {
@@ -1073,17 +1021,20 @@ impl MoneroWallet {
     }
 
     pub async fn relay_transfer(&self, tx_metadata: &str) -> Result<String> {
-        self.prepare_relay().await?.send(tx_metadata).await
-    }
-
-    pub(crate) async fn prepare_relay(&self) -> Result<WalletRelay<'_>> {
-        let guard = self.http.daemon_operation.lock().await;
-        let provider_index = self.http.select_daemon("relay_tx").await?;
-        Ok(WalletRelay {
-            http: &self.http,
-            provider_index,
-            _daemon_operation: guard,
-        })
+        let result: RelayTransfer = self
+            .http
+            .json_rpc("relay_tx", json!({"hex": tx_metadata}))
+            .await?;
+        ensure!(
+            is_hash(&result.tx_hash),
+            "wallet returned malformed relayed txid"
+        );
+        tracing::info!(
+            event = "monero_payment_relay_accepted",
+            payment.txid = result.tx_hash,
+            "wallet accepted the stored payment for relay"
+        );
+        Ok(result.tx_hash)
     }
 
     /// Verify a supplied transaction proof against the transaction fetched by
@@ -1126,25 +1077,6 @@ impl MoneroWallet {
             "wallet verified durable payment proof against its daemon"
         );
         Ok(checked)
-    }
-}
-
-impl WalletRelay<'_> {
-    pub(crate) async fn send(self, tx_metadata: &str) -> Result<String> {
-        let result: RelayTransfer = self
-            .http
-            .json_rpc_selected("relay_tx", json!({"hex": tx_metadata}), self.provider_index)
-            .await?;
-        ensure!(
-            is_hash(&result.tx_hash),
-            "wallet returned malformed relayed txid"
-        );
-        tracing::info!(
-            event = "monero_payment_relay_accepted",
-            payment.txid = result.tx_hash,
-            "wallet accepted the stored payment for relay"
-        );
-        Ok(result.tx_hash)
     }
 }
 

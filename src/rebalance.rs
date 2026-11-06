@@ -76,12 +76,14 @@ async fn maintain_output_inventory_with(
     // exactly synchronized. Re-enumeration then accounts for outputs learned
     // while readiness was checked.
     let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    wallet.select_daemon(daemon).await?;
     let (primary_address, _) = ensure_wallet_ready(wallet, trusted_tip).await?;
     // Reacquire only after read-only chain/wallet readiness calls. A payment
     // which became ready in the meantime gets this gate first and is caught by
     // the repeated state ordering check.
     let _wallet_operation = acquire_monero_operation().await;
     ensure_rebalance_turn(state)?;
+    wallet.set_daemon(daemon, &_wallet_operation).await?;
     let outputs = reconcile_wallet_payment_reservations_locked(wallet, state).await?;
     if outputs.len() >= target {
         return Ok(());
@@ -120,6 +122,7 @@ async fn maintain_output_inventory_with(
         rebalance.output_count = OUTPUT_REBALANCE_FANOUT,
         "preparing the largest unused wallet output for splitting"
     );
+    open_state(state)?.state.ensure_primary_monero_available()?;
     let prepared = wallet
         .prepare_sweep_single(&SweepSingleRequest {
             address: &primary_address,
@@ -217,6 +220,7 @@ async fn recover_rebalance(
     pending: OutputRebalance,
 ) -> Result<()> {
     let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    wallet.select_daemon(daemon).await?;
     ensure_wallet_ready(wallet, trusted_tip).await?;
     ensure_rebalance_turn(state)?;
     let unprefixed_id = pending
@@ -281,6 +285,7 @@ async fn recover_rebalance(
     let _wallet_operation = acquire_monero_operation().await;
     ensure_rebalance_turn(state)?;
     ensure_pending_unchanged(state, &pending)?;
+    wallet.set_daemon(daemon, &_wallet_operation).await?;
     reconcile_wallet_payment_reservations_locked(wallet, state).await?;
     ensure_rebalance_turn(state)?;
     if pending.relay_tip.is_none() {

@@ -235,7 +235,7 @@ maximum_tip_skew_blocks = 3
 
 # URL of the official monero-wallet-rpc serving the funded mainnet wallet. The
 # initial payment broadcast is relay_tx. The solver sets its selected qualified
-# daemon through set_daemon before each daemon-dependent call, also after wallet
+# daemon through set_daemon at wallet workflow boundaries, also after wallet
 # restart. Wallet RPC must allow this authenticated method and use a loopback
 # host. The solver spends only account zero and requires wallet height to match
 # the primary before admitting a bid. Keep wallet RPC running as a separate service.

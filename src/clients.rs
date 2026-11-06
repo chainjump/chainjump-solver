@@ -61,8 +61,7 @@ impl ProcessClients {
             (None, None) => None,
             _ => unreachable!("configuration validation requires both wallet credentials"),
         };
-        let wallet = MoneroWallet::new(config.monero.wallet_rpc_url.clone(), credentials)?
-            .with_daemon(monero.clone());
+        let wallet = MoneroWallet::new(config.monero.wallet_rpc_url.clone(), credentials)?;
         let prices = PriceOracle::new(&config.pricing)?;
         tracing::debug!(
             event = "process_clients_initialized",

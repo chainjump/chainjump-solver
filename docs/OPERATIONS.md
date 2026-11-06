@@ -78,8 +78,9 @@ synchronization and height checks. Bid, payment and recovery paths never launch 
 probes, and there is no periodic capability timer. Startup results are published together after
 height comparison. An endpoint that fails startup qualification stays ineligible until a new
 process performs startup checks. A failed ordinary primary RPC triggers failover immediately.
-Qualified recovery relays can retry actual RPCs after a 30-second cooldown, without a new capability probe.
-Wallet-error diagnosis uses only a direct `get_info` status check. Explicit operator acknowledgement
+Ordinary reads try qualified fallbacks immediately. Witnesses stay on one endpoint per attempt;
+failed witnesses and sends return to the existing recovery loop without a separate RPC cooldown.
+Wallet errors use the normal workflow recovery path. Explicit operator acknowledgement
 runs startup checks in that separate command before clearing the primary-failure halt. After primary
 failure, recovery uses qualified relays only, even if the primary returns or the solver restarts.
 If every eligible relay is unavailable, existing swaps wait for relay recovery or operator intervention.

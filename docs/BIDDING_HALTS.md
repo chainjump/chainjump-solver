@@ -24,13 +24,14 @@ and capable of supplying the full witness inputs, including requested PoW hashes
 
 Full capability checks run once at startup. There are no periodic rechecks. New-bid preflight
 reads the recorded results and still checks current synchronization and height agreement. Bid and
-payment paths never launch full probes. Observed RPC failures take effect immediately; wallet-error
-diagnosis uses a direct status lookup. The separate operator acknowledgement command performs
+payment paths never launch full probes. Observed daemon RPC failures take effect immediately.
+Wallet errors use normal workflow recovery. The separate operator acknowledgement command performs
 startup checks before clearing the halt.
 Status responses must stay within the configured skew of the highest observed tip; stale responses
 trigger rollover using the data already requested, without another capability probe.
 
-A relay that passed startup checks can retry ordinary RPCs after a 30-second failure cooldown.
+Ordinary reads try qualified fallbacks immediately; failed witnesses and sends use the existing
+workflow retry schedule. There is no separate RPC cooldown or provider failure timer.
 Failed startup checks leave that endpoint ineligible until the operator repairs it and restarts
 the process. Startup publishes all results together after comparing heights; later RPC calls
 validate their actual responses without refreshing qualification.
@@ -41,20 +42,17 @@ relays are tried if it fails. If all eligible relays are unavailable, existing w
 to recover or for operator intervention. Operator acknowledgement is required to resume new bidding;
 existing commitments can recover through relays without it. Reads, exact signed-payment relay,
 confirmation and witness construction may finish existing commitments. A failed witness read
-discards that attempt and starts the entire witness again on one qualified endpoint. Fresh bids,
+discards that attempt; the next workflow attempt rebuilds it on one qualified endpoint. Fresh bids,
 new payment construction and new wallet-output maintenance cannot start on a relay.
 Already journaled maintenance can finish.
 Once a witness is durably cached, proof/settlement recovery does not need a working Monero endpoint.
 
-`monero-wallet-rpc` remains a separate service. The solver calls `set_daemon` before each
-daemon-dependent wallet operation, with TLS certificate verification for HTTPS, and serializes
-selection with the operation. This reapplies the choice even if the wallet restarts with its
-original primary configuration. Payment relay completes daemon selection before its final award
-and deadline checks, and holds that selection through sending the stored transaction.
-A wallet error alone is not proof of a daemon outage: the selected
-daemon is probed directly. Wallet mutations and raw-transaction broadcasts return errors to the
-workflow before another attempt, allowing it to recheck the settlement deadline. Recovery uses
-the already persisted transaction.
+`monero-wallet-rpc` remains a separate service. The solver calls `set_daemon` at wallet workflow
+boundaries, with TLS certificate verification for HTTPS, under the existing wallet-operation lock.
+Each recovery attempt reapplies the choice after a wallet restart. Payment relay holds that lock
+from daemon selection through the final award/deadline checks and sending the stored transaction.
+Wallet mutations and raw-transaction broadcasts return errors to the workflow before another
+attempt, allowing it to recheck the settlement deadline. Recovery uses the persisted transaction.
 
 A failed relay check while the primary is healthy temporarily rejects new admission; it does not
 create the primary-failure latch. Recovery needs one suitable endpoint, not every relay.

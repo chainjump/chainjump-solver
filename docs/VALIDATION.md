@@ -1,5 +1,37 @@
 # Local validation record
 
+## Simplified Monero RPC integration (2026-11-06 UTC)
+
+The existing daemon client now owns provider selection directly. Removed the separate endpoint/pool
+wrapper, forwarding methods, typed retry-error layer, wallet HTTP interceptor, wallet relay guard,
+extra wallet-selection mutex, provider failure timestamps and separate RPC cooldown. Startup
+qualification, current-height validation, the durable bidding halt and operator acknowledgement remain.
+
+Ordinary reads try qualified fallbacks. A witness pins one endpoint for its whole attempt and returns
+to the existing workflow recovery loop on failure. Raw transaction sends are also pinned and return
+before any retry. Wallet selection is explicit under the existing wallet-operation gate; payment
+relay holds that gate across selection, final EVM checks and sending the stored payment. Fresh payment
+and maintenance construction check the bidding halt in their workflows. Confirmation skips wallet
+selection/proof calls when the trusted daemon reports the payment absent.
+
+Compared with `f2e93e6`, production Rust decreased by 262 lines, including comments and blank lines.
+The net production addition since before the RPC work is now 638 lines. Tests now exercise actual
+pending-work witness construction and the existing wallet gate, plus a newly failing first fallback
+after a primary startup outage. The block, transaction and PoW validation logic is preserved.
+
+Validation in the shared checkout at the pinned protocol revision:
+
+- `cargo test --locked --offline -p chainjump-solver --all-targets -j 2 -- --test-threads=1`:
+  all 308 tests passed (305 core unit and three integration), including 15 failover regressions.
+- `cargo test --locked --offline -p chainjump-solver-sp1 --bin chainjump-solver -j 2 -- --test-threads=1`:
+  all four CLI tests passed.
+- `cargo clippy --locked --offline --workspace --all-targets -j 2 --no-deps -- -D warnings`,
+  `cargo fmt --all -- --check`, and `git diff --check` passed. The existing dependency
+  future-compatibility notice remains unchanged.
+
+Earlier records describe historical implementations. Their separate RPC cooldown and per-call wallet
+interception are superseded by this change. No live payment or service deployment was performed.
+
 ## Startup-only Monero qualification and one-way failover (2026-11-06 UTC)
 
 At operator request, full Monero suitability checks now run once per client startup. The separate

@@ -704,6 +704,7 @@ async fn prepare_bid_payment_reservation(
         "payment reservation has sufficient settlement time remaining"
     );
     let (current_monero_tip, _) = trusted_daemon_state(daemon).await?;
+    wallet.select_daemon(daemon).await?;
     let (wallet_primary_address, _) = ensure_wallet_ready(wallet, current_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, current.min_payment_height)?;
     let address = std::str::from_utf8(&current.recipient_address)
@@ -738,6 +739,7 @@ async fn prepare_bid_payment_reservation(
     // Make durable state authoritative over wallet freeze flags before coin
     // selection: reapply active reservations and persistently remove orphaned
     // unspent freezes left by an earlier crash.
+    wallet.set_daemon(daemon, &_wallet_operation).await?;
     reconcile_wallet_payment_reservations_locked(wallet, state).await?;
 
     let snapshot = contract.live_swap_snapshot(swap_id).await?;
@@ -753,6 +755,7 @@ async fn prepare_bid_payment_reservation(
         config.policy.minimum_seconds_before_payment,
         "prepare the Monero payment before bidding",
     )?;
+    open_state(state)?.state.ensure_new_bid_allowed()?;
     let prepared = wallet
         .prepare_transfer(&TransferRequest {
             address,
@@ -1341,6 +1344,7 @@ async fn reconcile_alternate_settlement_payment_with_clients(
     }
 
     let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    wallet.set_daemon(daemon, &_wallet_operation).await?;
     ensure_wallet_ready(wallet, trusted_tip).await?;
     let expected = record
         .payment_txid
@@ -1787,11 +1791,11 @@ pub async fn relay_payment(
         .state
         .ensure_shared_stage_turn(&key, SharedStage::MoneroWallet)?;
     let (current_monero_tip, _) = trusted_daemon_state(daemon).await?;
+    wallet.set_daemon(daemon, &_irreversible).await?;
     let (wallet_primary_address, _) = ensure_wallet_ready(wallet, current_monero_tip).await?;
     ensure_minimum_payment_height_is_relayable(current_monero_tip, live.min_payment_height)?;
-    // Daemon selection can itself be slow. Complete it before the final EVM
-    // deadline check, and keep selection locked through the exact-byte relay.
-    let wallet_relay = wallet.prepare_relay().await?;
+    // Wallet selection is held stable by the existing operation gate through
+    // the final EVM deadline check and exact-byte relay.
     // Re-read the EVM binding state after the trusted Monero daemon and wallet
     // calls, immediately before relaying the durable transaction.
     let (_, snapshot) = revalidate_award_anchor(contract, swap_id, &record).await?;
@@ -1830,7 +1834,7 @@ pub async fn relay_payment(
         .payment_tx_metadata
         .clone()
         .context("payment state omitted relay metadata")?;
-    match wallet_relay.send(&metadata).await {
+    match wallet.relay_transfer(&metadata).await {
         Ok(relayed) => ensure!(
             format!("0x{}", relayed.to_ascii_lowercase()) == expected,
             "wallet relayed a different payment transaction"
@@ -1943,6 +1947,7 @@ pub async fn confirm_payment(
     let daemon = &clients.monero;
     let wallet = &clients.wallet;
     let (trusted_tip, _) = trusted_daemon_state(daemon).await?;
+    wallet.select_daemon(daemon).await?;
     ensure_wallet_ready(wallet, trusted_tip).await?;
     let txid = record
         .payment_txid
@@ -2036,6 +2041,9 @@ pub async fn confirm_payment(
             .await?;
         }
 
+        if trusted_transaction.is_some() {
+            wallet.select_daemon(daemon).await?;
+        }
         if let Some(checked) = check_observed_payment_proof(
             wallet,
             trusted_transaction.as_ref(),
@@ -2256,15 +2264,9 @@ pub async fn build_witness(
         .payment_out_proof
         .as_deref()
         .context("payment state omitted OutProofV2")?;
-    let prepared = daemon
-        .with_endpoint(|endpoint| {
-            let statement = statement.clone();
-            async move {
-                WitnessBuilder::new(&endpoint)
-                    .build(statement, txid, proof)
-                    .await
-            }
-        })
+    let endpoint = daemon.pin()?;
+    let prepared = WitnessBuilder::new(&endpoint)
+        .build(statement, txid, proof)
         .await?;
     prepared.write_atomic(output_path)?;
     let digest = hex::encode(prepared.sha256());

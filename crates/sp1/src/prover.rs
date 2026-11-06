@@ -3686,6 +3686,198 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn valid_cached_proof_survives_restart_retries_and_pending_replacement() {
+        use alloy::{
+            consensus::{SignableTransaction as _, TxEip1559},
+            eips::eip2718::Encodable2718 as _,
+            primitives::{TxKind, U256, keccak256},
+            signers::{SignerSync as _, local::PrivateKeySigner},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.storage.state_file = directory.path().join("state.json");
+        config.proof.requester_key_file = directory.path().join("requester.key");
+        config.proof.network_rpc_url = "http://127.0.0.1:1".parse().unwrap();
+        config.proof.elf_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../chainjump/artifacts/chainjump-program"
+        )
+        .into();
+        super::write_private_atomic(
+            &config.proof.requester_key_file,
+            b"0000000000000000000000000000000000000000000000000000000000000001",
+            "test requester key",
+        )
+        .unwrap();
+        // Reuse a real proof with its matching historical key in this test only.
+        // Production always loads the embedded current-release key.
+        let historical: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../artifacts/chainjump-program-key-sp1-6.3.1.json"
+        )))
+        .unwrap();
+        let verifying_key = serde_json::from_value(historical["verifying_key"].clone()).unwrap();
+        let clients = super::ProverClients::new(&config, &verifying_key)
+            .await
+            .unwrap();
+        let proof: sp1_sdk::SP1ProofWithPublicValues =
+            bincode::deserialize(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../chainjump/evidence/current-network-proof/proof.bin"
+            )))
+            .unwrap();
+        let journal = proof.public_values.as_slice();
+        let statement = super::Statement {
+            swap_id: journal[..32].try_into().unwrap(),
+            recipient_address: journal[256..351].try_into().unwrap(),
+            winning_xmr_amount: u64::from_be_bytes(journal[88..96].try_into().unwrap()),
+            min_payment_height: u64::from_be_bytes(journal[120..128].try_into().unwrap()),
+            randomx_difficulty: u128::from_be_bytes(journal[144..160].try_into().unwrap()),
+        };
+        let values = super::PublicValues {
+            statement: statement.clone(),
+            txid: journal[160..192].try_into().unwrap(),
+            output_key: journal[192..224].try_into().unwrap(),
+        };
+        assert_eq!(values.abi_encode(), journal);
+        let swap_id = statement.swap_id;
+        let key = format!("{:#x}", B256::from(swap_id));
+        let request_id = B256::repeat_byte(0x22);
+        let paths = super::ArtifactPaths::new(&config, swap_id);
+        let signer: PrivateKeySigner = format!("0x{}", "01".repeat(32)).parse().unwrap();
+        let domain = config.state_domain_for_signer(signer.address());
+        let mut input = keccak256("placeBid(bytes32,uint64)")[..4].to_vec();
+        input.extend_from_slice(&swap_id);
+        input.extend_from_slice(&[0; 24]);
+        input.extend_from_slice(&statement.winning_xmr_amount.to_be_bytes());
+        let bid = TxEip1559 {
+            chain_id: 1,
+            nonce: 0,
+            gas_limit: 200_000,
+            max_fee_per_gas: 2,
+            max_priority_fee_per_gas: 1,
+            to: TxKind::Call(config.ethereum.contract_address.parse().unwrap()),
+            value: U256::from(1),
+            input: input.into(),
+            access_list: Default::default(),
+        };
+        let signature = signer.sign_hash_sync(&bid.signature_hash()).unwrap();
+        let mut raw_bid = Vec::new();
+        bid.into_signed(signature).encode_2718(&mut raw_bid);
+        let state = StateStore::initialize(&config.storage.state_file, &domain).unwrap();
+        let now = super::unix_time().unwrap();
+        let mut attempt = matching_attempt(&config, now - 100);
+        attempt.status = ProofSubmissionStatus::Confirmed;
+        let candidate = ProofRequestCandidate {
+            request_id: format!("{request_id:#x}"),
+            requester_nonce: attempt.requester_nonce,
+            created_at: attempt.started_at,
+            deadline: attempt.deadline,
+            artifact_retry_count: 5,
+            artifact_next_retry_at: Some(now - 1),
+        };
+        let mut replacement = matching_attempt(&config, now - 10);
+        replacement.requester_nonce += 1;
+        {
+            let mut session = state.session().unwrap();
+            *session.state.record_mut(&key).unwrap() = SwapRecord {
+                phase: PaymentPhase::ProofRequested,
+                bid_xmr_amount: Some(statement.winning_xmr_amount),
+                intent_recipient_address: Some(
+                    String::from_utf8(statement.recipient_address.to_vec()).unwrap(),
+                ),
+                intent_eth_principal_wei: Some("1000".into()),
+                intent_min_payment_height: Some(statement.min_payment_height),
+                intent_randomx_difficulty: Some(statement.randomx_difficulty),
+                intent_auction_end_timestamp: Some(now - 200),
+                intent_deadline_timestamp: Some(now + 3_600),
+                bid_transaction_hash: Some(format!("{:#x}", keccak256(&raw_bid))),
+                bid_raw_transaction: Some(format!("0x{}", hex::encode(raw_bid))),
+                bid_nonce_consumed: true,
+                award_anchor_block_number: Some(1),
+                award_anchor_block_hash: Some(format!("{:#x}", B256::repeat_byte(0x33))),
+                award_confirmation_block: Some(2),
+                payment_txid: Some(format!("{:#x}", B256::from(values.txid))),
+                payment_tx_metadata: Some("aabb".into()),
+                payment_tx_blob: Some("ccdd".into()),
+                payment_out_proof: Some(format!("OutProofV2{}", "1".repeat(132))),
+                payment_input_key_images: vec!["44".repeat(32)],
+                payment_relay_tip: Some(statement.min_payment_height),
+                payment_height: Some(statement.min_payment_height + 1),
+                witness_path: Some(paths.witness.clone()),
+                witness_sha256: Some("55".repeat(32)),
+                payment_output_key: Some(format!("{:#x}", B256::from(values.output_key))),
+                proof_stdin_uri: Some(STDIN_URI.into()),
+                proof_submission_attempts: vec![attempt, replacement],
+                proof_submission_pending: true,
+                proof_request_candidates: vec![candidate],
+                ..Default::default()
+            };
+            session.save().unwrap();
+        }
+        let recovery = paths.downloaded_proof(request_id.into());
+        let encoded = bincode::serialize(&sp1_sdk::ProofFromNetwork {
+            proof: proof.proof.clone(),
+            public_values: proof.public_values.clone(),
+            sp1_version: proof.sp1_version.clone(),
+        })
+        .unwrap();
+        super::write_private_atomic(&recovery, &encoded, "test proof download").unwrap();
+        // Simulate interruption after SDK installation but before EVM/state installation.
+        super::save_sdk_proof(&proof, &paths.sdk_proof).unwrap();
+        drop(state);
+        let state = StateStore::open(&config.storage.state_file, &domain).unwrap();
+        let context = super::NetworkProofContext {
+            clients: &clients,
+            job: super::ProofJob {
+                witness: Vec::new(),
+                expected_public_values: values.abi_encode(),
+                statement,
+                txid: values.txid,
+                output_key: values.output_key,
+            },
+        };
+        let (verified, _) = super::poll_candidates(
+            &config,
+            &state,
+            swap_id,
+            &context,
+            super::ProofOutputPaths {
+                sdk: &paths.sdk_proof,
+                evm: &paths.evm_proof,
+                managed: &paths,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified, Some(request_id));
+        assert!(!recovery.exists());
+        assert_eq!(
+            fs::read_to_string(&paths.evm_proof).unwrap(),
+            format!("0x{}\n", hex::encode(proof.bytes()))
+        );
+        drop(state);
+        let reopened = StateStore::open(&config.storage.state_file, &domain).unwrap();
+        let session = reopened.session().unwrap();
+        let record = session.state.record(&key).unwrap().unwrap();
+        assert_eq!(record.phase, PaymentPhase::ProofReady);
+        assert_eq!(record.proof_request_id, Some(format!("{request_id:#x}")));
+        assert_eq!(record.sdk_proof_path, Some(paths.sdk_proof));
+        assert_eq!(record.evm_proof_path, Some(paths.evm_proof));
+        assert_eq!(proof_request_attempt_count(record), 2);
+        assert!(record.proof_submission_pending);
+        assert_eq!(
+            record.proof_submission_attempts[1].status,
+            ProofSubmissionStatus::Ambiguous
+        );
+        assert_eq!(
+            record.payment_txid,
+            Some(format!("{:#x}", B256::from(values.txid)))
+        );
+    }
+
     #[test]
     fn artifact_retry_never_schedules_work_at_or_after_settlement_deadline() {
         let (_directory, state, swap_id, request_id) = retry_state();

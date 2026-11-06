@@ -1,5 +1,35 @@
 # Local validation record
 
+## Fulfillment review of recent simplifications (2026-11-06 UTC)
+
+Reviewed `eb5b214..5cde5f2`, covering removal of earlier-release recovery, unified proof retries,
+and startup artifact-path validation with retained directories. No critical regression was found
+under the documented same-release restart and trusted-local-filesystem assumptions. Payment relay,
+Monero fallback, Ethereum settlement signing, and deadline gates are unchanged by this diff.
+
+The review traced downloaded-proof persistence through final artifact installation and durable
+`ProofReady`: the request-specific download remains available until both final files and state are
+saved. Invalid downloads remain retryable, replacements retain the three-paid-attempt cap, and a
+valid earlier request can finish while a replacement remains ambiguous. Exact public values,
+cryptographic verification, and the settlement selector still gate acceptance. Terminal cleanup
+continues to sync deletions before forgetting a swap and retains state when cleanup fails.
+
+Added a positive cached-proof regression using the retained real proof and its historical key in
+the test only; production still requires the embedded current-release key. The test reopens state
+after an interruption between SDK-file installation and EVM-file/state installation. Despite five
+earlier artifact failures and an ambiguous replacement, candidate processing recovers the saved
+download without a network fetch, installs the EVM proof, persists `ProofReady`, retains the payment
+txid and pending-attempt accounting, and survives another state reopen. The focused test passed.
+This is local recovery evidence, not a funded live swap or a measured per-swap failure probability.
+Production code was not changed by the review.
+
+- Workspace all-target tests: 360 passed, zero failures. The optional real-wallet test remained
+  ignored. The unchanged program/SDK/key derivation test
+  `prover::tests::reviewed_elf_and_both_vkey_identities_are_fail_closed` was explicitly skipped;
+  embedded-key validation and retained-proof verification passed.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting, and `git diff --check`
+  passed. The existing `proc-macro-error2` future-compatibility notice remains unchanged.
+
 ## Artifact startup validation and retained directory (2026-11-06 UTC)
 
 State loading now requires each saved witness, SDK proof, and EVM proof path to match its derived

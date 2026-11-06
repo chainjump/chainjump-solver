@@ -636,21 +636,22 @@ program hash (distinct from the BN254-compressed EVM vkey), Groth16 mode, creati
 current release's fixed cycle/PGU pair, auction period, and the transaction's requester nonce.
 Requests signed with earlier limits or an empty prover whitelist are unsupported. Recovery records
 every match rather than rejecting duplicates. Every fulfilled candidate is downloaded and checked
-for exact public values, Groth16 route, and local
-proof validity; an invalid candidate is durably rejected and the remaining candidates continue.
+for exact public values, Groth16 route, and local proof validity. A failed download or validation
+uses the same bounded retry policy; other candidates continue.
 `chainjump-prover adopt-request` remains a last-resort diagnostic override, not normal recovery.
 The solver does not use the SDK's unbounded artifact download. Status RPC plus streamed artifact body
 have one ten-second timeout and retain the shared client lock; bounded bincode decoding has a separate
 ten-second timeout outside that lock. The body and decoder are both capped at 8 MiB. Missing URI,
-transport/stream failure, timeout, or decoder-task failure is retryable. A complete malformed body is
-SHA-256-bound and rejected only on a second identical observation. Public-values mismatch, local
-Groth16 failure rejects immediately. Declared or streamed size violations are also retryable and the
-body is discarded at the 8 MiB boundary. Before local verification, the solver requires the pinned
-SP1 version, numerically parses and normalizes five decimal public inputs of at most 78 encoded bytes
-each, and requires exactly 704 hexadecimal encoded-proof characters, then strips the unused raw
+transport/stream failure, timeout, decoder-task failure, malformed proof, public-values mismatch,
+and cryptographic verification failure all increment the same retry counter. Unusable saved or
+freshly downloaded files are discarded before a fresh download is retried. Declared or streamed
+size violations use that policy too, with the body discarded at the 8 MiB boundary. Before local
+verification, the solver requires the pinned SP1 version, numerically parses and normalizes five
+decimal public inputs of at most 78 encoded bytes each, and requires exactly 704 hexadecimal
+encoded-proof characters, then strips the unused raw
 development proof. It accepts a bounded trailing bincode suffix and alternate numeric spellings such
-as leading zeros, matching the pinned SDK. Durable retry
-delays are 2, 4, and 8 seconds, then 30 seconds until the immutable settlement deadline. After the
+as leading zeros, matching the pinned SDK. Durable retry delays are 2, 4, and 8 seconds, then 30 seconds
+until the immutable settlement deadline. After the
 quick budget, another paid attempt may proceed while the old candidate remains eligible for slow
 recovery. Production startup rejects `SP1_CIRCUIT_MODE=dev`.
 

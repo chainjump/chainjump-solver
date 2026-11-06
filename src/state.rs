@@ -209,16 +209,10 @@ pub struct ProofRequestCandidate {
     pub requester_nonce: u64,
     pub created_at: u64,
     pub deadline: u64,
-    /// Set only after the downloaded proof fails deterministic local checks.
-    pub locally_rejected: bool,
     /// Consecutive local/status/artifact processing failures. This controls a
     /// short bounded retry budget followed by slow recovery polling.
     pub artifact_retry_count: u32,
     pub artifact_next_retry_at: Option<u64>,
-    /// A complete malformed body is rejected only after the identical digest
-    /// is observed twice. Cryptographic invalidity rejects immediately.
-    pub malformed_artifact_sha256: Option<String>,
-    pub malformed_artifact_observations: u8,
 }
 
 #[doc(hidden)]
@@ -758,31 +752,6 @@ impl SwapRecord {
                 candidate.artifact_next_retry_at != Some(0),
                 "proof artifact retry timestamp is zero"
             );
-            ensure!(
-                candidate.malformed_artifact_sha256.is_some()
-                    == (candidate.malformed_artifact_observations != 0),
-                "malformed proof artifact digest and observation count disagree"
-            );
-            if let Some(digest) = &candidate.malformed_artifact_sha256 {
-                ensure!(
-                    is_hash_without_prefix(digest) && digest == &digest.to_ascii_lowercase(),
-                    "malformed proof artifact digest is invalid"
-                );
-            }
-            ensure!(
-                candidate.malformed_artifact_observations <= 2
-                    && u32::from(candidate.malformed_artifact_observations)
-                        <= candidate.artifact_retry_count,
-                "malformed proof artifact observations are invalid"
-            );
-            ensure!(
-                candidate.malformed_artifact_observations < 2 || candidate.locally_rejected,
-                "twice-observed malformed proof artifact was not rejected"
-            );
-            ensure!(
-                !candidate.locally_rejected || candidate.artifact_next_retry_at.is_none(),
-                "rejected proof candidate still has a retry scheduled"
-            );
         }
         for attempt in self
             .proof_submission_attempts
@@ -800,10 +769,9 @@ impl SwapRecord {
         if let Some(request_id) = &self.proof_request_id {
             ensure!(is_hash(request_id), "proof request ID is malformed");
             ensure!(
-                self.proof_request_candidates.iter().any(|candidate| {
-                    !candidate.locally_rejected
-                        && candidate.request_id.eq_ignore_ascii_case(request_id)
-                }),
+                self.proof_request_candidates
+                    .iter()
+                    .any(|candidate| candidate.request_id.eq_ignore_ascii_case(request_id)),
                 "verified proof request is absent from candidate history"
             );
         }
@@ -2736,11 +2704,8 @@ mod tests {
             requester_nonce: 7,
             created_at,
             deadline: 200,
-            locally_rejected: false,
             artifact_retry_count: 0,
             artifact_next_retry_at: None,
-            malformed_artifact_sha256: None,
-            malformed_artifact_observations: 0,
         }
     }
 
@@ -3045,11 +3010,8 @@ mod tests {
             requester_nonce: 1,
             created_at: 1,
             deadline: 2,
-            locally_rejected: false,
             artifact_retry_count: 0,
             artifact_next_retry_at: None,
-            malformed_artifact_sha256: None,
-            malformed_artifact_observations: 0,
         });
         record.proof_request_id = Some(TX.into());
         record.settlement_transaction_hash = Some(TX.into());
@@ -3891,31 +3853,6 @@ mod tests {
         };
         record.validate().unwrap();
         record.proof_request_candidates[1].request_id = TX.into();
-        assert!(record.validate().is_err());
-    }
-
-    #[test]
-    fn malformed_artifact_retry_metadata_is_crash_consistent() {
-        let mut candidate = proof_candidate(TX, 100);
-        candidate.artifact_retry_count = 1;
-        candidate.artifact_next_retry_at = Some(104);
-        candidate.malformed_artifact_sha256 = Some("ab".repeat(32));
-        candidate.malformed_artifact_observations = 1;
-        let mut record = SwapRecord {
-            proof_stdin_uri: Some("stdins/test".into()),
-            proof_submission_attempts: vec![proof_attempt(ProofSubmissionStatus::Confirmed)],
-            proof_request_candidates: vec![candidate],
-            ..SwapRecord::default()
-        };
-        record.validate().unwrap();
-
-        record.proof_request_candidates[0].malformed_artifact_observations = 2;
-        assert!(record.validate().is_err());
-        record.proof_request_candidates[0].artifact_retry_count = 2;
-        record.proof_request_candidates[0].locally_rejected = true;
-        record.proof_request_candidates[0].artifact_next_retry_at = None;
-        record.validate().unwrap();
-        record.proof_request_candidates[0].artifact_next_retry_at = Some(105);
         assert!(record.validate().is_err());
     }
 

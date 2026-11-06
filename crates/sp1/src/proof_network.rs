@@ -15,7 +15,6 @@ use anyhow::{Context, Result, ensure};
 use bincode::Options as _;
 use num_bigint::BigUint;
 use prost::Message as _;
-use sha2::{Digest as _, Sha256};
 use sp1_sdk::{
     ProofFromNetwork, SP1_CIRCUIT_VERSION, SP1Proof, SP1ProofWithPublicValues, SP1Stdin,
     network::{
@@ -62,30 +61,8 @@ const GROTH16_ENCODED_PROOF_HEX_BYTES: usize = (96 + 256) * 2;
 const NETWORK_SIGNATURE_BYTES: usize = 65;
 
 #[derive(Debug, thiserror::Error)]
-#[error("SP1 proof artifact processing is retryable: {0}")]
-pub(crate) struct RetryableArtifactError(&'static str);
-
-#[derive(Debug, thiserror::Error)]
-#[error("SP1 returned a deterministically invalid proof artifact: {reason}")]
-pub(crate) struct DeterministicallyInvalidArtifact {
-    reason: &'static str,
-    /// Complete malformed bodies carry a digest and require one identical
-    /// re-observation before permanent rejection.
-    digest: String,
-}
-
-impl DeterministicallyInvalidArtifact {
-    fn malformed(reason: &'static str, artifact: &[u8]) -> Self {
-        Self {
-            reason,
-            digest: hex::encode(Sha256::digest(artifact)),
-        }
-    }
-
-    pub(crate) fn digest(&self) -> &str {
-        &self.digest
-    }
-}
+#[error("SP1 proof artifact processing failed: {0}")]
+struct ArtifactError(&'static str);
 
 pub(crate) struct OneShotProofRequest<'a> {
     pub nonce: u64,
@@ -491,7 +468,7 @@ impl OneShotProofClient {
                     request_id: request_id.to_vec(),
                 })
                 .await
-                .map_err(|_| RetryableArtifactError("status lookup failed"))?
+                .map_err(|_| ArtifactError("status lookup failed"))?
                 .into_inner();
             let artifact = match fulfilled_proof_uri(&status)? {
                 Some(uri) => Some(self.download_proof_artifact_bounded(uri).await?),
@@ -500,7 +477,7 @@ impl OneShotProofClient {
             Ok::<_, anyhow::Error>((status, artifact))
         })
         .await
-        .map_err(|_| RetryableArtifactError("status and download exceeded 10 seconds"))??;
+        .map_err(|_| ArtifactError("status and download exceeded 10 seconds"))??;
 
         tracing::debug!(
             event = "sp1_proof_status_poll_completed",
@@ -534,7 +511,7 @@ impl OneShotProofClient {
             .get(uri)
             .send()
             .await
-            .map_err(|_| RetryableArtifactError("download transport failed"))?;
+            .map_err(|_| ArtifactError("download transport failed"))?;
         let status = response.status();
         tracing::debug!(
             event = "sp1_proof_artifact_download_response",
@@ -543,14 +520,14 @@ impl OneShotProofClient {
             "received proof artifact response headers"
         );
         if !response.status().is_success() {
-            return Err(RetryableArtifactError("download returned a non-success status").into());
+            return Err(ArtifactError("download returned a non-success status").into());
         }
         let capacity = artifact_initial_capacity(response.content_length())?;
         let mut artifact = Vec::with_capacity(capacity);
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| RetryableArtifactError("artifact stream failed"))?
+            .map_err(|_| ArtifactError("artifact stream failed"))?
         {
             append_artifact_chunk(&mut artifact, &chunk)?;
         }
@@ -621,14 +598,13 @@ fn fulfilled_proof_uri(status: &AuctionProofRequestStatus) -> Result<Option<&str
     if status.fulfillment_status != FulfillmentStatus::Fulfilled as i32 {
         return Ok(None);
     }
-    let uri = status.proof_uri.as_deref().ok_or(RetryableArtifactError(
+    let uri = status.proof_uri.as_deref().ok_or(ArtifactError(
         "fulfilled status temporarily omitted its proof URI",
     ))?;
     if uri.len() > MAX_PROOF_NETWORK_URI_BYTES || !uri.is_ascii() {
-        return Err(RetryableArtifactError(
-            "proof artifact URI exceeds its fixed size or character limit",
-        )
-        .into());
+        return Err(
+            ArtifactError("proof artifact URI exceeds its fixed size or character limit").into(),
+        );
     }
     Ok(Some(uri))
 }
@@ -645,8 +621,8 @@ pub(crate) async fn decode_proof_artifact_bounded(
         tokio::task::spawn_blocking(move || deserialize_proof_artifact_bounded(&artifact));
     let result = match timeout(PROOF_DESERIALIZATION_TIMEOUT, deserialization).await {
         Ok(Ok(result)) => Ok(result?),
-        Ok(Err(_)) => Err(RetryableArtifactError("deserializer task failed").into()),
-        Err(_) => Err(RetryableArtifactError("deserialization exceeded 10 seconds").into()),
+        Ok(Err(_)) => Err(ArtifactError("deserializer task failed").into()),
+        Err(_) => Err(ArtifactError("deserialization exceeded 10 seconds").into()),
     };
     tracing::debug!(
         event = "sp1_proof_artifact_decoded",
@@ -660,19 +636,15 @@ pub(crate) async fn decode_proof_artifact_bounded(
 
 fn deserialize_proof_artifact_bounded(artifact: &[u8]) -> Result<SP1ProofWithPublicValues> {
     if artifact.len() > MAX_PROOF_ARTIFACT_BYTES {
-        return Err(RetryableArtifactError("decoded input exceeds 8 MiB").into());
+        return Err(ArtifactError("decoded input exceeds 8 MiB").into());
     }
     let encoded_variant = artifact
         .get(..std::mem::size_of::<u32>())
         .and_then(|bytes| bytes.try_into().ok())
         .map(u32::from_le_bytes)
-        .ok_or_else(|| {
-            DeterministicallyInvalidArtifact::malformed("proof encoding is truncated", artifact)
-        })?;
+        .ok_or(ArtifactError("proof encoding is truncated"))?;
     if encoded_variant != GROTH16_BINCODE_VARIANT {
-        return Err(
-            DeterministicallyInvalidArtifact::malformed("proof is not Groth16", artifact).into(),
-        );
+        return Err(ArtifactError("proof is not Groth16").into());
     }
     let mut proof: ProofFromNetwork = bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -682,42 +654,26 @@ fn deserialize_proof_artifact_bounded(artifact: &[u8]) -> Result<SP1ProofWithPub
         .allow_trailing_bytes()
         .with_limit(MAX_PROOF_ARTIFACT_BYTES as u64)
         .deserialize(artifact)
-        .map_err(|_| {
-            DeterministicallyInvalidArtifact::malformed("bounded bincode decoding failed", artifact)
-        })?;
-    ensure_network_proof_shape_and_strip_raw(&mut proof, artifact)?;
+        .map_err(|_| ArtifactError("bounded bincode decoding failed"))?;
+    ensure_network_proof_shape_and_strip_raw(&mut proof)?;
     Ok(proof.into())
 }
 
 fn ensure_network_proof_shape_and_strip_raw(
     proof: &mut ProofFromNetwork,
-    artifact: &[u8],
-) -> std::result::Result<(), DeterministicallyInvalidArtifact> {
-    ensure_sp1_proof_shape_and_strip_raw(&proof.sp1_version, &mut proof.proof, artifact)
-}
-
-fn ensure_sp1_proof_shape_and_strip_raw(
-    sp1_version: &str,
-    proof: &mut SP1Proof,
-    artifact: &[u8],
-) -> std::result::Result<(), DeterministicallyInvalidArtifact> {
-    if sp1_version != SP1_CIRCUIT_VERSION {
-        return Err(DeterministicallyInvalidArtifact::malformed(
+) -> std::result::Result<(), ArtifactError> {
+    if proof.sp1_version != SP1_CIRCUIT_VERSION {
+        return Err(ArtifactError(
             "proof uses an unexpected SP1 circuit version",
-            artifact,
         ));
     }
-    let SP1Proof::Groth16(groth16) = proof else {
-        return Err(DeterministicallyInvalidArtifact::malformed(
-            "proof is not Groth16",
-            artifact,
-        ));
+    let SP1Proof::Groth16(groth16) = &mut proof.proof else {
+        return Err(ArtifactError("proof is not Groth16"));
     };
     for input in &mut groth16.public_inputs {
         if !normalize_bounded_decimal(input) {
-            return Err(DeterministicallyInvalidArtifact::malformed(
+            return Err(ArtifactError(
                 "Groth16 public input is not a bounded decimal",
-                artifact,
             ));
         }
     }
@@ -727,10 +683,7 @@ fn ensure_sp1_proof_shape_and_strip_raw(
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
     {
-        return Err(DeterministicallyInvalidArtifact::malformed(
-            "Groth16 encoded proof has an invalid shape",
-            artifact,
-        ));
+        return Err(ArtifactError("Groth16 encoded proof has an invalid shape"));
     }
 
     // The release verifier and on-chain encoding use only `encoded_proof`.
@@ -777,7 +730,7 @@ fn artifact_initial_capacity(content_length: Option<u64>) -> Result<usize> {
         return Ok(0);
     };
     if length > MAX_PROOF_ARTIFACT_BYTES as u64 {
-        return Err(RetryableArtifactError("declared size exceeds 8 MiB").into());
+        return Err(ArtifactError("declared size exceeds 8 MiB").into());
     }
     usize::try_from(length).context("bounded proof artifact length does not fit usize")
 }
@@ -786,9 +739,9 @@ fn append_artifact_chunk(artifact: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
     let next_length = artifact
         .len()
         .checked_add(chunk.len())
-        .ok_or(RetryableArtifactError("streamed size overflowed"))?;
+        .ok_or(ArtifactError("streamed size overflowed"))?;
     if next_length > MAX_PROOF_ARTIFACT_BYTES {
-        return Err(RetryableArtifactError("streamed size exceeds 8 MiB").into());
+        return Err(ArtifactError("streamed size exceeds 8 MiB").into());
     }
     artifact.extend_from_slice(chunk);
     Ok(())
@@ -799,7 +752,6 @@ mod tests {
     use alloy::primitives::{Address, B256};
     use bincode::Options as _;
     use prost::Message as _;
-    use sha2::{Digest as _, Sha256};
     use sp1_sdk::network::proto::auction_types::{
         FulfillmentStatus, FulfillmentStrategy,
         GetProofRequestStatusResponse as AuctionProofRequestStatus, MessageFormat, ProofMode,
@@ -809,12 +761,12 @@ mod tests {
     use sp1_sdk::{ProofFromNetwork, SP1_CIRCUIT_VERSION, SP1Proof, SP1PublicValues};
 
     use super::{
-        DeterministicallyInvalidArtifact, GROTH16_ENCODED_PROOF_HEX_BYTES,
-        MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES, MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient,
-        OneShotProofRequest, RetryableArtifactError, SignedProofRequest, append_artifact_chunk,
-        artifact_initial_capacity, deserialize_proof_artifact_bounded, ensure_bounded_ascii_uri,
-        ensure_network_proof_shape_and_strip_raw, fulfilled_proof_uri, normalize_bounded_decimal,
-        prover_whitelist_has_valid_shape, validate_durable_signed_request,
+        ArtifactError, GROTH16_ENCODED_PROOF_HEX_BYTES, MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES,
+        MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient, OneShotProofRequest, SignedProofRequest,
+        append_artifact_chunk, artifact_initial_capacity, deserialize_proof_artifact_bounded,
+        ensure_bounded_ascii_uri, ensure_network_proof_shape_and_strip_raw, fulfilled_proof_uri,
+        normalize_bounded_decimal, prover_whitelist_has_valid_shape,
+        validate_durable_signed_request,
     };
     use crate::{
         CHAINJUMP_CYCLE_LIMIT, CHAINJUMP_PGU_LIMIT, MAX_PROOF_NETWORK_URI_BYTES,
@@ -1013,11 +965,11 @@ mod tests {
             ..Default::default()
         };
         let error = fulfilled_proof_uri(&status).unwrap_err();
-        assert!(error.downcast_ref::<RetryableArtifactError>().is_some());
+        assert!(error.downcast_ref::<ArtifactError>().is_some());
 
         status.proof_uri = Some("a".repeat(MAX_PROOF_NETWORK_URI_BYTES + 1));
         let error = fulfilled_proof_uri(&status).unwrap_err();
-        assert!(error.downcast_ref::<RetryableArtifactError>().is_some());
+        assert!(error.downcast_ref::<ArtifactError>().is_some());
 
         status.proof_uri = Some("https://proof.invalid/artifact".into());
         assert_eq!(
@@ -1036,38 +988,23 @@ mod tests {
         );
         let error =
             artifact_initial_capacity(Some(MAX_PROOF_ARTIFACT_BYTES as u64 + 1)).unwrap_err();
-        assert!(error.downcast_ref::<RetryableArtifactError>().is_some());
+        assert!(error.downcast_ref::<ArtifactError>().is_some());
 
         let mut artifact = vec![0_u8; MAX_PROOF_ARTIFACT_BYTES];
         append_artifact_chunk(&mut artifact, &[]).unwrap();
         let error = append_artifact_chunk(&mut artifact, &[1]).unwrap_err();
-        assert!(error.downcast_ref::<RetryableArtifactError>().is_some());
+        assert!(error.downcast_ref::<ArtifactError>().is_some());
         assert_eq!(artifact.len(), MAX_PROOF_ARTIFACT_BYTES);
 
         let error = deserialize_proof_artifact_bounded(&vec![0_u8; MAX_PROOF_ARTIFACT_BYTES + 1])
             .unwrap_err();
-        assert!(error.downcast_ref::<RetryableArtifactError>().is_some());
-    }
-
-    #[test]
-    fn complete_malformed_artifacts_have_a_stable_digest() {
-        let artifact = b"not a proof";
-        let first = deserialize_proof_artifact_bounded(artifact).unwrap_err();
-        let second = deserialize_proof_artifact_bounded(artifact).unwrap_err();
-        let first = first
-            .downcast_ref::<DeterministicallyInvalidArtifact>()
-            .unwrap();
-        let second = second
-            .downcast_ref::<DeterministicallyInvalidArtifact>()
-            .unwrap();
-        assert_eq!(first.digest(), hex::encode(Sha256::digest(artifact)));
-        assert_eq!(first.digest(), second.digest());
+        assert!(error.downcast_ref::<ArtifactError>().is_some());
     }
 
     #[test]
     fn proof_shape_is_bounded_before_sdk_verification() {
         let mut proof = valid_network_proof();
-        ensure_network_proof_shape_and_strip_raw(&mut proof, b"artifact").unwrap();
+        ensure_network_proof_shape_and_strip_raw(&mut proof).unwrap();
         let SP1Proof::Groth16(groth16) = proof.proof else {
             unreachable!("constructed Groth16 proof")
         };
@@ -1075,21 +1012,21 @@ mod tests {
 
         let mut wrong_version = valid_network_proof();
         wrong_version.sp1_version = "unexpected".into();
-        assert!(ensure_network_proof_shape_and_strip_raw(&mut wrong_version, b"version").is_err());
+        assert!(ensure_network_proof_shape_and_strip_raw(&mut wrong_version).is_err());
 
         let mut oversized_input = valid_network_proof();
         let SP1Proof::Groth16(groth16) = &mut oversized_input.proof else {
             unreachable!("constructed Groth16 proof")
         };
         groth16.public_inputs[0] = "9".repeat(MAX_BN254_PUBLIC_INPUT_DECIMAL_BYTES + 1);
-        assert!(ensure_network_proof_shape_and_strip_raw(&mut oversized_input, b"input").is_err());
+        assert!(ensure_network_proof_shape_and_strip_raw(&mut oversized_input).is_err());
 
         let mut alternate_input = valid_network_proof();
         let SP1Proof::Groth16(groth16) = &mut alternate_input.proof else {
             unreachable!("constructed Groth16 proof")
         };
         groth16.public_inputs[0] = "01".into();
-        ensure_network_proof_shape_and_strip_raw(&mut alternate_input, b"input").unwrap();
+        ensure_network_proof_shape_and_strip_raw(&mut alternate_input).unwrap();
         let SP1Proof::Groth16(groth16) = alternate_input.proof else {
             unreachable!("validated Groth16 proof")
         };
@@ -1100,9 +1037,7 @@ mod tests {
             unreachable!("constructed Groth16 proof")
         };
         groth16.encoded_proof.pop();
-        assert!(
-            ensure_network_proof_shape_and_strip_raw(&mut wrong_encoding, b"encoding").is_err()
-        );
+        assert!(ensure_network_proof_shape_and_strip_raw(&mut wrong_encoding).is_err());
     }
 
     #[test]

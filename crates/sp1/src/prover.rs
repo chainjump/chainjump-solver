@@ -47,8 +47,7 @@ use crate::{
     operation::acquire_prover_operation,
     program_key,
     proof_network::{
-        DeterministicallyInvalidArtifact, MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient,
-        OneShotProofRequest, RetryableArtifactError, SignedProofRequest,
+        MAX_PROOF_ARTIFACT_BYTES, OneShotProofClient, OneShotProofRequest, SignedProofRequest,
         decode_proof_artifact_bounded,
     },
     state::{
@@ -1334,11 +1333,8 @@ fn new_proof_candidate(
         requester_nonce,
         created_at,
         deadline,
-        locally_rejected: false,
         artifact_retry_count: 0,
         artifact_next_retry_at: None,
-        malformed_artifact_sha256: None,
-        malformed_artifact_observations: 0,
     }
 }
 
@@ -1772,12 +1768,11 @@ async fn poll_candidates(
     // read, and repeat all shape, public-value, vkey, Groth16, and route checks.
     let mut skip_network = HashSet::new();
     for candidate in &candidates {
-        if candidate.locally_rejected || now >= settlement_deadline {
+        if now >= settlement_deadline {
             tracing::debug!(
                 event = "sp1_local_candidate_skipped",
                 swap_id = key,
                 request.id = candidate.request_id,
-                locally_rejected = candidate.locally_rejected,
                 settlement_deadline_reached = now >= settlement_deadline,
                 "skipped ineligible local proof candidate"
             );
@@ -1800,62 +1795,40 @@ async fn poll_candidates(
         let request_id =
             B256::from_str(&candidate.request_id).context("parsing proof request candidate ID")?;
         let recovery_path = output_paths.managed.downloaded_proof(request_id.into());
-        let artifact = match read_local_artifact_bounded(&recovery_path)? {
-            LocalArtifact::Missing => {
-                tracing::debug!(
-                    event = "sp1_local_recovery_artifact_missing",
-                    swap_id = key,
-                    request.id = %request_id,
-                    artifact.path = %recovery_path.display(),
-                    "no downloaded recovery artifact exists for candidate"
-                );
-                continue;
-            }
-            LocalArtifact::Oversized => {
-                remove_managed_artifact(&recovery_path, "oversized downloaded proof")?;
-                tracing::warn!(
-                    event = "sp1_local_recovery_artifact_removed",
-                    swap_id = key,
-                    request.id = %request_id,
-                    artifact.path = %recovery_path.display(),
-                    reason = "oversized",
-                    maximum_bytes = MAX_PROOF_ARTIFACT_BYTES,
-                    "removed oversized local proof recovery artifact"
-                );
-                continue;
-            }
+        let verified = match read_local_artifact_bounded(&recovery_path)? {
+            LocalArtifact::Missing => continue,
+            LocalArtifact::Oversized => Err(anyhow::anyhow!("saved proof exceeds 8 MiB")),
             LocalArtifact::Bytes(artifact) => {
-                tracing::debug!(
-                    event = "sp1_local_recovery_artifact_loaded",
-                    swap_id = key,
-                    request.id = %request_id,
-                    artifact.path = %recovery_path.display(),
-                    artifact.bytes = artifact.len(),
-                    "loaded bounded local proof recovery artifact"
-                );
-                artifact
+                locally_verify_candidate(
+                    context.clients,
+                    artifact,
+                    &context.job.expected_public_values,
+                )
+                .await
             }
         };
-        let proof = match decode_proof_artifact_bounded(artifact).await {
-            Ok(proof) => proof,
+        match verified {
+            Ok((proof, evm_bytes)) => {
+                save_verified_candidate(
+                    state,
+                    swap_id,
+                    request_id,
+                    &proof,
+                    &evm_bytes,
+                    output_paths,
+                )?;
+                remove_recovery_after_state_save(&recovery_path);
+                return Ok((Some(request_id), poll));
+            }
             Err(error) => {
-                let deterministically_invalid = error
-                    .downcast_ref::<DeterministicallyInvalidArtifact>()
-                    .is_some();
+                remove_managed_artifact(&recovery_path, "unusable downloaded proof")?;
                 tracing::warn!(
-                    event = "sp1_local_recovery_artifact_decode_failed",
+                    event = "sp1_local_recovery_artifact_failed",
                     swap_id = key,
                     request.id = %request_id,
-                    deterministically_invalid,
                     error = render_error(&error),
-                    "could not decode local proof recovery artifact"
+                    "saved proof failed validation; retrying a fresh download"
                 );
-                if deterministically_invalid {
-                    // This is the same already-observed response, not a second
-                    // independent malformed observation. Discard it before
-                    // retrying the network and do not advance the digest count.
-                    remove_managed_artifact(&recovery_path, "malformed downloaded proof")?;
-                }
                 apply_candidate_artifact_retry(
                     &mut poll,
                     defer_candidate_artifact_retry(
@@ -1864,52 +1837,15 @@ async fn poll_candidates(
                         request_id,
                         now,
                         settlement_deadline,
-                        None,
                     )?,
                     candidate.created_at < candidate.deadline,
                 );
                 skip_network.insert(request_id);
-                continue;
             }
-        };
-        if let Some(evm_bytes) =
-            locally_verify_candidate(context.clients, &proof, &context.job.expected_public_values)
-                .await?
-        {
-            tracing::info!(
-                event = "sp1_local_recovery_artifact_verified",
-                swap_id = key,
-                request.id = %request_id,
-                evm_proof.bytes = evm_bytes.len(),
-                "local recovery artifact passed all proof and route checks"
-            );
-            save_verified_candidate(state, swap_id, request_id, &proof, &evm_bytes, output_paths)?;
-            remove_recovery_after_state_save(&recovery_path);
-            return Ok((Some(request_id), poll));
         }
-        remove_managed_artifact(&recovery_path, "locally invalid downloaded proof")?;
-        tracing::warn!(
-            event = "sp1_candidate_locally_rejected",
-            swap_id = key,
-            request.id = %request_id,
-            source = "local_recovery_artifact",
-            "proof candidate failed full local verification"
-        );
-        reject_candidate(state, swap_id, request_id)?;
-        skip_network.insert(request_id);
     }
 
     for candidate in candidates {
-        if candidate.locally_rejected {
-            tracing::debug!(
-                event = "sp1_network_candidate_skipped",
-                swap_id = key,
-                request.id = candidate.request_id,
-                reason = "locally_rejected",
-                "skipped network poll for rejected proof candidate"
-            );
-            continue;
-        }
         if now >= settlement_deadline {
             tracing::debug!(
                 event = "sp1_network_candidate_skipped",
@@ -1986,46 +1922,24 @@ async fn poll_candidates(
         let (status, artifact) = match status_result {
             Ok(result) => result,
             Err(error) => {
-                let malformed_digest = error
-                    .downcast_ref::<DeterministicallyInvalidArtifact>()
-                    .map(|invalid| invalid.digest().to_owned());
                 tracing::warn!(
                     event = "sp1_network_candidate_poll_failed",
                     swap_id = key,
                     request.id = %request_id,
-                    deterministically_invalid = malformed_digest.is_some(),
-                    malformed_artifact_sha256 = malformed_digest.as_deref().unwrap_or("none"),
                     error = render_error(&error),
                     "SP1 status or artifact retrieval failed; applying durable retry policy"
                 );
-                if let Some(invalid) = error.downcast_ref::<DeterministicallyInvalidArtifact>() {
-                    apply_candidate_artifact_retry(
-                        &mut poll,
-                        defer_candidate_artifact_retry(
-                            state,
-                            swap_id,
-                            request_id,
-                            now,
-                            settlement_deadline,
-                            Some(invalid.digest()),
-                        )?,
-                        candidate.created_at < candidate.deadline,
-                    );
-                } else {
-                    let _retryable = error.downcast_ref::<RetryableArtifactError>();
-                    apply_candidate_artifact_retry(
-                        &mut poll,
-                        defer_candidate_artifact_retry(
-                            state,
-                            swap_id,
-                            request_id,
-                            now,
-                            settlement_deadline,
-                            None,
-                        )?,
-                        candidate.created_at < candidate.deadline,
-                    );
-                }
+                apply_candidate_artifact_retry(
+                    &mut poll,
+                    defer_candidate_artifact_retry(
+                        state,
+                        swap_id,
+                        request_id,
+                        now,
+                        settlement_deadline,
+                    )?,
+                    candidate.created_at < candidate.deadline,
+                );
                 continue;
             }
         };
@@ -2047,7 +1961,6 @@ async fn poll_candidates(
                     request_id,
                     now,
                     settlement_deadline,
-                    None,
                 )?,
                 candidate.created_at < candidate.deadline,
             );
@@ -2074,7 +1987,6 @@ async fn poll_candidates(
                     request_id,
                     now,
                     settlement_deadline,
-                    None,
                 )?,
                 candidate.created_at < candidate.deadline,
             );
@@ -2105,7 +2017,6 @@ async fn poll_candidates(
                         request_id,
                         now,
                         settlement_deadline,
-                        None,
                     )?,
                     candidate.created_at < candidate.deadline,
                 );
@@ -2125,25 +2036,22 @@ async fn poll_candidates(
                 &artifact,
                 "downloaded SP1 proof recovery artifact",
             )?;
-            let proof = match decode_proof_artifact_bounded(artifact).await {
-                Ok(proof) => proof,
+            let (proof, evm_bytes) = match locally_verify_candidate(
+                context.clients,
+                artifact,
+                &context.job.expected_public_values,
+            )
+            .await
+            {
+                Ok(verified) => verified,
                 Err(error) => {
-                    let malformed_digest = error
-                        .downcast_ref::<DeterministicallyInvalidArtifact>()
-                        .map(|invalid| invalid.digest().to_owned());
-                    if malformed_digest.is_some() {
-                        // Do not leave a malformed response where restart
-                        // recovery could mistake it for a fresh observation.
-                        remove_managed_artifact(&recovery_path, "malformed downloaded proof")?;
-                    }
+                    remove_managed_artifact(&recovery_path, "unusable downloaded proof")?;
                     tracing::warn!(
-                        event = "sp1_fulfilled_candidate_decode_failed",
+                        event = "sp1_fulfilled_candidate_validation_failed",
                         swap_id = key,
                         request.id = %request_id,
-                        deterministically_invalid = malformed_digest.is_some(),
-                        malformed_artifact_sha256 = malformed_digest.as_deref().unwrap_or("none"),
                         error = render_error(&error),
-                        "fulfilled SP1 artifact failed bounded decoding"
+                        "downloaded proof failed validation; applying durable retry policy"
                     );
                     apply_candidate_artifact_retry(
                         &mut poll,
@@ -2153,48 +2061,15 @@ async fn poll_candidates(
                             request_id,
                             now,
                             settlement_deadline,
-                            malformed_digest.as_deref(),
                         )?,
                         candidate.created_at < candidate.deadline,
                     );
                     continue;
                 }
             };
-            if let Some(evm_bytes) = locally_verify_candidate(
-                context.clients,
-                &proof,
-                &context.job.expected_public_values,
-            )
-            .await?
-            {
-                tracing::info!(
-                    event = "sp1_fulfilled_candidate_verified",
-                    swap_id = key,
-                    request.id = %request_id,
-                    evm_proof.bytes = evm_bytes.len(),
-                    "fulfilled SP1 proof passed all local verification and route checks"
-                );
-                save_verified_candidate(
-                    state,
-                    swap_id,
-                    request_id,
-                    &proof,
-                    &evm_bytes,
-                    output_paths,
-                )?;
-                remove_recovery_after_state_save(&recovery_path);
-                return Ok((Some(request_id), poll));
-            }
-            remove_managed_artifact(&recovery_path, "locally invalid downloaded proof")?;
-            tracing::error!(
-                event = "sp1_candidate_locally_rejected",
-                swap_id = key,
-                request.id = %request_id,
-                source = "fresh_network_artifact",
-                "fulfilled proof failed local verification and was rejected"
-            );
-            reject_candidate(state, swap_id, request_id)?;
-            continue;
+            save_verified_candidate(state, swap_id, request_id, &proof, &evm_bytes, output_paths)?;
+            remove_recovery_after_state_save(&recovery_path);
+            return Ok((Some(request_id), poll));
         }
 
         clear_candidate_artifact_retry(state, swap_id, request_id)?;
@@ -2349,7 +2224,6 @@ fn defer_candidate_artifact_retry(
     request_id: B256,
     now: u64,
     settlement_deadline: u64,
-    malformed_digest: Option<&str>,
 ) -> Result<ArtifactRetry> {
     let key = format!("0x{}", hex::encode(swap_id));
     let request_text = format!("{request_id:#x}");
@@ -2361,52 +2235,7 @@ fn defer_candidate_artifact_retry(
         .iter_mut()
         .find(|candidate| candidate.request_id.eq_ignore_ascii_case(&request_text))
         .context("retryable proof artifact is absent from candidate history")?;
-    if candidate.locally_rejected {
-        tracing::debug!(
-            event = "sp1_artifact_retry_not_scheduled",
-            swap_id = key,
-            request.id = %request_id,
-            reason = "candidate_locally_rejected",
-            "did not schedule artifact retry for rejected candidate"
-        );
-        return Ok(ArtifactRetry {
-            timely: false,
-            possible: false,
-            next_retry_at: None,
-        });
-    }
     candidate.artifact_retry_count = candidate.artifact_retry_count.saturating_add(1);
-    if let Some(digest) = malformed_digest {
-        if candidate.malformed_artifact_sha256.as_deref() == Some(digest) {
-            candidate.malformed_artifact_observations =
-                candidate.malformed_artifact_observations.saturating_add(1);
-        } else {
-            candidate.malformed_artifact_sha256 = Some(digest.to_owned());
-            candidate.malformed_artifact_observations = 1;
-        }
-        if candidate.malformed_artifact_observations >= 2 {
-            let observations = candidate.malformed_artifact_observations;
-            let retry_count = candidate.artifact_retry_count;
-            candidate.locally_rejected = true;
-            candidate.artifact_next_retry_at = None;
-            store.save()?;
-            tracing::error!(
-                event = "sp1_candidate_rejected_after_repeated_malformed_artifact",
-                swap_id = key,
-                request.id = %request_id,
-                malformed_artifact_sha256 = digest,
-                malformed_observations = observations,
-                artifact.retry_count = retry_count,
-                "rejected candidate after independently observing identical malformed artifact twice"
-            );
-            return Ok(ArtifactRetry {
-                timely: false,
-                possible: false,
-                next_retry_at: None,
-            });
-        }
-    }
-
     let quick = candidate.artifact_retry_count <= ARTIFACT_QUICK_RETRY_LIMIT;
     let delay = if quick {
         2u64.saturating_pow(candidate.artifact_retry_count)
@@ -2416,7 +2245,6 @@ fn defer_candidate_artifact_retry(
     let next_retry_at = now.saturating_add(delay);
     candidate.artifact_next_retry_at = Some(next_retry_at);
     let retry_count = candidate.artifact_retry_count;
-    let malformed_observations = candidate.malformed_artifact_observations;
     store.save()?;
     let possible = next_retry_at < settlement_deadline;
     tracing::warn!(
@@ -2426,7 +2254,6 @@ fn defer_candidate_artifact_retry(
         artifact.retry_count = retry_count,
         artifact.quick_retry = quick,
         artifact.next_retry_at = next_retry_at,
-        malformed_observations,
         before_settlement_deadline = possible,
         "durably scheduled bounded proof-artifact retry"
     );
@@ -2452,17 +2279,11 @@ fn clear_candidate_artifact_retry(
         .iter_mut()
         .find(|candidate| candidate.request_id.eq_ignore_ascii_case(&request_text))
         .context("proof artifact retry reset is absent from candidate history")?;
-    if candidate.artifact_retry_count == 0
-        && candidate.artifact_next_retry_at.is_none()
-        && candidate.malformed_artifact_sha256.is_none()
-        && candidate.malformed_artifact_observations == 0
-    {
+    if candidate.artifact_retry_count == 0 && candidate.artifact_next_retry_at.is_none() {
         return Ok(());
     }
     candidate.artifact_retry_count = 0;
     candidate.artifact_next_retry_at = None;
-    candidate.malformed_artifact_sha256 = None;
-    candidate.malformed_artifact_observations = 0;
     store.save()?;
     tracing::debug!(
         event = "sp1_artifact_retry_state_cleared",
@@ -2488,10 +2309,11 @@ fn proof_request_attempt_count(record: &SwapRecord) -> usize {
 
 async fn locally_verify_candidate(
     clients: &ProverClients,
-    proof: &SP1ProofWithPublicValues,
+    artifact: Vec<u8>,
     expected_public_values: &[u8],
-) -> Result<Option<Vec<u8>>> {
+) -> Result<(SP1ProofWithPublicValues, Vec<u8>)> {
     let started = Instant::now();
+    let proof = decode_proof_artifact_bounded(artifact).await?;
     if !matches!(&proof.proof, SP1Proof::Groth16(_))
         || proof.public_values.as_slice() != expected_public_values
     {
@@ -2504,14 +2326,14 @@ async fn locally_verify_candidate(
             elapsed_ms = started.elapsed().as_millis(),
             "proof failed local shape or exact public-values binding"
         );
-        return Ok(None);
+        bail!("proof mode or public values do not match the swap");
     }
     let proving_key = &clients.proving_key;
     if clients
         .prover
         .lock()
         .await
-        .verify(proof, proving_key.verifying_key(), None)
+        .verify(&proof, proving_key.verifying_key(), None)
         .is_err()
     {
         tracing::warn!(
@@ -2520,7 +2342,7 @@ async fn locally_verify_candidate(
             elapsed_ms = started.elapsed().as_millis(),
             "SP1 SDK rejected Groth16 proof against reviewed verifying key"
         );
-        return Ok(None);
+        bail!("SP1 cryptographic proof verification failed");
     }
     let evm_bytes = proof.bytes();
     if !evm_bytes.starts_with(&SP1_GROTH16_SELECTOR) {
@@ -2531,7 +2353,7 @@ async fn locally_verify_candidate(
             elapsed_ms = started.elapsed().as_millis(),
             "verified proof did not use expected on-chain Groth16 selector"
         );
-        return Ok(None);
+        bail!("proof uses the wrong Groth16 settlement selector");
     }
     tracing::debug!(
         event = "sp1_local_proof_verification_passed",
@@ -2539,7 +2361,7 @@ async fn locally_verify_candidate(
         elapsed_ms = started.elapsed().as_millis(),
         "proof passed exact public-values, vkey, Groth16, and EVM selector checks"
     );
-    Ok(Some(evm_bytes))
+    Ok((proof, evm_bytes))
 }
 
 fn save_verified_candidate(
@@ -2572,9 +2394,10 @@ fn save_verified_candidate(
     let mut store = open_state(state)?;
     let record = store.state.record_mut(&key)?;
     ensure!(
-        record.proof_request_candidates.iter().any(|candidate| {
-            !candidate.locally_rejected && candidate.request_id.eq_ignore_ascii_case(&request_text)
-        }),
+        record
+            .proof_request_candidates
+            .iter()
+            .any(|candidate| candidate.request_id.eq_ignore_ascii_case(&request_text)),
         "verified proof request is absent from candidate history"
     );
     // A different attempt may still have an ambiguous response. That durable
@@ -2610,29 +2433,6 @@ fn reconcile_pending_submission_after_verified_candidate(record: &mut SwapRecord
         latest.status = ProofSubmissionStatus::DefinitelyNotSent;
         record.proof_submission_pending = false;
     }
-}
-
-fn reject_candidate(state: &StateStore, swap_id: [u8; 32], request_id: B256) -> Result<()> {
-    let key = format!("0x{}", hex::encode(swap_id));
-    let request_text = format!("{request_id:#x}");
-    let mut store = open_state(state)?;
-    let candidate = store
-        .state
-        .record_mut(&key)?
-        .proof_request_candidates
-        .iter_mut()
-        .find(|candidate| candidate.request_id.eq_ignore_ascii_case(&request_text))
-        .context("locally rejected proof is absent from candidate history")?;
-    candidate.locally_rejected = true;
-    candidate.artifact_next_retry_at = None;
-    store.save()?;
-    tracing::warn!(
-        event = "sp1_candidate_rejection_persisted",
-        swap_id = key,
-        request.id = %request_id,
-        "durably marked SP1 proof candidate as locally rejected"
-    );
-    Ok(())
 }
 
 fn unix_time() -> Result<u64> {
@@ -3345,11 +3145,8 @@ mod tests {
             requester_nonce: 7,
             created_at: 100,
             deadline: 2_000,
-            locally_rejected: false,
             artifact_retry_count: 0,
             artifact_next_retry_at: None,
-            malformed_artifact_sha256: None,
-            malformed_artifact_observations: 0,
         }];
         session.save().unwrap();
         drop(session);
@@ -3747,8 +3544,7 @@ mod tests {
             (1_014, 1_044, false),
         ] {
             let retry =
-                defer_candidate_artifact_retry(&state, swap_id, request_id, now, 2_000, None)
-                    .unwrap();
+                defer_candidate_artifact_retry(&state, swap_id, request_id, now, 2_000).unwrap();
             assert_eq!(retry.next_retry_at, Some(expected));
             assert_eq!(retry.timely, timely);
             assert!(retry.possible);
@@ -3764,11 +3560,152 @@ mod tests {
         assert_eq!(candidate.artifact_next_retry_at, Some(1_044));
     }
 
+    #[tokio::test]
+    async fn unusable_cached_proofs_retry_across_restart_and_allow_replacement() {
+        let (directory, mut state, swap_id, request_id) = retry_state();
+        let mut config = config();
+        config.storage.state_file = directory.path().join("state.json");
+        config.proof.requester_key_file = directory.path().join("requester.key");
+        config.proof.network_rpc_url = "http://127.0.0.1:1".parse().unwrap();
+        config.proof.elf_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../chainjump/artifacts/chainjump-program"
+        )
+        .into();
+        super::write_private_atomic(
+            &config.proof.requester_key_file,
+            b"0000000000000000000000000000000000000000000000000000000000000001",
+            "test requester key",
+        )
+        .unwrap();
+        let clients = super::ProverClients::new(&config, &program_key::load().unwrap())
+            .await
+            .unwrap();
+
+        // The retained proof has valid encoding but belongs to a different program.
+        // It must reach cryptographic verification and fail against the current key.
+        let proof: sp1_sdk::SP1ProofWithPublicValues =
+            bincode::deserialize(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../chainjump/evidence/current-network-proof/proof.bin"
+            )))
+            .unwrap();
+        let public_values = proof.public_values.as_slice().to_vec();
+        let encoded = bincode::serialize(&sp1_sdk::ProofFromNetwork {
+            proof: proof.proof,
+            public_values: proof.public_values,
+            sp1_version: proof.sp1_version,
+        })
+        .unwrap();
+        let error = super::locally_verify_candidate(&clients, encoded.clone(), &public_values)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cryptographic proof verification failed")
+        );
+        let mut context = super::NetworkProofContext {
+            clients: &clients,
+            job: super::ProofJob {
+                witness: Vec::new(),
+                expected_public_values: public_values.clone(),
+                statement: super::Statement {
+                    swap_id,
+                    recipient_address: [0; 95],
+                    winning_xmr_amount: 1,
+                    min_payment_height: 1,
+                    randomx_difficulty: 1,
+                },
+                txid: [0; 32],
+                output_key: [0; 32],
+            },
+        };
+        let paths = super::ArtifactPaths::new(&config, swap_id);
+        let recovery = paths.downloaded_proof(request_id.into());
+        let outputs = super::ProofOutputPaths {
+            sdk: &paths.sdk_proof,
+            evm: &paths.evm_proof,
+            managed: &paths,
+        };
+        let key = format!("{:#x}", B256::from(swap_id));
+        let domain = config.state_domain_for_signer(Address::repeat_byte(0x44));
+        {
+            let mut session = state.session().unwrap();
+            session
+                .state
+                .record_mut(&key)
+                .unwrap()
+                .intent_deadline_timestamp = Some(super::unix_time().unwrap() + 3_600);
+            session.save().unwrap();
+        }
+
+        for failure in 1..=5 {
+            context.job.expected_public_values = if failure == 3 {
+                vec![0; public_values.len()]
+            } else {
+                public_values.clone()
+            };
+            let artifact = if failure <= 2 {
+                b"not a proof".as_slice()
+            } else {
+                &encoded
+            };
+            super::write_private_atomic(&recovery, artifact, "test proof download").unwrap();
+            let (verified, poll) =
+                super::poll_candidates(&config, &state, swap_id, &context, outputs)
+                    .await
+                    .unwrap();
+            assert!(verified.is_none());
+            assert!(!recovery.exists());
+            assert!(!paths.sdk_proof.exists() && !paths.evm_proof.exists());
+            assert!(poll.possible, "the earlier request must remain eligible");
+            assert_eq!(
+                poll.timely,
+                failure <= 3,
+                "slow retries must allow replacement"
+            );
+            {
+                let mut session = state.session().unwrap();
+                let record = session.state.record_mut(&key).unwrap();
+                assert_eq!(proof_request_attempt_count(record), 1);
+                assert!(record.proof_request_id.is_none());
+                assert_eq!(
+                    record.proof_request_candidates[0].artifact_retry_count,
+                    failure
+                );
+                // Make the next retry due without sleeping, then reload the checkpoint.
+                record.proof_request_candidates[0].artifact_next_retry_at = Some(1);
+                session.save().unwrap();
+            }
+            state = StateStore::open(&config.storage.state_file, &domain).unwrap();
+        }
+
+        {
+            let mut session = state.session().unwrap();
+            session
+                .state
+                .record_mut(&key)
+                .unwrap()
+                .intent_deadline_timestamp = Some(super::unix_time().unwrap() - 1);
+            session.save().unwrap();
+        }
+        super::write_private_atomic(&recovery, &encoded, "test expired download").unwrap();
+        let (verified, poll) = super::poll_candidates(&config, &state, swap_id, &context, outputs)
+            .await
+            .unwrap();
+        assert!(verified.is_none() && !poll.possible && !poll.timely);
+        assert!(
+            recovery.exists(),
+            "expired swaps must not process another download"
+        );
+    }
+
     #[test]
     fn artifact_retry_never_schedules_work_at_or_after_settlement_deadline() {
         let (_directory, state, swap_id, request_id) = retry_state();
-        let retry = defer_candidate_artifact_retry(&state, swap_id, request_id, 1_999, 2_000, None)
-            .unwrap();
+        let retry =
+            defer_candidate_artifact_retry(&state, swap_id, request_id, 1_999, 2_000).unwrap();
         assert!(!retry.timely);
         assert!(!retry.possible);
         assert!(retry.next_retry_at.is_none());
@@ -3809,102 +3746,9 @@ mod tests {
     }
 
     #[test]
-    fn identical_malformed_body_is_rejected_only_on_second_observation() {
-        let (_directory, state, swap_id, request_id) = retry_state();
-        let digest = "ab".repeat(32);
-        let first = defer_candidate_artifact_retry(
-            &state,
-            swap_id,
-            request_id,
-            1_000,
-            2_000,
-            Some(&digest),
-        )
-        .unwrap();
-        assert!(first.possible);
-        let session = state.session().unwrap();
-        let key = format!("{:#x}", B256::from(swap_id));
-        let candidate = &session
-            .state
-            .record(&key)
-            .unwrap()
-            .unwrap()
-            .proof_request_candidates[0];
-        assert!(!candidate.locally_rejected);
-        assert_eq!(candidate.malformed_artifact_observations, 1);
-        drop(session);
-
-        let second = defer_candidate_artifact_retry(
-            &state,
-            swap_id,
-            request_id,
-            1_002,
-            2_000,
-            Some(&digest),
-        )
-        .unwrap();
-        assert!(!second.possible);
-        let session = state.session().unwrap();
-        let candidate = &session
-            .state
-            .record(&key)
-            .unwrap()
-            .unwrap()
-            .proof_request_candidates[0];
-        assert!(candidate.locally_rejected);
-        assert_eq!(candidate.malformed_artifact_observations, 2);
-        assert!(candidate.artifact_next_retry_at.is_none());
-    }
-
-    #[test]
-    fn changed_malformed_body_digest_gets_its_own_confirmation() {
-        let (_directory, state, swap_id, request_id) = retry_state();
-        defer_candidate_artifact_retry(
-            &state,
-            swap_id,
-            request_id,
-            1_000,
-            2_000,
-            Some(&"ab".repeat(32)),
-        )
-        .unwrap();
-        defer_candidate_artifact_retry(
-            &state,
-            swap_id,
-            request_id,
-            1_002,
-            2_000,
-            Some(&"cd".repeat(32)),
-        )
-        .unwrap();
-        let session = state.session().unwrap();
-        let candidate = &session
-            .state
-            .record(&format!("{:#x}", B256::from(swap_id)))
-            .unwrap()
-            .unwrap()
-            .proof_request_candidates[0];
-        let expected_digest = "cd".repeat(32);
-        assert!(!candidate.locally_rejected);
-        assert_eq!(
-            candidate.malformed_artifact_sha256.as_deref(),
-            Some(expected_digest.as_str())
-        );
-        assert_eq!(candidate.malformed_artifact_observations, 1);
-    }
-
-    #[test]
     fn successful_status_clears_durable_artifact_retry_state() {
         let (_directory, state, swap_id, request_id) = retry_state();
-        defer_candidate_artifact_retry(
-            &state,
-            swap_id,
-            request_id,
-            1_000,
-            2_000,
-            Some(&"ab".repeat(32)),
-        )
-        .unwrap();
+        defer_candidate_artifact_retry(&state, swap_id, request_id, 1_000, 2_000).unwrap();
         clear_candidate_artifact_retry(&state, swap_id, request_id).unwrap();
         let session = state.session().unwrap();
         let candidate = &session
@@ -3915,8 +3759,6 @@ mod tests {
             .proof_request_candidates[0];
         assert_eq!(candidate.artifact_retry_count, 0);
         assert!(candidate.artifact_next_retry_at.is_none());
-        assert!(candidate.malformed_artifact_sha256.is_none());
-        assert_eq!(candidate.malformed_artifact_observations, 0);
     }
 
     #[test]

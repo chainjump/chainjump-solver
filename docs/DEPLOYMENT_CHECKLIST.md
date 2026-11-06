@@ -233,11 +233,12 @@ repository's isolated testing-only requester is not part of this production solv
   resumes, while every invoked request remains an eligible counted tombstone even when history is
   empty and the nonce is unchanged. Serve missing-URI, slow, transport-failed, oversized, truncated,
   malformed, and wrong-proof-mode fulfilled artifacts. Verify independent ten-second download/decode
-  and 8 MiB bounds, durable 2/4/8/30-second backoff, two identical malformed-body observations before
-  rejection, retry rather than rejection for declared and streamed oversized responses, immediate
-  cryptographic-invalidity rejection, replacement after quick exhaustion, and slow recovery of every
-  candidate only until the immutable settlement deadline. Include accepted leading-zero and trailing-
-  bincode representations, rejected 79-byte or nonnumeric public inputs, wrong SP1 versions, wrong
+  and 8 MiB bounds and one durable 2/4/8/30-second retry policy for transport, size, decoding,
+  public-values, and cryptographic failures. Verify unusable cached and fresh downloads are discarded,
+  replacement is permitted after quick exhaustion, and earlier candidates remain eligible for slow
+  retries only until the immutable settlement deadline. Restart during those retries and confirm
+  the budget is preserved and no invalid proof advances settlement. Include accepted leading-zero and
+  trailing-bincode representations, rejected 79-byte or nonnumeric public inputs, wrong SP1 versions, wrong
   encoded-proof lengths, oversized raw development proofs, 4 KiB
   URI boundaries, non-32-byte domains, and 8 KiB signed-request boundaries. Verify the process exits
   at startup with `SP1_CIRCUIT_MODE=dev`.

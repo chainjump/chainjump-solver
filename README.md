@@ -802,12 +802,12 @@ canonicalizes five decimal public inputs of at most 78 encoded bytes each, and r
 704-character hexadecimal Groth16 encoding; leading-zero and other numerically equivalent forms
 accepted by the pinned SDK are therefore accepted locally. Bounded trailing bincode data in a
 network artifact is ignored, matching the SDK decoder. The solver removes the unused development
-proof representation. A complete malformed body, including a shape
-failure, is hashed and rejected only after the identical digest is observed twice. Exact
-public-values mismatch or failed local Groth16 verification rejects immediately. Retry count and next
-time are durable: three quick backoffs are followed by 30-second polling until the immutable
-settlement deadline, and exhaustion of the quick budget no longer prevents a replacement paid
-attempt. Production client startup rejects `SP1_CIRCUIT_MODE=dev`.
+proof representation. Download, decoding, public-values, and cryptographic failures share one retry
+policy. An unusable cached or fresh download is discarded, and the request remains eligible for a
+fresh download. Retry count and next time are durable: failures receive 2-, 4-, and 8-second
+backoffs, then 30-second polling until the immutable settlement deadline. Exhausting the quick
+budget permits a replacement paid attempt under the existing three-attempt cap while the earlier
+request continues slow retries. Production client startup rejects `SP1_CIRCUIT_MODE=dev`.
 
 The complete witness is made available as public stdin to Succinct, but only the configured prover
 addresses may bid on the solver's proof requests. The example pins the reviewed six-prover active

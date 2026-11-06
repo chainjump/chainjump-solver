@@ -1,5 +1,28 @@
 # Local validation record
 
+## Unified proof-download retries (2026-11-06 UTC)
+
+Download, decoding, public-values, and cryptographic failures now share the existing durable retry
+counter and 2/4/8/30-second backoff. Unusable cached and fresh downloads are discarded. Removed
+malformed-body hashes, identical-response observation counts, and permanent candidate rejection.
+After quick retries, the existing logic permits a replacement under the three-paid-attempt cap;
+earlier requests remain eligible for slow retries until the immutable settlement deadline. All
+proof checks, size/time bounds, cached-download recovery, and paid-request journaling remain.
+This supersedes the historical malformed-body and permanent-rejection behavior described below.
+
+- Workspace all-target tests: 359 passed, with the optional real-wallet test ignored and
+  `prover::tests::reviewed_elf_and_both_vkey_identities_are_fail_closed` explicitly skipped. The
+  unchanged program, SDK version, and embedded key do not require the expensive key-derivation test
+  for this cleanup.
+- The new regression exercises repeated malformed downloads, public-values mismatch, and failed
+  cryptographic verification through cached-download recovery. It checks deletion, durable retry
+  counts across restarts, replacement eligibility, continued retries of earlier requests, no
+  invalid proof advancing settlement, and stopping at the settlement deadline. Existing cap,
+  pending-submission, backoff, proof-shape, and retained-proof verification tests also passed.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting, and `git diff --check`
+  passed. The existing `proc-macro-error2` future-compatibility warning remains.
+- Net reduction: 279 production Rust lines and 10 test lines, including comments and blank lines.
+
 ## Removal of earlier-release recovery (2026-11-06 UTC)
 
 Removed orphan final-SDK-proof recovery, previous-release proof-request limits, empty-whitelist

@@ -1904,11 +1904,8 @@ mod tests {
                 requester_nonce: 7,
                 created_at: 100,
                 deadline: 200,
-                locally_rejected: false,
                 artifact_retry_count: 0,
                 artifact_next_retry_at: None,
-                malformed_artifact_sha256: None,
-                malformed_artifact_observations: 0,
             }];
             record.proof_request_id = Some(format_swap_id([0x71; 32]));
             record.sdk_proof_path = Some("external-settlement.proof".into());

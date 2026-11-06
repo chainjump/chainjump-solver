@@ -204,14 +204,15 @@ Fulfilled SP1 artifacts remain locally verified even though new requests are res
 configured, operator-trusted prover whitelist. The solver bypasses the SDK's unbounded download path:
 status lookup and streamed download have a ten-second deadline, while bounded decoding runs outside
 the client lock with its own ten-second deadline. Both input and bincode decoding are capped at 8
-MiB. Transient processing failures are durably backed off rather than treated as proof invalidity;
-this includes declared and streamed size violations, whose bodies are never buffered beyond the
-limit. Before SDK verification, fixed proof-shape checks numerically parse and normalize every
+MiB. Download, decoding, size, public-values, and cryptographic failures share a durable retry
+counter and backoff. Unusable files are discarded, and oversized bodies are never buffered beyond
+the limit. Before SDK verification, fixed proof-shape checks numerically parse and normalize every
 decimal public input within a 78-byte encoded bound, require the exact Groth16 encoding length and
 pinned SP1 version, and strip the unused development proof representation. Bounded trailing bincode
-data and numerically equivalent input spellings are accepted to match the pinned SDK. An identical
-complete malformed body must be observed twice. Exact public-values mismatch or failed local
-Groth16 verification rejects immediately.
+data and numerically equivalent input spellings are accepted to match the pinned SDK. No failed
+proof advances settlement. After the quick retry budget, a replacement paid attempt may proceed
+under the three-attempt cap while the earlier request remains eligible for slow retries until the
+settlement deadline.
 Artifact URIs, request domains, and persisted signed requests have fixed bounds, and production
 client startup rejects `SP1_CIRCUIT_MODE=dev`.
 
@@ -268,9 +269,10 @@ IDs assigned to another local swap are excluded when reconciling history.
 The solver does not call SP1 SDK 6.10.0's retrying high-level request method. It uses the SDK's exact
 protobuf and signing format to send one request with the already-durable nonce, base fee, per-PGU
 cap, auction parameters, stdin URI, and expected-public-values hash. All history matches are stored;
-an invalid fulfilled candidate is durably rejected without blocking another duplicate. A new
-attempt is allowed only after no known or accepted-but-unindexed request can produce a timely proof,
-and the append-only attempt history is capped at three. Before each new bid, local admission
+an unusable fulfilled download is discarded and retried without blocking other candidates. A new
+attempt is allowed after no known or accepted-but-unindexed request remains timely, including when
+all downloaded candidates have exhausted their quick retries. The append-only attempt history is
+capped at three. Before each new bid, local admission
 accounting reserves three configured worst-case request costs for every committed swap through
 `proof_ready`, plus a requester-balance cushion of at least one more maximum-cost request. SP1 does
 not lock these future reservations, so external use of the requester balance can still invalidate

@@ -689,8 +689,9 @@ loss halts it again.
 Primary Monero RPC failure creates a separate persistent halt. Qualified relay RPCs may finish
 existing transactions only; neither successful recovery nor a systemd restart enables new bids.
 After repairing the primary, stop the runner and use
-`resume-bidding --acknowledge-monero-rpc-failure`. This freshly qualifies the primary and every
-configured relay and leaves bond-loss and recovery holds intact. The authoritative list, operator
+`resume-bidding --acknowledge-monero-rpc-failure`. This records acknowledgement without contacting
+RPCs and leaves bond-loss and recovery holds intact. The next startup must freshly qualify the
+primary and every configured relay before new bids resume. The authoritative list, operator
 signals and acknowledgement procedure are in [BIDDING_HALTS.md](docs/BIDDING_HALTS.md).
 
 An expired swap whose first Monero relay result was ambiguous can retain its exact payment inputs

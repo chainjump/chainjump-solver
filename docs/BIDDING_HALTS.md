@@ -8,7 +8,7 @@ continue recovery; the halt prevents new exposure. Preserve the state file.
 | Halt | Trigger | How it clears |
 | --- | --- | --- |
 | Confirmed bond loss | A canonically confirmed deadline with this signer still winning, or a confirmed `SwapExpired` event whose final accepted bid belongs to this signer. Evidence is retained in `bond_losses`. | Investigate and fix the cause, then acknowledge each exact swap with `resume-bidding --acknowledge-loss 0xSWAP_ID`. |
-| Primary Monero RPC failure | An observed primary RPC error, timeout, or failed suitability check, including unusable PoW/data responses or an unsynchronized primary. The latest incident is retained in `monero_rpc_failure`. | Repair the primary, then use `resume-bidding --acknowledge-monero-rpc-failure`. This forces fresh suitability and height checks on the primary and every configured relay before recording acknowledgement. |
+| Primary Monero RPC failure | An observed primary RPC error, timeout, or failed suitability check, including unusable PoW/data responses or an unsynchronized primary. The latest incident is retained in `monero_rpc_failure`. | Repair the primary, then use `resume-bidding --acknowledge-monero-rpc-failure`. This records acknowledgement locally; the next startup must qualify the primary and every configured relay before new bids can resume. |
 
 Acknowledging one reason leaves all others intact. A later incident sets the corresponding halt
 again. No additional compromise detector, balance-anomaly latch, or generic repeated-error latch is
@@ -25,8 +25,9 @@ and capable of supplying the full witness inputs, including requested PoW hashes
 Full capability checks run once at startup. There are no periodic rechecks. New-bid preflight
 reads the recorded results and still checks current synchronization and height agreement. Bid and
 payment paths never launch full probes. Observed daemon RPC failures take effect immediately.
-Wallet errors use normal workflow recovery. The separate operator acknowledgement command performs
-startup checks before clearing the halt.
+Wallet errors use normal workflow recovery. The separate operator acknowledgement command only
+updates durable state. The next startup performs fresh checks; a still-failing primary immediately
+sets the halt again.
 Status responses must stay within the configured skew of the highest observed tip; stale responses
 trigger rollover using the data already requested, without another capability probe.
 

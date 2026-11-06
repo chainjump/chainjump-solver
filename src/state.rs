@@ -23,7 +23,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::primitives::Address;
@@ -1090,6 +1090,15 @@ pub struct MoneroRpcFailure {
     pub acknowledged_at_unix_seconds: Option<u64>,
 }
 
+pub(crate) fn unix_seconds() -> Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock precedes Unix epoch")?
+        .as_secs();
+    ensure!(now != 0, "system clock is zero");
+    Ok(now)
+}
+
 /// Durable state bound to exactly one EVM deployment.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1729,6 +1738,16 @@ pub struct StateSession<'a> {
 }
 
 impl StateStore {
+    /// Record operator acknowledgement with the runner stopped. Normal startup
+    /// must qualify every endpoint again before any fresh bid can be admitted.
+    pub fn acknowledge_monero_rpc_failure(&self) -> Result<()> {
+        let mut store = self.session()?;
+        store
+            .state
+            .acknowledge_monero_rpc_failure(unix_seconds()?)?;
+        store.save()
+    }
+
     /// Losing the halt itself must not permit another worker to sign a bid.
     /// If it cannot be made durable, poison this shared store and stop.
     pub(crate) fn persist_monero_rpc_failure(&self, now: u64) -> Result<bool> {

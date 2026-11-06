@@ -81,7 +81,7 @@ process performs startup checks. A failed ordinary primary RPC triggers failover
 Ordinary reads try qualified fallbacks immediately. Witnesses stay on one endpoint per attempt;
 failed witnesses and sends return to the existing recovery loop without a separate RPC cooldown.
 Wallet errors use the normal workflow recovery path. Explicit operator acknowledgement
-runs startup checks in that separate command before clearing the primary-failure halt. After primary
+only updates durable state; the next startup must qualify all endpoints before new bids resume. After primary
 failure, recovery uses qualified relays only, even if the primary returns or the solver restarts.
 If every eligible relay is unavailable, existing swaps wait for relay recovery or operator intervention.
 
@@ -406,8 +406,8 @@ operator acknowledgement and monitoring. A systemd restart does not clear either
   fix, stop the runner and explicitly acknowledge each exact loss with `resume-bidding`. Status
   reports the active latch as `newBiddingHaltedForBondLoss`.
 - Primary Monero failure halt: new bids remain disabled across restarts until explicit
-  `resume-bidding --acknowledge-monero-rpc-failure` succeeds with fresh qualification of every
-  configured endpoint. Qualified relays finish existing work; status reports
+  `resume-bidding --acknowledge-monero-rpc-failure` records acknowledgement. The next startup
+  must qualify every configured endpoint before bidding resumes. Qualified relays finish existing work; status reports
   `newBiddingHaltedForMoneroRpcFailure` and `moneroRpcFailure`.
 - Fatal: state decoding, permissions, trust-domain, signed-transaction, or nonce invariants cannot
   be established; a post-replacement directory sync exhausts its retries and poisons the shared

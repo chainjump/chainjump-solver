@@ -162,9 +162,7 @@ async fn main() -> Result<()> {
             } => {
                 let state = open_state(&config)?;
                 if acknowledge_monero_rpc_failure {
-                    let daemon =
-                        chainjump_solver::rpc::MoneroDaemon::with_failover(&config.monero, &state)?;
-                    daemon.acknowledge_primary_failure().await?;
+                    state.acknowledge_monero_rpc_failure()?;
                     let store = state.session()?;
                     println!(
                         "{}",

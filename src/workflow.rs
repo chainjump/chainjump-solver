@@ -1,11 +1,6 @@
 //! Crash-safe orchestration for the solver's irreversible actions.
 
-use std::{
-    collections::HashSet,
-    fs,
-    path::Path,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, fs, path::Path, time::Instant};
 
 use alloy::primitives::{B256, U256};
 use anyhow::{Context, Result, bail, ensure};
@@ -2986,14 +2981,7 @@ pub fn status(state: &StateStore, swap_id: [u8; 32]) -> Result<SwapStatus> {
 /// Acknowledge one exact, investigated loss while the autonomous runner is
 /// stopped. Loss evidence remains in durable state permanently.
 pub fn resume_bidding(state: &StateStore, swap_id: [u8; 32]) -> Result<ResumeBiddingReport> {
-    let acknowledged_at_unix_seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_secs();
-    ensure!(
-        acknowledged_at_unix_seconds > 0,
-        "system clock cannot produce a valid acknowledgement timestamp"
-    );
+    let acknowledged_at_unix_seconds = crate::state::unix_seconds()?;
 
     let key = format_bytes32(swap_id);
     let mut store = open_state(state)?;

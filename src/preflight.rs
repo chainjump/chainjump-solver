@@ -136,7 +136,7 @@ pub(crate) async fn preflight_with_quote(
     let wallet_validation = wallet.validate_address(&intent.recipient_address).await?;
     validate_wallet_recipient(intent.local_address_kind, &wallet_validation)?;
 
-    daemon.ensure_suitable_for_new_bids().await?;
+    daemon.ensure_suitable_for_new_bids()?;
     let (monero_tip, network_difficulty) = trusted_daemon_state(daemon).await?;
     ensure_remote_daemon_heights(config, monero_tip, remote_daemons).await?;
     wallet.select_daemon(daemon).await?;

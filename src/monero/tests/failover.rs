@@ -128,7 +128,7 @@ async fn startup_qualification_is_once_only_and_transaction_paths_never_probe() 
     let dir = tempfile::tempdir().unwrap();
     let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
-    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
     assert!(daemon.info().await.is_err());
     assert_eq!(block_reads.load(Ordering::Relaxed), 0);
     let (first, second) = tokio::join!(
@@ -148,7 +148,7 @@ async fn startup_qualification_is_once_only_and_transaction_paths_never_probe() 
             fixture.payment_height + 6
         );
     }
-    daemon.ensure_suitable_for_new_bids().await.unwrap();
+    daemon.ensure_suitable_for_new_bids().unwrap();
     daemon.pin().unwrap();
     assert_eq!(block_reads.load(Ordering::Relaxed), 2);
     state
@@ -257,7 +257,7 @@ async fn height_disagreement_invalidates_early_qualification_results() {
         assert!(daemon.pin().is_err());
         release.send(()).unwrap();
         assert!(refresh.await.unwrap().is_err());
-        assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+        assert!(daemon.ensure_suitable_for_new_bids().is_err());
         assert!(state.session().unwrap().state.monero_rpc_halted());
         assert_eq!(daemon.pin().unwrap().url().clone(), current.url);
         assert_eq!(
@@ -334,7 +334,7 @@ async fn primary_is_never_reselected_while_halted_even_if_every_relay_fails() {
     // A returned primary is never reused, even when every fallback fails.
     assert!(daemon.info().await.is_err());
     assert_eq!(primary_reads.load(Ordering::Relaxed), reads);
-    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
     assert!(state.session().unwrap().state.monero_rpc_halted());
 
     relay_down.store(false, Ordering::Relaxed);
@@ -350,8 +350,48 @@ async fn primary_is_never_reselected_while_halted_even_if_every_relay_fails() {
     );
     assert_eq!(daemon.pin().unwrap().url().clone(), relay.url);
     assert_eq!(primary_reads.load(Ordering::Relaxed), reads);
-    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
     assert!(state.session().unwrap().state.monero_rpc_halted());
+}
+
+#[tokio::test]
+async fn exhausted_relays_remain_retryable_without_reusing_primary() {
+    let fixture = Arc::new(network_fixture());
+    let down = Arc::new(Mutex::new([false; 3]));
+    let reads = Arc::new(Mutex::new([0; 3]));
+    let provider = |index: usize| {
+        let fixture = Arc::clone(&fixture);
+        let down = Arc::clone(&down);
+        let reads = Arc::clone(&reads);
+        MockRpc::new(move |request| {
+            reads.lock().unwrap()[index] += 1;
+            (!down.lock().unwrap()[index]).then(|| primary_response(request, &fixture))
+        })
+    };
+    let primary = provider(0);
+    let relay = provider(1);
+    let backup = provider(2);
+    let config = configuration(&primary, &[&relay, &backup]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    daemon.initialize_suitability().await.unwrap();
+    *reads.lock().unwrap() = [0; 3];
+    *down.lock().unwrap() = [true; 3];
+    assert!(daemon.info().await.is_err());
+    assert_eq!(*reads.lock().unwrap(), [1; 3]);
+    assert!(state.session().unwrap().state.monero_rpc_halted());
+
+    // Exhausting the list cannot permanently discard a relay that later recovers.
+    // The primary remains excluded even when it returns first.
+    *down.lock().unwrap() = [false, true, false];
+    assert_eq!(
+        daemon.info().await.unwrap().height,
+        fixture.payment_height + 1
+    );
+    assert_eq!(*reads.lock().unwrap(), [1, 2, 2]);
+    assert_eq!(daemon.pin().unwrap().url(), &backup.url);
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
 }
 
 #[tokio::test]
@@ -544,18 +584,19 @@ async fn primary_outage_recovers_reads_but_halt_survives_restart_and_return_of_p
     );
     assert!(state.session().unwrap().state.monero_rpc_halted());
     failed.store(false, Ordering::Relaxed);
-    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
     drop(daemon);
     drop(state);
     let state = StateStore::open(&path, &domain()).unwrap();
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
     daemon.initialize_suitability().await.unwrap();
-    assert!(daemon.ensure_suitable_for_new_bids().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
     daemon.info().await.unwrap();
     let report = crate::workflow::status(&state, [0; 32]).unwrap();
     assert!(report.new_bidding_halted_for_monero_rpc_failure);
     assert!(!report.known);
-    daemon.acknowledge_primary_failure().await.unwrap();
+    drop(daemon);
+    state.acknowledge_monero_rpc_failure().unwrap();
     assert!(
         state
             .session()
@@ -575,6 +616,12 @@ async fn primary_outage_recovers_reads_but_halt_survives_restart_and_return_of_p
             .acknowledged_at_unix_seconds
             .is_some()
     );
+    // Acknowledgement does not bypass the next process's startup qualification.
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
+    daemon.initialize_suitability().await.unwrap();
+    daemon.ensure_suitable_for_new_bids().unwrap();
+    assert_eq!(daemon.pin().unwrap().url(), &primary.url);
     // A later incident is a new latch; acknowledgement is not a permanent bypass.
     failed.store(true, Ordering::Relaxed);
     daemon.info().await.unwrap();
@@ -664,7 +711,7 @@ async fn witness_restarts_on_one_qualified_relay_after_primary_fails_mid_read() 
 }
 
 #[tokio::test]
-async fn recovery_skips_reachable_but_incapable_relay_and_acknowledgement_requires_primary() {
+async fn acknowledgement_cannot_bypass_failed_startup_and_recovery_skips_incapable_relays() {
     let fixture = Arc::new(network_fixture());
     let primary = MockRpc::new(|_| None);
     let incapable = MockRpc::new({
@@ -689,8 +736,16 @@ async fn recovery_skips_reachable_but_incapable_relay_and_acknowledgement_requir
         fixture.payment_height + 1
     );
     assert_eq!(daemon.pin().unwrap().url().clone(), capable.url);
-    assert!(daemon.acknowledge_primary_failure().await.is_err());
+    drop(daemon);
+    // Acknowledgement works offline; a still-broken primary re-latches at startup.
+    state.acknowledge_monero_rpc_failure().unwrap();
+    assert!(!state.session().unwrap().state.monero_rpc_halted());
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
+    assert!(daemon.initialize_suitability().await.is_err());
+    assert!(daemon.ensure_suitable_for_new_bids().is_err());
     assert!(state.session().unwrap().state.monero_rpc_halted());
+    assert_eq!(daemon.pin().unwrap().url(), &capable.url);
 }
 
 #[tokio::test]

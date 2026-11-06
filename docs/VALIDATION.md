@@ -1,5 +1,38 @@
 # Local validation record
 
+## Further Monero RPC simplification (2026-11-06 UTC)
+
+Endpoint selection and read retries now share one ordered candidate list; each ordinary read tries
+each eligible endpoint at most once. Pinned witnesses and sends still return to the existing workflow
+before retrying. Startup miner/payment checks share transaction fetching, inclusion checks and the
+existing transaction-hash routine. The separate halt-reporting functions and timestamp readers are
+consolidated.
+
+Operator acknowledgement now only records durable state with the runner stopped. The next startup
+must qualify all providers before admitting new bids; a still-failing primary sets the persistent
+halt again. Previous entries describing network checks inside acknowledgement are superseded.
+
+Compared with `bc73152`, production Rust decreased by 47 lines, including comments and blank lines.
+The net production addition since `014c388` is 591 lines across all RPC-related work:
+
+| Source area | Net added production lines |
+| --- | ---: |
+| RPC selection and startup coordination (`monero_rpc.rs`) | 253 |
+| Startup witness-data validation (`monero.rs`) | 98 |
+| Durable state, CLI and runner reporting | 162 |
+| RPC/wallet integration and other call sites | 78 |
+
+Validation at the pinned protocol revision:
+
+- Core all-target tests: 309 passed (306 unit and three integration), including 16 failover tests.
+  Coverage includes exhausted relays recovering without primary reuse, mandatory startup checks
+  after acknowledgement, witness rebuilds, wallet serialization and payment deadline ordering.
+- Solver CLI tests: four passed.
+- Workspace all-target Clippy with `--no-deps -- -D warnings`, formatting and `git diff --check` passed.
+  The existing dependency future-compatibility notice remains unchanged.
+
+Tests use local fixtures. No live payment or service deployment was performed.
+
 ## Simplified Monero RPC integration (2026-11-06 UTC)
 
 The existing daemon client now owns provider selection directly. Removed the separate endpoint/pool

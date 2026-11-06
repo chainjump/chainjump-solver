@@ -111,8 +111,7 @@ async fn run_inner(
     let clients = Arc::new(ProcessClients::new(config, &state).await?);
     cleanup_finished_swaps(config, &state)?;
     arm_recovery_after_restart(&state)?;
-    report_bond_loss_halt(&state)?;
-    report_monero_rpc_halt(&state)?;
+    report_bidding_halts(&state)?;
     let mut halt_reported_at = Instant::now();
     let mut workers = JoinSet::new();
     let mut running = HashSet::new();
@@ -144,8 +143,7 @@ async fn run_inner(
 
     loop {
         if halt_reported_at.elapsed() >= Duration::from_secs(60) {
-            report_bond_loss_halt(&state)?;
-            report_monero_rpc_halt(&state)?;
+            report_bidding_halts(&state)?;
             halt_reported_at = Instant::now();
         }
         tracing::debug!(
@@ -1329,7 +1327,7 @@ async fn record_bond_loss(
     Ok(())
 }
 
-fn report_bond_loss_halt(state: &StateStore) -> Result<()> {
+fn report_bidding_halts(state: &StateStore) -> Result<()> {
     let store = open_state(state)?;
     if let Some(loss) = store.state.unacknowledged_bond_losses().next() {
         tracing::error!(
@@ -1341,11 +1339,6 @@ fn report_bond_loss_halt(state: &StateStore) -> Result<()> {
             "new bidding remains halted pending acknowledgement of confirmed bond loss"
         );
     }
-    Ok(())
-}
-
-fn report_monero_rpc_halt(state: &StateStore) -> Result<()> {
-    let store = open_state(state)?;
     if store.state.monero_rpc_halted() {
         tracing::error!(
             event = "monero_primary_rpc_halt_active",

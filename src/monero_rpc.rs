@@ -1,6 +1,11 @@
 //! Startup qualification and shared selection for the existing Monero RPC client.
 
-use crate::{config::MoneroConfig, monero::qualify_daemon, rpc::HttpJsonClient, state::StateStore};
+use crate::{
+    config::MoneroConfig,
+    monero::qualify_daemon,
+    rpc::HttpJsonClient,
+    state::{StateStore, unix_seconds},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     future::Future,
@@ -8,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{sync::OnceCell, task::JoinSet, time::timeout};
 use url::Url;
@@ -27,15 +32,6 @@ struct Failover {
     highest_tip: AtomicU64,
     maximum_skew: u64,
     state: StateStore,
-}
-
-fn unix_seconds() -> Result<u64> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock precedes Unix epoch")?
-        .as_secs();
-    ensure!(now != 0, "system clock is zero");
-    Ok(now)
 }
 
 impl MoneroDaemon {
@@ -72,11 +68,15 @@ impl MoneroDaemon {
     /// Keep a witness attempt or a broadcast on one endpoint. A failed attempt
     /// returns to the existing workflow, which rechecks deadlines before retrying.
     pub(crate) fn pin(&self) -> Result<Self> {
+        Ok(self.candidates()?.remove(0))
+    }
+
+    fn candidates(&self) -> Result<Vec<Self>> {
         let Some(control) = &self.control else {
-            return Ok(self.clone());
+            return Ok(vec![self.clone()]);
         };
         if self.pinned.is_some() {
-            return Ok(self.clone());
+            return Ok(vec![self.clone()]);
         }
         let qualified = control
             .qualified
@@ -84,20 +84,27 @@ impl MoneroDaemon {
             .context("Monero startup checks are incomplete")?;
         let halted = control.state.session()?.state.monero_rpc_halted();
         let selected = control.selected.load(Ordering::Relaxed);
-        let index = std::iter::once(selected)
-            .chain(0..qualified.len())
-            .find(|&index| qualified[index] && (index == 0) != halted)
+        let start = if halted { selected.max(1) } else { 0 };
+        let candidates: Vec<_> = (start..qualified.len())
+            .chain(0..start)
+            .filter(|&index| qualified[index] && (index != 0 || !halted))
+            .map(|index| {
+                let mut endpoint = control.endpoints[index].clone();
+                endpoint.control = Some(Arc::clone(control));
+                endpoint.pinned = Some(index);
+                endpoint
+            })
+            .collect();
+        let first = candidates
+            .first()
             .context("no qualified Monero recovery endpoint available")?;
         let _ = control.selected.compare_exchange(
             selected,
-            index,
+            first.pinned.expect("candidate has an endpoint index"),
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
-        let mut endpoint = control.endpoints[index].clone();
-        endpoint.control = Some(Arc::clone(control));
-        endpoint.pinned = Some(index);
-        Ok(endpoint)
+        Ok(candidates)
     }
 
     pub(crate) fn url(&self) -> &Url {
@@ -114,23 +121,8 @@ impl MoneroDaemon {
         F: Fn(Self) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let attempts = match (&self.control, self.pinned) {
-            (Some(control), None) => {
-                let first = usize::from(control.state.session()?.state.monero_rpc_halted());
-                control
-                    .qualified
-                    .get()
-                    .context("Monero startup checks are incomplete")?
-                    .iter()
-                    .skip(first)
-                    .filter(|ok| **ok)
-                    .count()
-            }
-            _ => 1,
-        };
         let mut last = anyhow::anyhow!("no qualified Monero recovery endpoint available");
-        for _ in 0..attempts {
-            let endpoint = self.pin()?;
+        for endpoint in self.candidates()? {
             match operation(endpoint.clone()).await {
                 Ok(value) => return Ok(value),
                 Err(error) => {
@@ -155,7 +147,7 @@ impl MoneroDaemon {
         Ok(())
     }
 
-    pub(crate) async fn ensure_suitable_for_new_bids(&self) -> Result<()> {
+    pub(crate) fn ensure_suitable_for_new_bids(&self) -> Result<()> {
         if let Some(control) = &self.control {
             control
                 .state
@@ -184,30 +176,6 @@ impl MoneroDaemon {
                 "Monero startup suitability checks failed; see provider errors"
             );
         }
-        Ok(())
-    }
-
-    pub async fn acknowledge_primary_failure(&self) -> Result<()> {
-        let control = self
-            .control
-            .as_ref()
-            .context("acknowledgement requires configured recovery endpoints")?;
-        ensure!(
-            control.state.session()?.state.monero_rpc_halted(),
-            "no unacknowledged primary Monero RPC failure"
-        );
-        // The stopped-runner acknowledgement command creates a fresh client.
-        self.initialize_suitability().await?;
-        let mut store = control.state.session()?;
-        store
-            .state
-            .acknowledge_monero_rpc_failure(unix_seconds()?)?;
-        store.save()?;
-        control.selected.store(0, Ordering::Relaxed);
-        tracing::warn!(
-            event = "monero_primary_failure_acknowledged",
-            "operator acknowledged primary Monero RPC failure"
-        );
         Ok(())
     }
 }

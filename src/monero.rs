@@ -463,60 +463,47 @@ pub(crate) async fn qualify_daemon(daemon: &MoneroDaemon) -> Result<u64> {
             "qualification block data does not match its hash"
         );
     }
-    let miner = daemon
-        .transactions(std::slice::from_ref(&block.miner_tx_hash), false)
-        .await?
-        .into_iter()
-        .next()
-        .context("daemon omitted miner transaction")?;
-    ensure!(
-        miner.tx_hash.is_empty() || miner.tx_hash.eq_ignore_ascii_case(&block.miner_tx_hash),
-        "wrong miner transaction returned"
-    );
-    ensure!(
-        !miner.in_pool && !miner.double_spend_seen && miner.block_height == block.height,
-        "miner transaction inclusion is inconsistent"
-    );
-    let encoded = if miner.as_hex.is_empty() {
-        &miner.pruned_as_hex
-    } else {
-        &miner.as_hex
-    };
-    let bytes = decode_hex_nonempty(encoded, "complete miner transaction")?;
-    // v2 coinbase has a one-byte null RingCT base and no prunable component.
-    ensure!(
-        bytes.len() > 2 && bytes[0] == 2 && bytes.last() == Some(&0),
-        "unsupported or truncated miner transaction"
-    );
-    let mut hashes = [0; 96];
-    hashes[..32].copy_from_slice(&cn_fast_hash(&bytes[..bytes.len() - 1]));
-    hashes[32..64].copy_from_slice(&cn_fast_hash(&[0]));
-    ensure!(
-        cn_fast_hash(&hashes) == decode_hash(&block.miner_tx_hash, "miner txid")?,
-        "miner transaction bytes do not match their ID"
-    );
-
-    let txid = &block.tx_hashes[0];
-    let tx = daemon
-        .transactions(std::slice::from_ref(txid), true)
-        .await?
-        .into_iter()
-        .next()
-        .context("daemon omitted qualification transaction")?;
-    ensure!(
-        tx.tx_hash.is_empty() || tx.tx_hash.eq_ignore_ascii_case(txid),
-        "wrong qualification transaction returned"
-    );
-    ensure!(
-        !tx.in_pool && !tx.double_spend_seen && tx.block_height == block.height,
-        "qualification transaction inclusion is inconsistent"
-    );
-    let (prefix, base, _, _) = split_pruned_transaction(&tx.pruned_as_hex)?;
-    let prunable = decode_hash(&tx.prunable_hash, "prunable hash")?;
-    ensure!(
-        pruned_transaction_id(&prefix, &base, prunable) == decode_hash(txid, "transaction ID")?,
-        "pruned transaction bytes do not match their ID"
-    );
+    for (txid, prune) in [(&block.miner_tx_hash, false), (&block.tx_hashes[0], true)] {
+        let tx = daemon
+            .transactions(std::slice::from_ref(txid), prune)
+            .await?
+            .into_iter()
+            .next()
+            .context("daemon omitted qualification transaction")?;
+        ensure!(
+            tx.tx_hash.is_empty() || tx.tx_hash.eq_ignore_ascii_case(txid),
+            "wrong qualification transaction returned"
+        );
+        ensure!(
+            !tx.in_pool && !tx.double_spend_seen && tx.block_height == block.height,
+            "qualification transaction inclusion is inconsistent"
+        );
+        let computed_id = if prune {
+            let (prefix, base, _, _) = split_pruned_transaction(&tx.pruned_as_hex)?;
+            pruned_transaction_id(
+                &prefix,
+                &base,
+                decode_hash(&tx.prunable_hash, "prunable hash")?,
+            )
+        } else {
+            let encoded = if tx.as_hex.is_empty() {
+                &tx.pruned_as_hex
+            } else {
+                &tx.as_hex
+            };
+            let bytes = decode_hex_nonempty(encoded, "complete miner transaction")?;
+            // v2 coinbase has a one-byte null RingCT base and no prunable component.
+            ensure!(
+                bytes.len() > 2 && bytes[0] == 2 && bytes.last() == Some(&0),
+                "unsupported or truncated miner transaction"
+            );
+            pruned_transaction_id(&bytes[..bytes.len() - 1], &[0], [0; 32])
+        };
+        ensure!(
+            computed_id == decode_hash(txid, "transaction ID")?,
+            "transaction bytes do not match their ID"
+        );
+    }
     Ok(tip)
 }
 

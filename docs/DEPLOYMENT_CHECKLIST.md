@@ -132,8 +132,9 @@ repository's isolated testing-only requester is not part of this production solv
   proof-attempt, deadline, and terminal events reach the monitored collector. Confirm the direct
   file, if enabled, is created owner-only and rejects public/symlinked targets. Treat logs as
   sensitive operational evidence, monitor retention and disk headroom, rehearse journal export and
-  encrypted incident preservation, and verify rotation is performed only by restarting a drained
-  process. Confirm logs are never used as recovery state and that configured secrets, raw/signed
+  encrypted incident preservation. Journald rotates service logs without restarting the solver;
+  an optional direct log file must be reopened by restarting a drained process after rotation.
+  Confirm logs are never used as recovery state and that configured secrets, raw/signed
   transactions, key images, witness/proof contents, signed proof requests, artifact URLs, RPC
   request bodies, successful RPC response bodies, and configured RPC URLs are absent from
   solver-authored fields. Decide whether the diagnostic benefit of the default

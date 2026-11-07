@@ -22,12 +22,17 @@ wallet RPC service output. Host/kernel logs remain in the normal system journal.
    `LogNamespace=chainjump` in both units. Wallet RPC must reopen the same wallet
    without prompting and run without `--detach`. Any native Monero file logs
    need their own retention settings; journald only manages the output it captures.
+   Keep relative configuration paths under the same working directory used for
+   initialization. If persistent data is on a separate mount, add
+   `RequiresMountsFor=/absolute/data/path` under `[Unit]` in each service that
+   needs it, using its actual data paths, so systemd mounts them before starting it.
 3. Review the [journal policy](systemd/journald@chainjump.conf). Adjust
    `SystemMaxUse=5G` for a different log budget and `SystemKeepFree=10G` for the
    host's free-space reserve. Install the policy before the first service start.
    From the repository, omit `sudo` if already root:
 
    ```sh
+   sudo systemd-analyze verify docs/systemd/chainjump-solver.service docs/systemd/chainjump-wallet-rpc.service
    sudo install -m 0644 docs/systemd/journald@chainjump.conf /etc/systemd/journald@chainjump.conf
    sudo install -m 0644 docs/systemd/*.service /etc/systemd/system/
    sudo systemctl daemon-reload
@@ -48,7 +53,16 @@ wallet RPC service output. Host/kernel logs remain in the normal system journal.
    ```
 
 Both services restart exited processes after five seconds and start at boot.
+`StartLimitIntervalSec=0` keeps repeated startup failures from exhausting systemd's
+start limit. An explicit `systemctl stop` leaves the service stopped until it is
+started again or the enabled service is started at the next boot.
 If you run a local `monerod`, enable automatic restart and boot startup for it too.
+Restarts resume saved commitments; elapsed downtime still counts against swap deadlines.
+
+`After=chainjump-wallet-rpc.service` orders process startup; it does not wait for wallet
+synchronization or RPC readiness. The solver retries wallet-dependent work and uses
+`Wants=` for the wallet service, allowing proof/settlement recovery to continue for
+swaps that no longer need the wallet while it is unavailable.
 
 Wallet RPC remains a separate process. Configure its initial daemon as the primary; the solver
 uses authenticated `set_daemon` at wallet workflow boundaries under its existing operation lock to reapply the
@@ -62,6 +76,17 @@ These units retain logs and restart processes but do not send operator notificat
 your monitoring destination separately.
 
 ## Check persistence and retrieve logs
+
+Verify both services are enabled for boot and running:
+
+```sh
+sudo systemctl is-enabled chainjump-wallet-rpc.service chainjump-solver.service
+sudo systemctl is-active chainjump-wallet-rpc.service chainjump-solver.service
+```
+
+Expect two `enabled` results and two `active` results. Repeat these checks after the
+next planned reboot. Also inspect the solver events below: an active process may
+still be retrying a dependency or deliberately halting new bids.
 
 After startup, synchronize the namespace and inspect its disk usage and recent solver
 events. These commands do not invoke a second solver process:

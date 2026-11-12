@@ -8,6 +8,14 @@ current technical requirements and review recommendations.
 
 ## Local RandomX fallback (2026-11-12 UTC)
 
+The subsequent controlled-failover instrumentation adds a local
+`monero_wallet_daemon_selected` event after successful wallet daemon selection.
+It records only hostname, port and TLS use, allowing the live harness to check
+selection of a recovery relay after restarting the wallet. It sends no external
+notification and logs no credentials or URL paths. Workspace release Clippy and
+formatting passed for this diagnostic-only change; the funded scenario is recorded
+separately by the deployment harness when exercised.
+
 Missing or empty daemon PoW hashes now use `randomx_sp1::hash` on a blocking worker.
 The existing block/seed validation is reused, and the provider pool shares a
 512-entry cache keyed by block hash and seed hash. One computation runs at a time;

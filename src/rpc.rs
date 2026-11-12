@@ -707,6 +707,13 @@ impl MoneroWallet {
             )
             .await
             .context("selecting the wallet's Monero daemon")?;
+        tracing::info!(
+            event = "monero_wallet_daemon_selected",
+            daemon.host = url.host_str().unwrap_or_default(),
+            daemon.port = url.port_or_known_default().unwrap_or(0),
+            daemon.tls = url.scheme() == "https",
+            "wallet accepted the selected Monero recovery endpoint"
+        );
         Ok(endpoint)
     }
 

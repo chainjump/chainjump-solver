@@ -67,7 +67,8 @@ swaps that no longer need the wallet while it is unavailable.
 Wallet RPC remains a separate process. Configure its initial daemon as the primary; the solver
 uses authenticated `set_daemon` at wallet workflow boundaries under its existing operation lock to reapply the
 currently qualified primary or recovery relay, including after a wallet restart. Every configured
-relay must provide witness data and requested PoW hashes, not just transaction propagation.
+relay must provide complete witness data, including block and seed headers. Missing PoW
+hashes are computed locally; transaction propagation alone is insufficient.
 
 Review [BIDDING_HALTS.md](BIDDING_HALTS.md) before enabling bidding. Confirmed bond loss and primary
 Monero failure block new bids across service restarts until explicit acknowledgement; existing

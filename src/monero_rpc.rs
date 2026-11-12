@@ -2,12 +2,16 @@
 
 use crate::{
     config::MoneroConfig,
-    monero::qualify_daemon,
-    rpc::HttpJsonClient,
+    monero::{
+        decode_hash, hashing_blob, link_id, qualify_daemon, randomx_seed_height,
+        validate_block_header,
+    },
+    rpc::{DaemonBlock, HttpJsonClient},
     state::{StateStore, unix_seconds},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::VecDeque,
     future::Future,
     sync::{
         Arc,
@@ -16,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OnceCell, watch},
+    sync::{Mutex, OnceCell, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -25,8 +29,17 @@ use url::Url;
 #[derive(Clone)]
 pub struct MoneroDaemon {
     pub(crate) http: HttpJsonClient,
+    pow_cache: Arc<Mutex<VecDeque<CachedPow>>>,
     control: Option<Arc<Failover>>,
     pinned: Option<usize>,
+}
+
+const POW_CACHE_CAPACITY: usize = 512;
+
+struct CachedPow {
+    block: [u8; 32],
+    seed: [u8; 32],
+    hash: [u8; 32],
 }
 
 struct Failover {
@@ -42,13 +55,14 @@ impl MoneroDaemon {
     pub fn new(url: Url) -> Result<Self> {
         Ok(Self {
             http: HttpJsonClient::new(url, None)?,
+            pow_cache: Arc::default(),
             control: None,
             pinned: None,
         })
     }
 
     pub fn with_failover(config: &MoneroConfig, state: &StateStore) -> Result<Self> {
-        let endpoints = std::iter::once(&config.daemon_url)
+        let mut endpoints = std::iter::once(&config.daemon_url)
             .chain(&config.rebroadcast_daemon_urls)
             .cloned()
             .map(Self::new)
@@ -58,6 +72,9 @@ impl MoneroDaemon {
             "Monero recovery requires a primary and a fallback"
         );
         let mut client = endpoints[0].clone();
+        for endpoint in &mut endpoints {
+            endpoint.pow_cache = Arc::clone(&client.pow_cache);
+        }
         client.control = Some(Arc::new(Failover {
             endpoints,
             qualified: OnceCell::new(),
@@ -67,6 +84,52 @@ impl MoneroDaemon {
             state: state.clone(),
         }));
         Ok(client)
+    }
+
+    pub(crate) async fn local_pow_hash(&self, block: &DaemonBlock) -> Result<String> {
+        validate_block_header(block)?;
+        let blob = hashing_blob(block)?;
+        let seed_height = randomx_seed_height(block.height);
+        let block = decode_hash(&block.block_hash, "block hash")?;
+        ensure!(
+            link_id(&blob) == block,
+            "block data does not match its hash"
+        );
+        let seed_header = self.header(seed_height, false).await?;
+        ensure!(
+            !seed_header.orphan_status,
+            "RandomX seed header is orphaned"
+        );
+        let seed = decode_hash(&seed_header.hash, "RandomX seed hash")?;
+        self.cached_pow_hash(block, seed, blob).await
+    }
+
+    async fn cached_pow_hash(
+        &self,
+        block: [u8; 32],
+        seed: [u8; 32],
+        blob: Vec<u8>,
+    ) -> Result<String> {
+        let mut cache = Arc::clone(&self.pow_cache).lock_owned().await;
+        if let Some(cached) = cache
+            .iter()
+            .find(|entry| entry.block == block && entry.seed == seed)
+        {
+            return Ok(hex::encode(cached.hash));
+        }
+        // Keep the guard in the blocking job: concurrent swaps/providers share
+        // one computation and one 256 MiB RandomX cache, even if a caller cancels.
+        let hash = tokio::task::spawn_blocking(move || {
+            let hash = randomx_sp1::hash(&seed, &blob);
+            if cache.len() == POW_CACHE_CAPACITY {
+                cache.pop_front();
+            }
+            cache.push_back(CachedPow { block, seed, hash });
+            hash
+        })
+        .await
+        .context("local RandomX hashing task failed")?;
+        Ok(hex::encode(hash))
     }
 
     /// Keep a witness attempt or a broadcast on one endpoint. A failed attempt
@@ -252,7 +315,7 @@ impl Failover {
             tasks.spawn(async move {
                 (
                     index,
-                    timeout(Duration::from_secs(10), qualify_daemon(&endpoint))
+                    timeout(Duration::from_secs(30), qualify_daemon(&endpoint))
                         .await
                         .context("Monero suitability probe timed out")
                         .and_then(|result| result),
@@ -285,5 +348,98 @@ impl Failover {
             self.failed(0, &anyhow::anyhow!("primary failed startup qualification"))?;
         }
         Ok(qualified)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_pow_cache_bounds_forks_and_survives_cancelled_waiters() {
+        // Mainnet block 3804906, seed height 3803136. The result also meets
+        // the recorded network difficulty, independently of the RPC's PoW field.
+        let block = decode_hash(
+            "58ab79b56a0bb62b952abd21ff564aa16174a377b3393a2108a7978193ac7ecd",
+            "block",
+        )
+        .unwrap();
+        let seed = decode_hash(
+            "e2458a790f779563f5306578ac1869203cd09422496db7150f5239004ed2d978",
+            "seed",
+        )
+        .unwrap();
+        let blob = hex::decode(concat!(
+            "1010f9d4d7d70690b52d232d7d98ac11068ea8d5c40e62c5f45f5cca731886da53862570bc2898",
+            "7f090d2e1d3a0e23d0073af4de8a7cb1917177c3d41e7991d5bb359fd30e12b727d53e3409"
+        ))
+        .unwrap();
+        assert_eq!(link_id(&blob), block);
+        let config: crate::Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let domain = config.state_domain_for_signer(alloy::primitives::Address::repeat_byte(0x22));
+        let state = StateStore::initialize(&dir.path().join("state.json"), &domain).unwrap();
+        let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+        let endpoints = &daemon.control.as_ref().unwrap().endpoints;
+        {
+            let mut cache = daemon.pow_cache.lock().await;
+            for index in 0..POW_CACHE_CAPACITY {
+                let mut other_block = block;
+                let mut other_seed = seed;
+                // Both halves of the cache key must match, including after a fork.
+                if index % 2 == 0 {
+                    other_block[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                } else {
+                    other_seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                }
+                cache.push_back(CachedPow {
+                    block: other_block,
+                    seed: other_seed,
+                    hash: [0xff; 32],
+                });
+            }
+        }
+        let first = tokio::spawn({
+            let daemon = endpoints[0].clone();
+            let blob = blob.clone();
+            async move { daemon.cached_pow_hash(block, seed, blob).await }
+        });
+        // A current-thread runtime can still run this waiter during hashing.
+        timeout(Duration::from_secs(10), async {
+            while daemon.pow_cache.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let (one, two) = tokio::join!(
+            endpoints[1].cached_pow_hash(block, seed, blob.clone()),
+            endpoints[2].cached_pow_hash(block, seed, blob),
+        );
+        let expected = "48d83b2f9f9de6ef6c3bd7a303d2faa3fcc2446702c7573325b7580000000000";
+        assert_eq!(one.unwrap(), expected);
+        assert_eq!(two.unwrap(), expected);
+        assert!(crate::monero::meets_difficulty(
+            decode_hash(expected, "PoW").unwrap(),
+            0xc4512edbe4
+        ));
+        let cache = daemon.pow_cache.lock().await;
+        assert_eq!(cache.len(), POW_CACHE_CAPACITY);
+        assert_eq!(
+            cache
+                .iter()
+                .filter(|entry| entry.block == block && entry.seed == seed)
+                .count(),
+            1
+        );
+        let mut oldest = block;
+        oldest[..8].fill(0);
+        assert!(
+            !cache
+                .iter()
+                .any(|entry| entry.block == oldest && entry.seed == seed)
+        );
     }
 }

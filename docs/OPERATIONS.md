@@ -66,11 +66,21 @@ be inferred from the example configuration.
 
 ## Required Monero RPC behavior: PoW hashes
 
-The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` endpoint must honor `get_block` requests with
-`fill_pow_hash=true` and return `result.block_header.pow_hash` as a 32-byte hash encoded in
-64 unprefixed hexadecimal characters. Restricted `monerod` RPC suppresses this field even when
-requested; see the [Monero RPC implementation](https://github.com/monero-project/monero/blob/25baaafad81a6e202a0cb5ee6df0b2c9b8a6ec64/src/rpc/core_rpc_server.cpp).
-This is a **daemon RPC** requirement; wallet RPC remains a separate authenticated loopback service.
+The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` endpoint must
+supply canonical block data and RandomX seed headers. The solver requests `fill_pow_hash=true`;
+when `result.block_header.pow_hash` is absent or empty, it computes the hash locally with
+`randomx_sp1::hash`. Restricted RPCs can therefore qualify. A nonempty RPC-supplied hash must
+still contain exactly 64 unprefixed hexadecimal characters; malformed values are rejected.
+Wallet RPC remains a separate authenticated loopback service.
+
+Local hashing validates the block ID and seed header, then runs through `spawn_blocking`.
+One shared lock serializes computations across swaps and providers, including when a waiter
+is cancelled, limiting RandomX working memory to one approximately 256 MiB cache at a time.
+A process-local FIFO retains 512 results keyed by block hash and seed hash; retries and
+overlapping swaps reuse them, while changed block or seed hashes require new computation.
+Each miss initializes RandomX anew; working-memory reuse is not implemented. Ordinary
+block reads without requested PoW do not trigger hashing. Allow roughly three seconds per
+uncached block on the measured host, with actual timing dependent on hardware and load.
 
 HTTPS wallet daemon selection supplies `monero.wallet_daemon_ca_file` with certificate verification
 enabled. Its default is `/etc/ssl/certs/ca-certificates.crt`, provided by Debian/Ubuntu's
@@ -100,18 +110,19 @@ If every eligible relay is unavailable, existing swaps wait for relay recovery o
 
 Standalone Monero diagnostic commands perform their initial qualification during client startup.
 Payment polling and wallet-output maintenance keep their existing interval
-(`monero.payment_poll_seconds`). Each full probe has a 10-second total timeout. The probe checks synchronized
-non-bootstrap mainnet status, tip/block/header consistency, a valid requested 32-byte PoW hash
+(`monero.payment_poll_seconds`). Each full probe has a 30-second total timeout, including local
+hashing and cache queueing. The probe checks synchronized non-bootstrap mainnet status,
+tip/block/header consistency, a valid RPC-supplied or locally computed 32-byte PoW hash
 meeting the reported difficulty, reconstructed block IDs, the RandomX seed header, complete miner
 transaction bytes and their ID, and split/pruned normal-transaction data and its ID. It searches at
 most ten earlier blocks if the tip has no normal transaction. Every configured provider must pass,
 and their heights must agree within `maximum_tip_skew_blocks`, before new bids are allowed.
 
-This is capability and data-consistency qualification, not local RandomX recomputation, Monero
-consensus verification, or a quorum. Approved recovery relays are trusted for data under the same
+This is capability and data-consistency qualification, not Monero consensus verification or a
+quorum. RPC-supplied PoW hashes are not locally recomputed. Approved recovery relays are trusted for data under the same
 honest-provider assumption as the primary. Actual witnesses retain their transaction, block-link
 and proof-predicate validation. A successful probe establishes current capability, not future
-availability. Keep capable unrestricted RPCs private or access-controlled when operating your own.
+availability. Keep unrestricted RPCs private or access-controlled when operating your own.
 
 A primary RPC error or failed qualification is durably latched before recovery selects a qualified
 relay. Relays can finish existing commitments only; a recovered primary does not automatically

@@ -976,15 +976,95 @@ async fn startup_primary_outage_can_roll_past_a_relay_that_fails_its_first_read(
 }
 
 #[tokio::test]
-async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
+async fn restricted_rpcs_qualify_and_build_witnesses_without_pow_fields() {
+    let fixture = Arc::new(network_fixture());
+    let restricted = || {
+        MockRpc::new({
+            let fixture = Arc::clone(&fixture);
+            move |request| {
+                let mut response: Value =
+                    serde_json::from_str(&primary_response(request, &fixture)).unwrap();
+                if let Some(header) = response["result"]["block_header"].as_object_mut() {
+                    header.remove("pow_hash");
+                }
+                Some(response.to_string())
+            }
+        })
+    };
+    let primary = restricted();
+    let relay = restricted();
+    let config = configuration(&primary, &[&relay]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = StateStore::initialize(&dir.path().join("state.json"), &domain()).unwrap();
+    let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+    // Ordinary block reads must not request a seed or start local hashing.
+    let standalone = MoneroDaemon::new(primary.url.clone()).unwrap();
+    assert!(
+        standalone
+            .block(fixture.payment_height, false)
+            .await
+            .unwrap()
+            .pow_hash
+            .is_none()
+    );
+    daemon.initialize_suitability().await.unwrap();
+    daemon.ensure_suitable_for_new_bids().unwrap();
+    let endpoint = daemon.pin().unwrap();
+    let prepared = WitnessBuilder::new(&endpoint)
+        .build(
+            fixture.statement.clone(),
+            fixture.payment_txid,
+            &fixture.proof_text,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.payment_block_hash, fixture.block_hash);
+    assert_eq!(prepared.work_height, fixture.payment_height);
+    assert!(!state.session().unwrap().state.monero_rpc_halted());
+}
+
+#[tokio::test]
+async fn local_pow_rejects_bad_block_and_seed_before_hashing() {
     for broken in [
-        "pow_missing",
-        "pow_malformed",
-        "block",
-        "miner",
-        "pruned",
-        "seed",
+        "block data does not match",
+        "seed header is orphaned",
+        "seed hash must be exactly",
     ] {
+        let fixture = Arc::new(network_fixture());
+        let rpc = MockRpc::new({
+            let fixture = Arc::clone(&fixture);
+            move |request| {
+                let (_, body) = request_parts(request);
+                let mut response: Value =
+                    serde_json::from_str(&primary_response(request, &fixture)).unwrap();
+                let header = &mut response["result"]["block_header"];
+                header["pow_hash"] = json!("");
+                if body["method"] == "get_block" && broken.starts_with("block") {
+                    header["hash"] = json!("ab".repeat(32));
+                }
+                if body["method"] == "get_block_header_by_height" {
+                    if broken.contains("orphaned") {
+                        header["orphan_status"] = json!(true);
+                    }
+                    if broken.contains("exactly") {
+                        header["hash"] = json!("abcd");
+                    }
+                }
+                Some(response.to_string())
+            }
+        });
+        let daemon = MoneroDaemon::new(rpc.url.clone()).unwrap();
+        let error = daemon
+            .block(fixture.payment_height, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(broken), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
+    for broken in ["pow_malformed", "block", "miner", "pruned", "seed"] {
         let fixture = Arc::new(network_fixture());
         let primary = MockRpc::new({
             let fixture = Arc::clone(&fixture);
@@ -994,9 +1074,6 @@ async fn suitability_checks_actual_block_miner_pruned_transaction_and_pow() {
                     serde_json::from_str(&primary_response(request, &fixture)).unwrap();
                 if body["method"] == "get_block" {
                     match broken {
-                        "pow_missing" => {
-                            response["result"]["block_header"]["pow_hash"] = json!("");
-                        }
                         "pow_malformed" => {
                             response["result"]["block_header"]["pow_hash"] = json!("abcd");
                         }
@@ -1274,7 +1351,7 @@ async fn acknowledgement_cannot_bypass_failed_startup_and_recovery_skips_incapab
             let mut response: Value =
                 serde_json::from_str(&primary_response(request, &fixture)).unwrap();
             if response["result"]["block_header"].is_object() {
-                response["result"]["block_header"]["pow_hash"] = json!("");
+                response["result"]["block_header"]["pow_hash"] = json!("abcd");
             }
             Some(response.to_string())
         }

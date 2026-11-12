@@ -71,11 +71,17 @@ The solver consumes `chainjump-protocol` from a sibling checkout at
 `../chainjump/crates/protocol`. That checkout must be exactly:
 
 ```text
-chainjump revision: 66a3168eae0922a5b862bbe681f5d1f25027f589
+chainjump revision: f15a5a5b7409d968e8c10b6382ae7f2ced364870
 guest ELF SHA-256:  32c40b4af7818afbe7d4be7c95b4814ee86b816bf065179c8eb53c12c08f2ec2
 EVM program vkey:   0x006945b62356b350b569ca073dd722f3987c09f7aa0210aceb8bf592458d0796
 network VK hash:    0x34a2db1155acd42d2d3940e75d722f3943e04fbd280842b35717eb24458d0796
 ```
+
+Local PoW hashing also requires the sibling `../randomx-sp1/randomx-sp1` crate.
+The release harness pins its repository to `af41b2c51b19d7a540ecbae781ad24ed569900d8`.
+When a Monero RPC omits a requested PoW hash, the solver computes it locally and
+caches the result across swaps and providers; see
+[the RPC requirements](docs/OPERATIONS.md#required-monero-rpc-behavior-pow-hashes).
 
 These are distinct SP1 encodings of the same verifying key. The contract uses
 the BN254-compressed EVM vkey; Succinct program registration, signed requests,

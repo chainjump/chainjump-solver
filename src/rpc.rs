@@ -354,7 +354,7 @@ impl MoneroDaemon {
                     .eq_ignore_ascii_case(&result.block_header.miner_tx_hash),
                 "miner transaction hash mismatch"
             );
-            let block = DaemonBlock {
+            let mut block = DaemonBlock {
                 height,
                 blob_hex: result.blob,
                 block_hash: result.block_header.hash,
@@ -370,9 +370,12 @@ impl MoneroDaemon {
                 orphan: result.block_header.orphan_status,
             };
             if fill_pow_hash {
+                if block.pow_hash.is_none() {
+                    block.pow_hash = Some(daemon.local_pow_hash(&block).await?);
+                }
                 ensure!(
                     block.pow_hash.as_deref().is_some_and(is_hash),
-                    "daemon omitted or malformed requested RandomX PoW hash"
+                    "daemon returned malformed requested RandomX PoW hash"
                 );
             }
             tracing::debug!(

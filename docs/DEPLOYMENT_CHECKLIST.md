@@ -113,13 +113,14 @@ repository's isolated testing-only requester is not part of this production solv
   wallet RPC on loopback only; require validated TLS for every remote Ethereum, Monero daemon, and
   prover RPC, and authenticate private services.
 - Require successful automatic [witness-data qualification](OPERATIONS.md#required-monero-rpc-behavior-pow-hashes)
-  of the primary and every relay before bidding. All must supply requested PoW hashes, complete
-  miner transactions, split/pruned payment data, and consistent mainnet block/seed headers.
+  of the primary and every relay before bidding. All must supply complete miner transactions,
+  split/pruned payment data, and consistent mainnet block/seed headers. Missing PoW hashes are
+  computed locally; include uncached hashing time in deadline rehearsals.
 - Configure multiple separately hosted HTTPS Monero relays, approved as honest recovery data
   sources. Review the privacy disclosure for transaction propagation and recovery reads. Rehearse
   primary failure after payment: the halt must survive solver restart while a qualified relay
-  completes the witness; a wallet restart must reapply the selected daemon. Missing PoW hashes
-  must prevent admission, and an incapable relay must be skipped during recovery.
+  completes the witness; a wallet restart must reapply the selected daemon. Restricted RPCs
+  must qualify through local hashing, and an incapable relay must be skipped during recovery.
 - Review the complete [persistent bidding-halt list](BIDDING_HALTS.md), test explicit acknowledgement,
   and arrange notifications from the documented log events. Systemd restart alone is not alerting.
 - Use redundant honest Ethereum providers, a dedicated nonce domain, alerting for every workflow phase,

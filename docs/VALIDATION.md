@@ -6,6 +6,38 @@ references below to mandatory independent review or external audit gates describ
 the earlier policy. See [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) for the
 current technical requirements and review recommendations.
 
+## Local RandomX fallback (2026-11-12 UTC)
+
+Missing or empty daemon PoW hashes now use `randomx_sp1::hash` on a blocking worker.
+The existing block/seed validation is reused, and the provider pool shares a
+512-entry cache keyed by block hash and seed hash. One computation runs at a time;
+cancelling a waiter does not cancel or duplicate the computation. Malformed
+nonempty daemon hashes still fail. Startup qualification allows 30 seconds,
+including hashing and queueing. The guest, program key and settlement predicate
+are unchanged.
+
+The mainnet block 3804906 regression matched the retained hash and network
+difficulty in 3.17 seconds. It exercises concurrent providers, cancellation,
+cache eviction, and both parts of the cache key. Restricted-provider regressions
+cover startup and witness construction, ordinary reads without PoW, and rejection
+of inconsistent blocks and malformed/orphaned seed headers.
+
+`cargo test --release --locked --workspace --all-targets -j2 -- --test-threads=1
+--include-ignored` passed **365 tests, zero failed or ignored**, including the
+current guest/key derivation check and the isolated unfunded wallet test. This
+also rebuilt the production binaries and exercised their offline CLI tests.
+Workspace release Clippy with `--no-deps -- -D warnings`, Rust formatting and
+`git diff --check` passed. The existing `proc-macro-error2` future-compatibility
+notice remains unchanged.
+
+The rebuilt solver library also passed full read-only startup qualification against
+`https://node.monerosafe.com`, `https://xmr-node.cakewallet.com:18081`, and
+`https://node.monerodevs.org:18089`. All three had returned empty requested PoW
+hashes. Qualification completed in 3.786 seconds; a subsequent cached block/seed
+read completed in 0.100 seconds. The check used temporary isolated state and no
+wallet calls, payments, Ethereum transactions or paid proofs. Production settings
+and services were not changed.
+
 ## SP1 6.10 release and dependency validation (2026-11-12 UTC)
 
 The solver now pins protocol revision `f15a5a5b7409d968e8c10b6382ae7f2ced364870`.

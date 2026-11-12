@@ -211,8 +211,8 @@ deployment_block = 1
 daemon_url = "https://monero-trusted.example.invalid"
 
 # At least two propagation daemons, also trusted for recovery chain data after
-# primary failure. Every endpoint must supply witness data, including requested
-# PoW hashes, and pass automatic suitability/height checks before new bids.
+# primary failure. Every endpoint must supply witness data and pass automatic
+# suitability/height checks before new bids. Missing PoW hashes are computed locally.
 # The initial payment still uses wallet relay_tx. If it remains unconfirmed
 # after the observed tip advances by two blocks, the solver restores the exact
 # stored transaction to its selected daemon when absent, then sends it to every

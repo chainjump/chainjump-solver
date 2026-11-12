@@ -410,7 +410,7 @@ impl<'a> WitnessBuilder<'a> {
 }
 
 /// Exercise the data forms needed by the witness builder, without a wallet,
-/// payment, local RandomX computation, or paid proof. Call on a pinned endpoint.
+/// payment or paid proof. Restricted RPCs use local RandomX. Call on a pinned endpoint.
 pub(crate) async fn qualify_daemon(daemon: &MoneroDaemon) -> Result<u64> {
     let info = daemon.info().await?;
     let tip = info.height - 1;
@@ -1152,7 +1152,7 @@ fn hashing_blob_root(blob: &[u8]) -> Result<[u8; 32]> {
     Ok(root)
 }
 
-fn validate_block_header(block: &DaemonBlock) -> Result<()> {
+pub(crate) fn validate_block_header(block: &DaemonBlock) -> Result<()> {
     ensure!(
         block.major_version == 16,
         "unsupported Monero block major version"
@@ -1195,7 +1195,7 @@ fn cn_fast_hash(input: &[u8]) -> [u8; 32] {
     output
 }
 
-fn decode_hash(value: &str, description: &str) -> Result<[u8; 32]> {
+pub(crate) fn decode_hash(value: &str, description: &str) -> Result<[u8; 32]> {
     let bytes = hex::decode(value).with_context(|| format!("decoding {description}"))?;
     ensure!(bytes.len() == 32, "{description} must be exactly 32 bytes");
     Ok(bytes.try_into().expect("checked hash length"))

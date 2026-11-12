@@ -5,9 +5,11 @@ the host as a high-value signing system. The protocol remains the research const
 in `../chainjump/SPECIFICATION.md`; a correct solver does not strengthen its certificate into
 canonical-chain validation.
 
-Do not deploy with real funds until every gate in
-[docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) is independently signed off. In
-particular, historical gateway evidence for another vkey does not validate the current guest.
+Before deploying with real funds, the operator must complete the technical and operational
+requirements in [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md). Independent review
+is not required before real-fund deployment; it is strongly recommended before large amounts
+of real funds are risked. Historical gateway evidence for another vkey does not validate the
+current guest.
 The supported trust and operating boundaries are defined in
 [docs/ASSUMPTIONS.md](docs/ASSUMPTIONS.md). They are part of the security model, not optional
 deployment suggestions.

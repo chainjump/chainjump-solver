@@ -1,5 +1,11 @@
 # Local validation record
 
+As of 2026-11-12, independent review is not required before real-fund deployment;
+it is strongly recommended before large amounts of real funds are risked. Dated
+references below to mandatory independent review or external audit gates describe
+the earlier policy. See [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) for the
+current technical requirements and review recommendations.
+
 ## Fulfillment review of recent simplifications (2026-11-06 UTC)
 
 Reviewed `eb5b214..5cde5f2`, covering removal of earlier-release recovery, unified proof retries,

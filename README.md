@@ -10,9 +10,10 @@ This implementation is not yet an approval to use real funds. The current offlin
 solver-owned Solidity suites pass. The earlier SP1 6.3.1 v0.5 guest's proof passed local SP1,
 two-provider mainnet gateway, and production-settlement fork verification on 2026-09-06.
 The rebuilt SP1 6.10.0 guest still requires its own proof and verification.
-The solver-driven deployment test remains separate. Independent
-cryptographic, Solidity, economic, privacy, and operational review remains required. See
-[docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
+The solver-driven deployment test remains separate. Independent review is not
+required before real-fund deployment. Cryptographic, Solidity, economic, privacy,
+and operational review is strongly recommended before large amounts of real funds
+are risked. See [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for the exact remaining gates and
 [docs/VALIDATION.md](docs/VALIDATION.md) for local evidence. The solver-facing specification mapping
 is recorded in [docs/SPEC_TRACEABILITY.md](docs/SPEC_TRACEABILITY.md). The intentionally narrow
 single-owner, single-machine design contract is recorded in

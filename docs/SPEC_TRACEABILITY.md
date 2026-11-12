@@ -34,13 +34,16 @@ the raw output key remains in durable state, proof journals, and settlement call
 | Submit the proof-bound txid before the deadline | Settlement reconstructs calldata from durable txid/proof state, simulates it and reads the initial confirmed nonce at one EIP-1898 block, signs and stores exact raw EIP-1559 bytes before all-provider broadcast, then validates its canonical receipt. A successful receipt's `usedTxid` assertion is pinned to that exact receipt block hash. The permissionless assigned prover may submit first: after canonical confirmation/refetch, the runner accepts the event when this solver is the final winner, stores its proof-bearing txid separately from the durable local payment and local nonce state, and consumes any already-signed local settlement nonce before cleanup. A matching txid releases spent inputs immediately; an alternate txid is terminal while the unrelayed local payment is thawed or its may-have-relayed exact transaction is independently propagated and confirmed without blocking fresh exposure. External settlement does not require locally downloaded proof files and retains ambiguous proof-request tombstones. Once XMR is relayed, admission-time proof/EVM funding policy cannot block progress; proof and signing continue while the freshest EVM timestamp is strictly below the immutable intent deadline | Exact exclusive-deadline and external-before-download/signing host regressions, external/local origin and nonce-state persistence, alternate-txid terminal/restart/fresh-exposure behavior, canonical reorg/refetch rejection, EIP-1898/failover/fanout and Ethereum receipt/reorg tests, and Foundry production-contract settlement/deadline/rollback tests |
 | Reject unsupported encodings, versions, sizes, paths, and link counts | Host parsing is bounded and canonical; witness construction calls the pinned production predicate before proof submission | Monero vectors, varint/Base58 properties, tree boundary tests, witness fixture, and the pinned protocol's differential suite |
 
-## Release gates outside this implementation
+## Deployment evidence and independent review
 
-The following specification/deployment requirements remain open and cannot be represented by a
+Independent audits of the guest, Monero cryptography, RandomX integration, Solidity accounting
+and refund gas, verifier integration, economics, privacy, solver operations, and recovery are
+strongly recommended before large amounts of real funds are risked. They are not required
+before real-fund deployment.
+
+The following technical deployment requirements remain open and cannot be represented by a
 local unit test:
 
-- independent audits of the guest, Monero cryptography, RandomX integration, Solidity accounting
-  and refund gas, verifier integration, economics, privacy, solver operations, and recovery;
 - a fresh fulfilled Groth16 request for the current ELF/vkey and distinct
   Succinct Network VK hash, including measured cycle/PGU, local SP1 verification, and read-only
   canonical mainnet gateway evidence;

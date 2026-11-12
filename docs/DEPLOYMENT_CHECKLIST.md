@@ -1,8 +1,10 @@
 # Mainnet release gates
 
 This checklist separates implementation readiness from permission to risk real ETH, XMR, or PROVE.
-Every item is mandatory. A historical proof, a local mock, or an operator assertion does not close
-a gate that calls for independent evidence.
+Its technical and operational requirements are mandatory. Independent review is not required
+before real-fund deployment; it is strongly recommended before large amounts of real funds are
+risked. Independent-review items below are recommendations. A historical proof, a local mock,
+or an operator assertion does not replace the evidence required by the technical checks.
 
 - Review and sign off every operating assumption in [ASSUMPTIONS.md](ASSUMPTIONS.md). If the
   intended deployment differs, change and review the design before adding operational workarounds.
@@ -10,7 +12,7 @@ a gate that calls for independent evidence.
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `66a3168eae0922a5b862bbe681f5d1f25027f589`, and the pinned `randomx-sp1` revision.
+  `b559caec1ed929bbb47739fbe6eb54a9b1df517c`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Reproduce the embedded public program key with the offline `program-key --check`
@@ -20,15 +22,16 @@ a gate that calls for independent evidence.
   ordinary solver restarts do not generate keys.
 - Run every command in `docs/VALIDATION.md` from the frozen revision. Resolve new compiler, lint,
   RustSec, or dependency-provenance findings.
-- Obtain independent review of the solver's signing, crash recovery, amount/height/deadline policy,
-  Monero parsing, proof binding, and runbook.
+- Independent review of the solver's signing, crash recovery, amount/height/deadline policy,
+  Monero parsing, proof binding, and runbook is strongly recommended before large amounts of
+  real funds are risked.
 
 ## 2. Close the protocol's existing release gates
 
-- Complete the independent reviews required by `../chainjump/SECURITY.md`,
-  `../chainjump/SPECIFICATION.md`, and `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography,
-  RandomX integration, Solidity accounting and gas derivation, verifier integration, economics,
-  privacy disclosures, and operations.
+- Before large amounts of real funds are risked, independent reviews are strongly recommended
+  for the scope described in `../chainjump/SECURITY.md`, `../chainjump/SPECIFICATION.md`, and
+  `../chainjump/docs/DEPLOYMENT.md`: guest/Monero cryptography, RandomX integration, Solidity
+  accounting and gas derivation, verifier integration, economics, privacy disclosures, and operations.
 - Reproduce the exact 265,464-byte ELF with RandomX v0.1.1 and confirm SHA-256
   `32c40b4af7818afbe7d4be7c95b4814ee86b816bf065179c8eb53c12c08f2ec2`, EVM vkey
   `0x006945b62356b350b569ca073dd722f3987c09f7aa0210aceb8bf592458d0796`, and Succinct Network VK
@@ -58,7 +61,7 @@ repository's isolated testing-only requester is not part of this production solv
   Its unchanged selector does not distinguish the earlier raw-key behavior. Pin the reviewed
   runtime and the upgraded SP1 6.10.0 guest key for the new contract.
 
-- Follow `../chainjump/docs/DEPLOYMENT.md`; independently review constructor values, deployer,
+- Follow `../chainjump/docs/DEPLOYMENT.md`; the operator must review constructor values, deployer,
   nonce, fee settings, predicted address, canonical SP1 gateway, and route.
 - After deployment, record the transaction/block, address, every immutable getter, runtime bytes,
   and runtime Keccak-256 from at least two trusted Ethereum providers.
@@ -341,9 +344,10 @@ repository's isolated testing-only requester is not part of this production solv
 
 ## 5. Go/no-go record
 
-The operator should sign a release record containing all source/artifact hashes, independent audit
-reports and accepted findings, current proof/request/gateway evidence, deployed runtime data,
-configuration hash, independently derived identities, key-custody attestations, tested recovery procedures, and
+The operator should sign a release record containing all source/artifact hashes, any available
+independent audit reports and accepted findings, current proof/request/gateway evidence,
+deployed runtime data, configuration hash, independently derived identities, key-custody
+attestations, tested recovery procedures, and
 explicit maximum-loss authorization. This is an evidence gate, not two-person runtime approval; one
 operator can run the solver. Any source, ELF, vkey, SDK, compiler, verifier route, contract,
 immutable, runtime hash, or material policy change reopens the applicable gates.

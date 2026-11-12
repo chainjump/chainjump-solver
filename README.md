@@ -7,9 +7,9 @@ the fixed guest witness, submits a resumable SP1 Groth16 request, and settles th
 Ethereum contract.
 
 This implementation is not yet an approval to use real funds. The current offline Rust and
-solver-owned Solidity suites pass. The earlier SP1 6.3.1 v0.5 guest's proof passed local SP1,
-two-provider mainnet gateway, and production-settlement fork verification on 2026-09-06.
-The rebuilt SP1 6.10.0 guest still requires its own proof and verification.
+solver-owned Solidity suites pass. The SP1 6.10.0 guest's proof passed local SP1,
+two-endpoint mainnet gateway, and production-settlement fork verification on 2026-11-12.
+The retained evidence is in `../chainjump/evidence/sp1-6.10.0-network-proof/`.
 The solver-driven deployment test remains separate. Independent review is not
 required before real-fund deployment. Cryptographic, Solidity, economic, privacy,
 and operational review is strongly recommended before large amounts of real funds

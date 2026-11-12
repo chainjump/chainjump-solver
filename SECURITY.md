@@ -396,17 +396,21 @@ residual delayed-rebroadcast risk an explicit operator decision.
 
 The lockfile must be audited at every release freeze. The SP1 6.10.0 upgrade removes
 SP1's old `lru` dependency and includes compatible Tokio, TLS and compression fixes.
-The current raw audit still reports two vulnerability advisories:
+The 2026-11-12 raw audit reports one vulnerability and an unsoundness warning:
 
 - `RUSTSEC-2026-0387`: timing variability in `crypto-bigint 0.5.5`, through the
   current SP1/elliptic-curve dependency line; the patch requires version 0.7.6 or newer.
-- `RUSTSEC-2026-0253`: panic-safety use-after-free in `lru 0.16.4`, through
+- `RUSTSEC-2026-0253` (unsoundness warning): panic-safety use-after-free in `lru 0.16.4`, through
   Alloy 2.3.0; the patch requires version 0.18.2 or newer.
 
 These major-version changes cannot be applied within the existing transitive
 constraints. Run `cargo audit` to inspect these findings and maintenance warnings.
-They are not waived or classified as harmless by this upgrade. Resolve or
-independently assess them before a funded release.
+The [2026-11-12 dependency assessment](docs/DEPENDENCY_REVIEW_2026-11-12.md)
+records the reachable signing path, the remaining timing risk, and why the LRU
+panic trigger does not apply to the pinned key types. It also records the host
+`rustix` update to 1.1.6 for `RUSTSEC-2026-0486`. The timing advisory remains open;
+the raw audit is not clean and no advisory is suppressed. This source assessment
+supports only the bounded rehearsal, not expansion of funded service.
 
 ## Reporting
 

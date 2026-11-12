@@ -3711,21 +3711,15 @@ mod tests {
             "test requester key",
         )
         .unwrap();
-        // Reuse a real proof with its matching historical key in this test only.
-        // Production always loads the embedded current-release key.
-        let historical: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../artifacts/chainjump-program-key-sp1-6.3.1.json"
-        )))
-        .unwrap();
-        let verifying_key = serde_json::from_value(historical["verifying_key"].clone()).unwrap();
+        // Exercise recovery with the retained current proof and production's embedded key.
+        let verifying_key = program_key::load().unwrap();
         let clients = super::ProverClients::new(&config, &verifying_key)
             .await
             .unwrap();
         let proof: sp1_sdk::SP1ProofWithPublicValues =
             bincode::deserialize(include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../chainjump/evidence/current-network-proof/proof.bin"
+                "/../../../chainjump/evidence/sp1-6.10.0-network-proof/proof.bin"
             )))
             .unwrap();
         let journal = proof.public_values.as_slice();

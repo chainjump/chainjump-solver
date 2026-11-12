@@ -6,6 +6,31 @@ references below to mandatory independent review or external audit gates describ
 the earlier policy. See [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) for the
 current technical requirements and review recommendations.
 
+## SP1 6.10 release and dependency validation (2026-11-12 UTC)
+
+The solver now pins protocol revision `f15a5a5b7409d968e8c10b6382ae7f2ced364870`.
+Its retained current-guest proof passed local verification, Ethereum gateway
+verification through both replacement RPC endpoints, and production-contract
+settlement on an Ethereum fork. The positive cached-proof recovery regression
+now uses that proof and the embedded production key, without a historical-key
+override. See the protocol's `evidence/sp1-6.10.0-network-proof/` bundle for the
+request, artifact hashes, reproducible guest build, cost and verification evidence.
+
+- `cargo test --release --locked --workspace --all-targets -j2 -- --test-threads=1
+  --include-ignored`: **362 passed, zero failed or ignored**. This includes the
+  full program/SDK/key derivation test and the official Monero v0.18.5.1 wallet
+  HTTPS daemon-selection test, using an isolated unfunded offline wallet.
+- Workspace release Clippy with `-D warnings`, Rust formatting, Forge formatting
+  and lint passed. All **7 Solidity solver/production-contract tests** passed.
+- The final lockfile upgrades `rustix` to 1.1.6. Fresh `cargo audit` still reports
+  the `crypto-bigint` timing advisory, an `lru` unsoundness warning and nine
+  unmaintained-package warnings. This is **not a clean dependency audit**; see
+  [the dependency assessment](DEPENDENCY_REVIEW_2026-11-12.md) for exposure and
+  remaining work before increasing funded service capacity.
+
+These are release and provider diagnostics, not a completed live seven-intent
+deployment run. No current-release solver service or funded swap is claimed here.
+
 ## Fulfillment review of recent simplifications (2026-11-06 UTC)
 
 Reviewed `eb5b214..5cde5f2`, covering removal of earlier-release recovery, unified proof retries,

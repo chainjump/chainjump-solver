@@ -12,7 +12,7 @@ or an operator assertion does not replace the evidence required by the technical
 ## 1. Freeze reviewed source
 
 - Commit and tag this solver, the pinned `chainjump` revision
-  `b559caec1ed929bbb47739fbe6eb54a9b1df517c`, and the pinned `randomx-sp1` revision.
+  `f15a5a5b7409d968e8c10b6382ae7f2ced364870`, and the pinned `randomx-sp1` revision.
 - Require clean worktrees, the checked-in lockfiles, the reviewed Rust/SP1/Solidity toolchains, and
   reproducible build logs.
 - Reproduce the embedded public program key with the offline `program-key --check`
@@ -44,12 +44,13 @@ or an operator assertion does not replace the evidence required by the technical
 - Confirm the measured 6,504,527,758 cycles and 7,877,040,142 PGU fit the hardcoded release limits
   and configured latency, price, and total-cost caps.
 
-The SP1 6.10.0 proof gate is pending. The preceding SP1 6.3.1 v0.5 gate passed
-on 2026-09-06. Request
-`0x1cccc0d3eee0353b6c6b0373a9793080dfebcc02557aa03f0cdcccddc848ca22`
+The SP1 6.10.0 proof gate passed on 2026-11-12. Request
+`0x3788794b0bb312dc85115aa46cb74f5f9a1a65204dab1266081d0b4d9574572f`
 passed local SP1 verification and gateway/production-settlement fork checks
-through two Ethereum providers. Recheck retained evidence before deployment;
-that proof does not cover the rebuilt SP1 6.10.0 guest identities. The protocol
+through both configured Chainstack endpoints. Retained evidence is under
+`../chainjump/evidence/sp1-6.10.0-network-proof/`; recheck it before deployment.
+These endpoints share a provider and do not establish independent infrastructure
+or transaction privacy. The September proof covers the earlier guest. The protocol
 repository's isolated testing-only requester is not part of this production solver.
 
 ## 3. Deploy and bind the immutable contract

@@ -50,7 +50,8 @@ local unit test:
 - deployment of the reviewed immutable runtime, independently verified address/code hash/getters,
   production configuration binding, custody rehearsal, and signed go/no-go approval.
 
-The v0.5 fresh-proof gate is pending. The protocol repository's retained v0.4
-proof cannot satisfy it. Its isolated testing-only requester is separate from
+The current SP1 6.10.0 proof gate passed on 2026-11-12; the protocol repository
+retains it under `evidence/sp1-6.10.0-network-proof/`. The September SP1 6.3.1
+and earlier proofs cannot satisfy it. Its isolated testing-only requester is separate from
 and plays no role in this production solver.
 See `DEPLOYMENT_CHECKLIST.md` and `VALIDATION.md` for the authoritative release record.

@@ -6,6 +6,31 @@ references below to mandatory independent review or external audit gates describ
 the earlier policy. See [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) for the
 current technical requirements and review recommendations.
 
+## Verified wallet TLS fingerprints (2026-11-13 UTC)
+
+HTTPS wallet daemon selection now verifies a fresh connection's certificate chain
+and hostname using `monero.wallet_daemon_ca_file`, then passes the verified leaf
+certificate's SHA-256 fingerprint to `set_daemon`. Wallet certificate verification
+stays enabled and its CA-file argument is empty. Fresh selection handles certificate
+renewal without reusing an earlier TLS connection; the configured CA bundle is now
+read by the solver.
+
+The former offline wallet test only established that `set_daemon` accepted the
+configuration. It missed Monero's rejection of intermediate certificate chains in
+that RPC's non-chain certificate mode. The replacement integration test passed
+with official Monero v0.18.5.1 and an isolated unfunded wallet: real wallet refreshes
+connected to CakeWallet, MoneroDevs and MoneroSafe over HTTPS. An incorrect
+fingerprint and an empty CA bundle were rejected. The test remains opt-in because
+it requires an installed wallet binary, a CA bundle and reachable public nodes.
+It sends no payments or paid proof requests.
+
+Workspace release tests passed **365 tests, zero failures**. The live wallet test
+was ignored by that run and passed separately; the unchanged full guest/key
+derivation test was explicitly filtered out. Both production binaries rebuilt
+successfully. Workspace release Clippy with `-D warnings`, Rust formatting and
+`git diff --check` passed. The existing
+`proc-macro-error2` future-compatibility notice remains unchanged.
+
 ## Local RandomX fallback (2026-11-12 UTC)
 
 The subsequent controlled-failover instrumentation adds a local

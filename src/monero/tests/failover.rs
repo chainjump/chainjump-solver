@@ -91,8 +91,8 @@ fn configuration(primary: &MockRpc, relays: &[&MockRpc]) -> Config {
 }
 
 #[tokio::test]
-#[ignore = "requires monero-wallet-rpc and a Debian/Ubuntu system CA bundle"]
-async fn official_wallet_accepts_verified_https_daemon_selection() {
+#[ignore = "requires monero-wallet-rpc, a system CA bundle and public HTTPS Monero nodes"]
+async fn official_wallet_connects_to_verified_https_daemons() {
     use crate::rpc::HttpJsonClient;
     use std::process::{Child, Command, Stdio};
 
@@ -112,8 +112,11 @@ async fn official_wallet_accepts_verified_https_daemon_selection() {
             .args([
                 "--wallet-dir",
                 dir.path().to_str().unwrap(),
-                "--offline",
                 "--no-initial-sync",
+                "--daemon-address",
+                "127.0.0.1:1",
+                "--daemon-ssl",
+                "disabled",
                 "--rpc-bind-ip",
                 "127.0.0.1",
                 "--rpc-bind-port",
@@ -150,6 +153,9 @@ async fn official_wallet_accepts_verified_https_daemon_selection() {
     })
     .await
     .unwrap();
+    rpc.json_rpc::<Value>("auto_refresh", json!({"enable": false}))
+        .await
+        .unwrap();
     rpc.json_rpc::<Value>(
         "create_wallet",
         json!({
@@ -167,24 +173,52 @@ async fn official_wallet_accepts_verified_https_daemon_selection() {
     let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
     daemon.initialize_suitability().await.unwrap();
     let mut endpoint = daemon.pin().unwrap();
-    // Only wallet configuration is under test; the unfunded wallet is offline.
-    // Qualification uses fixture data, then the selected URL exercises HTTPS.
-    endpoint.http = HttpJsonClient::new("https://127.0.0.1:1".parse().unwrap(), None).unwrap();
     let mut wallet = MoneroWallet::new(wallet_url, None).unwrap();
-    let operation = crate::operation::acquire_monero_operation().await;
-    wallet.set_daemon(&endpoint, &operation).await.unwrap();
     let ca_copy = dir.path().join("public-ca-bundle.pem");
     std::fs::copy(&wallet.daemon_ca_file, &ca_copy).unwrap();
-    wallet.daemon_ca_file = ca_copy;
-    wallet.set_daemon(&endpoint, &operation).await.unwrap();
-    // Removing explicit certificate configuration reproduces the previous bug.
-    wallet.daemon_ca_file.clear();
-    let error = wallet
-        .set_daemon(&endpoint, &operation)
-        .await
-        .err()
-        .unwrap();
-    assert!(format!("{error:#}").contains("SSL"), "{error:#}");
+    wallet.daemon_ca_file = ca_copy.clone();
+    let operation = crate::operation::acquire_monero_operation().await;
+    for (index, address) in [
+        "https://xmr-node.cakewallet.com:18081",
+        "https://node.monerodevs.org:18089",
+        "https://node.monerosafe.com",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Qualification uses fixtures; wallet refresh must actually connect to each live node.
+        endpoint.http = HttpJsonClient::new(address.parse().unwrap(), None).unwrap();
+        let info: Value = endpoint.http.json_rpc("get_info", json!({})).await.unwrap();
+        assert_eq!(info["mainnet"], true);
+        let height = info["height"].as_u64().unwrap();
+        if index == 0 {
+            rpc.json_rpc::<Value>(
+                "set_daemon",
+                json!({
+                    "address": address, "trusted": true, "ssl_support": "enabled",
+                    "ssl_allow_any_cert": false, "ssl_ca_file": "",
+                    "ssl_allowed_fingerprints": ["00".repeat(32)],
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                rpc.json_rpc::<Value>("refresh", json!({"start_height": height - 1}))
+                    .await
+                    .is_err(),
+                "wallet accepted an incorrect certificate fingerprint"
+            );
+        }
+        wallet.set_daemon(&endpoint, &operation).await.unwrap();
+        rpc.json_rpc::<Value>("refresh", json!({"start_height": height - 1}))
+            .await
+            .unwrap();
+        assert!(wallet.height().await.unwrap() >= height);
+    }
+    std::fs::write(ca_copy, "").unwrap();
+    assert!(wallet.set_daemon(&endpoint, &operation).await.is_err());
+    let balance: Value = rpc.json_rpc("get_balance", json!({})).await.unwrap();
+    assert_eq!(balance["balance"], 0);
     assert!(!state.session().unwrap().state.monero_rpc_halted());
 }
 

@@ -213,7 +213,7 @@ pub struct MoneroConfig {
     pub wallet_rpc_url: Url,
     pub wallet_rpc_username: Option<String>,
     pub wallet_rpc_password_file: Option<PathBuf>,
-    /// CA bundle read by the local wallet RPC when selecting an HTTPS daemon.
+    /// CA bundle used by the solver to verify HTTPS before pinning the wallet's daemon certificate.
     #[serde(default = "default_wallet_daemon_ca_file")]
     pub wallet_daemon_ca_file: PathBuf,
     pub transfer_priority: u32,

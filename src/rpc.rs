@@ -12,6 +12,7 @@ use http_auth::{PasswordClient, PasswordParams};
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
 use zeroize::Zeroizing;
@@ -682,6 +683,41 @@ impl MoneroWallet {
         self.set_daemon(daemon, &operation).await.map(|_| ())
     }
 
+    async fn daemon_fingerprints(&self, url: &Url) -> Result<Vec<String>> {
+        if url.scheme() != "https" {
+            return Ok(Vec::new());
+        }
+        let roots = reqwest::Certificate::from_pem_bundle(
+            &std::fs::read(&self.daemon_ca_file).context("reading daemon TLS CA bundle")?,
+        )
+        .context("parsing daemon TLS CA bundle")?;
+        ensure!(
+            !roots.is_empty(),
+            "daemon TLS CA bundle contains no certificates"
+        );
+        // A fresh client revalidates the chain and hostname, including after certificate renewal.
+        let response = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .tls_certs_only(roots)
+            .tls_info(true)
+            .build()
+            .context("building daemon TLS verification client")?
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("verifying daemon TLS certificate")?;
+        // HTTP status/body are irrelevant: only the authenticated peer certificate is needed.
+        let certificate = response
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|info| info.peer_certificate())
+            .context("daemon TLS response omitted its peer certificate")?;
+        Ok(vec![hex::encode(Sha256::digest(certificate))])
+    }
+
     /// Call while holding the existing workflow wallet-operation gate.
     pub(crate) async fn set_daemon(
         &self,
@@ -693,6 +729,7 @@ impl MoneroWallet {
         }
         let endpoint = daemon.pin()?;
         let url = endpoint.url();
+        let fingerprints = self.daemon_fingerprints(url).await?;
         let _: Value = self
             .http
             .json_rpc(
@@ -702,7 +739,8 @@ impl MoneroWallet {
                     "trusted": true,
                     "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
                     "ssl_allow_any_cert": false,
-                    "ssl_ca_file": if url.scheme() == "https" { self.daemon_ca_file.as_path() } else { std::path::Path::new("") },
+                    "ssl_ca_file": "",
+                    "ssl_allowed_fingerprints": fingerprints,
                 }),
             )
             .await

@@ -439,8 +439,10 @@ A primary RPC failure durably halts new bids and excludes the primary until oper
 qualified relays can finish existing commitments,
 including confirmation and witness construction. The wallet's daemon is selected through
 `set_daemon` at wallet workflow boundaries under the existing operation lock, including after a wallet restart.
-HTTPS selection keeps certificate verification enabled and supplies `monero.wallet_daemon_ca_file`
-(default `/etc/ssl/certs/ca-certificates.crt`, readable by the wallet RPC).
+HTTPS selection verifies a fresh connection's certificate chain and hostname using
+`monero.wallet_daemon_ca_file` (default `/etc/ssl/certs/ca-certificates.crt`, readable by the solver),
+then supplies the verified certificate's SHA-256 fingerprint to wallet RPC. Each selection
+refreshes the fingerprint, including after certificate renewal; certificate verification stays enabled.
 If payment submission fails and the exact transaction cannot be observed, recovery selects a relay
 and persistently halts new bids, even when the primary's reads still work. The existing workflow
 rechecks deadlines before retrying the same payment through the wallet. Restart or return

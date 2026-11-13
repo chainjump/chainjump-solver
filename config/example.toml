@@ -251,9 +251,9 @@ wallet_rpc_username = "chainjump"
 # embedded in wallet_rpc_url.
 wallet_rpc_password_file = "state/wallet-rpc.password"
 
-# CA bundle readable by monero-wallet-rpc for HTTPS daemon selection. Defaults
-# to Debian/Ubuntu's ca-certificates bundle; override for another installation.
-# Certificate verification stays enabled for the primary and every fallback.
+# CA bundle readable by the solver for HTTPS daemon selection. The solver verifies
+# the chain and hostname, then pins the verified certificate through wallet RPC.
+# Defaults to Debian/Ubuntu's bundle; override for another installation.
 wallet_daemon_ca_file = "/etc/ssl/certs/ca-certificates.crt"
 
 # Fee-priority enum passed directly to monero-wallet-rpc when constructing the

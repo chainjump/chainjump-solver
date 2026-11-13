@@ -82,11 +82,12 @@ Each miss initializes RandomX anew; working-memory reuse is not implemented. Ord
 block reads without requested PoW do not trigger hashing. Allow roughly three seconds per
 uncached block on the measured host, with actual timing dependent on hardware and load.
 
-HTTPS wallet daemon selection supplies `monero.wallet_daemon_ca_file` with certificate verification
-enabled. Its default is `/etc/ssl/certs/ca-certificates.crt`, provided by Debian/Ubuntu's
-`ca-certificates` package. Set another absolute CA-bundle path if needed; the file must be readable
-by the wallet RPC process. Monero wallet RPC requires explicit certificate configuration when
-`set_daemon` enables TLS; leaving this field out can reject selection before any network request.
+HTTPS wallet daemon selection first verifies a fresh TLS connection's chain and hostname using
+`monero.wallet_daemon_ca_file`, then supplies the verified server certificate's SHA-256 fingerprint
+to wallet RPC. The CA file defaults to `/etc/ssl/certs/ca-certificates.crt` and must be readable by
+the solver. Each selection obtains a fresh fingerprint, including after certificate renewal.
+Certificate verification remains enabled. Passing a root CA bundle directly to `set_daemon`
+selects Monero's non-chain verification mode and can reject otherwise valid HTTPS providers.
 
 Startup runs full automatic qualification once on all configured providers.
 Fresh-bid preflight reads the recorded qualification results and performs its existing fresh

@@ -522,7 +522,9 @@ quote cannot cover the fixed XMR subtraction, or the optional ETH cost/minimum-p
 These pure policy checks use the worker's creation-bound snapshot before wallet/prover work.
 This deliberately ignores later price improvements instead of retrying undersized opportunities.
 Oversize, outbid, unhealthy-price, liquidity, and RPC failures instead become retryable after
-`pricing.poll_seconds`, without retaining a worker or repeatedly displacing other candidates.
+`pricing.poll_seconds` (two seconds in the example), without retaining a worker or repeatedly
+displacing other candidates. Healthy exchange snapshots are cached independently for
+`pricing.refresh_seconds` (five seconds by default), shared across concurrent workers.
 The transient rejection/cooldown cache holds at most 4,096 entries, is bound to each creation block
 hash, and prunes expired entries. Cache pressure evicts the oldest creation for later revalidation;
 rotation still applies. Restart discards this cache and rescans normally, without changing durable

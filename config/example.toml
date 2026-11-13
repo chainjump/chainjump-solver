@@ -283,11 +283,15 @@ output_target_count = 100
 payment_poll_seconds = 15
 
 [pricing]
-# Seconds between autonomous intent-discovery iterations and the lifetime of a
-# cached healthy exchange snapshot. Retryable worker failures use the same
+# Seconds between autonomous intent-discovery iterations. Retryable worker failures use the same
 # interval; economic undersize is suppressed for the remaining auction.
 # Allowed range: 1..=60.
-poll_seconds = 5
+poll_seconds = 2
+
+# Lifetime of a cached healthy exchange snapshot, independent of discovery and
+# worker retries. Concurrent workers share each refresh. Allowed range: 1..=60.
+# Defaults to 5 seconds when omitted from an existing configuration.
+refresh_seconds = 5
 
 # Per-request HTTP timeout for the fixed KuCoin and Kraken ticker/candle
 # sources. Any failed or timed-out source blocks new bids, not recovery.

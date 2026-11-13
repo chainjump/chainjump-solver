@@ -159,12 +159,20 @@ pub struct EthereumConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {
+    /// Intent discovery and transient worker retry interval.
     pub poll_seconds: u64,
+    /// Lifetime of a healthy price snapshot, independent of intent polling.
+    #[serde(default = "default_price_refresh_seconds")]
+    pub refresh_seconds: u64,
     pub request_timeout_seconds: u64,
     /// Exact decimal multiplier applied to the weighted ETH/XMR rate.
     pub bid_price_multiplier: String,
     /// Exact decimal XMR amount subtracted after applying the multiplier.
     pub bid_fixed_subtraction_xmr: String,
+}
+
+fn default_price_refresh_seconds() -> u64 {
+    5
 }
 
 impl PricingConfig {
@@ -606,7 +614,11 @@ impl Config {
 
         ensure!(
             (1..=60).contains(&self.pricing.poll_seconds),
-            "price/intent poll period must be within 1..=60 seconds"
+            "intent poll period must be within 1..=60 seconds"
+        );
+        ensure!(
+            (1..=60).contains(&self.pricing.refresh_seconds),
+            "price refresh period must be within 1..=60 seconds"
         );
         ensure!(
             (1..=30).contains(&self.pricing.request_timeout_seconds),
@@ -1074,6 +1086,22 @@ mod tests {
 
     fn valid_config() -> Config {
         toml::from_str(include_str!("../config/example.toml")).expect("example config parses")
+    }
+
+    #[test]
+    fn price_refresh_is_independent_and_defaults_for_existing_configs() {
+        let example = include_str!("../config/example.toml");
+        let mut config: Config = toml::from_str(&example.replace("refresh_seconds = 5\n", ""))
+            .expect("existing configs may omit the new price refresh setting");
+        assert_eq!(config.pricing.poll_seconds, 2);
+        assert_eq!(config.pricing.refresh_seconds, 5);
+        config.pricing.poll_seconds = 1;
+        config.pricing.refresh_seconds = 60;
+        config.validate().unwrap();
+        for invalid in [0, 61] {
+            config.pricing.refresh_seconds = invalid;
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

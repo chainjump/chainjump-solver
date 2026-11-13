@@ -85,7 +85,7 @@ impl PriceOracle {
             .context("building fiat price client")?;
         Ok(Self {
             client,
-            cache_seconds: config.poll_seconds,
+            cache_seconds: config.refresh_seconds,
             cache: Arc::new(Mutex::new(None)),
         })
     }
@@ -824,11 +824,30 @@ mod tests {
 
     fn pricing() -> PricingConfig {
         PricingConfig {
-            poll_seconds: 5,
+            poll_seconds: 2,
+            refresh_seconds: 5,
             request_timeout_seconds: 10,
             bid_price_multiplier: "0.99".to_owned(),
             bid_fixed_subtraction_xmr: "0.003".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn intent_polling_does_not_expire_a_healthy_price_snapshot() {
+        let oracle = super::PriceOracle::with_test_quote(&pricing(), "3000", "150");
+        let observed_at = super::unix_time().unwrap() - 3;
+        oracle
+            .cache
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .observed_at_unix_seconds = observed_at;
+        let cached = tokio::time::timeout(std::time::Duration::from_millis(100), oracle.quote())
+            .await
+            .expect("a cached quote must not wait for exchange requests")
+            .unwrap();
+        assert_eq!(cached.observed_at_unix_seconds, observed_at);
     }
 
     pub(super) fn quote(

@@ -40,6 +40,8 @@ solver retain their deployment attestations.
    independently hosted, mainnet, synchronized, and within the configured tip skew. Primary failure
    creates a [persistent bidding halt](BIDDING_HALTS.md); relay failure temporarily rejects new
    bids. Already committed swaps continue through qualified recovery providers.
+   Follow the [host DNS setup](FRESH_DEPLOYMENT.md#configure-and-check-dns) and check
+   resolution for every configured Ethereum and Monero RPC hostname.
 6. Confirm authenticated `monero-wallet-rpc` is loopback-only, has account zero open, and is fully
    refreshed. Independently derive and check the configured Ethereum signer and SP1 requester, and
    the wallet-reported account-zero primary address.

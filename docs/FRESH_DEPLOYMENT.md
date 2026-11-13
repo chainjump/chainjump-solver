@@ -6,6 +6,59 @@ root, on a Linux host with systemd 252 or newer for the commands below. Keep the
 configured state file, its `.artifacts` directory, keys, wallet files and passwords
 on persistent disk. Run only one solver instance.
 
+## Configure and check DNS
+
+Before starting the services, check name resolution for the configured RPC hosts.
+On the reviewed deployment host, intermittent UDP DNS timeouts added five seconds
+before an RPC connection could start. Authenticated DNS over TLS removed those
+stalls in the follow-up sample. This is host configuration; RPC URLs, wallet
+authentication and solver timers do not change. Remote RPC responses can still be
+slow after DNS is working.
+
+For a host using **systemd-networkd and systemd-resolved**, first inspect and record
+the current settings:
+
+```sh
+networkctl list
+networkctl status eth0
+resolvectl status eth0
+```
+
+Replace `eth0` below with the RPC-facing interface, and `10-netplan-eth0.network`
+with the basename of the active **Network File** shown by `networkctl status`.
+The supplied [DNS drop-in](systemd/60-chainjump-dns.conf) uses Quad9 and Cloudflare
+with TLS certificate and hostname verification. Confirm outbound TCP port 853 is
+allowed before applying it. From this repository:
+
+```sh
+solver_interface=eth0
+solver_network_file=10-netplan-eth0.network
+sudo install -d -m 0755 "/etc/systemd/network/${solver_network_file}.d"
+sudo install -m 0644 docs/systemd/60-chainjump-dns.conf "/etc/systemd/network/${solver_network_file}.d/60-chainjump-dns.conf"
+sudo networkctl reload
+sudo resolvectl dns "$solver_interface" '9.9.9.9#dns.quad9.net' '1.1.1.1#cloudflare-dns.com'
+sudo resolvectl dnsovertls "$solver_interface" yes
+sudo resolvectl flush-caches
+resolvectl status "$solver_interface"
+```
+
+The drop-in persists the settings across reboot; the `resolvectl` commands apply
+them to the running resolver. Confirm `+DNSOverTLS` and both named DNS servers in
+the output. Repeat `resolvectl query <rpc-hostname>` and `getent ahosts <rpc-hostname>`
+for each actual Ethereum and Monero RPC hostname, checking for intermittent delays
+as well as successful answers. Recheck the settings after the next planned reboot.
+
+Keep the existing systemd-resolved `/etc/resolv.conf` symlink. Do not edit generated
+files under `/run`, overwrite Netplan configuration, or disable TLS verification.
+If DHCP supplies additional DNS servers, review its DNS settings so the effective
+server list matches the intended configuration. For NetworkManager or another
+resolver, configure the equivalent persistent settings through that manager.
+To undo this step, remove only this drop-in, reload networkd, and restore the DNS
+servers and TLS mode recorded above. See the upstream
+[network DNS settings](https://www.freedesktop.org/software/systemd/man/252/systemd.network.html#DNS=).
+
+## Install and start the services
+
 The supplied services send stdout and stderr to the dedicated `chainjump` journal
 namespace. Journald stores, compresses and rotates that output automatically, without
 restarting the solver. Its initial disk budget is 5 GiB, shared by the solver and

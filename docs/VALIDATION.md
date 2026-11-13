@@ -6,6 +6,26 @@ references below to mandatory independent review or external audit gates describ
 the earlier policy. See [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) for the
 current technical requirements and review recommendations.
 
+## Connection-bound wallet Digest authentication (2026-11-13 UTC)
+
+The RPC client now drains the bounded HTTP 401 challenge body before sending its
+authenticated request. Monero binds the Digest nonce to the connection; leaving
+the challenge unread could make the HTTP pool open a different connection and
+receive another 401. A local delayed-body reproduction failed with the previous
+release and the regression now verifies both requests use the same connection.
+The challenge retains the existing 32 MiB response limit. Authentication failures
+do not automatically retry a transaction RPC.
+
+Workspace release tests passed **366 tests, zero failures**. The existing live
+wallet integration test remained ignored and the unchanged full guest/key test
+was explicitly filtered out. The delayed-body regression passed separately too.
+Workspace release Clippy with `-D warnings`, Rust formatting and `git diff --check`
+passed. The existing `proc-macro-error2` future-compatibility notice remains.
+The earlier funded run used the previous release and failed concurrent admission
+after a 30-second wallet preparation timeout; this authentication correction is
+not evidence that the separate provider-latency problem has been resolved or
+that the full live suite passed.
+
 ## Verified wallet TLS fingerprints (2026-11-13 UTC)
 
 HTTPS wallet daemon selection now verifies a fresh connection's certificate chain

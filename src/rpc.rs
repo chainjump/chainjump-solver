@@ -132,6 +132,22 @@ impl HttpJsonClient {
                     body: Some(body),
                 })
                 .map_err(|error| anyhow::anyhow!("constructing RPC authorization: {error}"))?;
+            // Monero binds Digest nonces to the connection. Drain the challenge
+            // before asking the pool to reuse that connection for authentication.
+            let mut response = response;
+            let mut challenge_bytes = 0usize;
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| format!("reading {operation} RPC authentication challenge"))?
+            {
+                challenge_bytes = challenge_bytes.saturating_add(chunk.len());
+                ensure!(
+                    challenge_bytes <= MAX_RPC_RESPONSE_BYTES,
+                    "{operation} RPC authentication challenge exceeds {MAX_RPC_RESPONSE_BYTES} bytes"
+                );
+            }
             self.client
                 .post(endpoint.clone())
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1472,8 +1488,8 @@ fn is_hex_blob(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        HttpJsonClient, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, SweepSingleRequest,
-        TransferRequest, endpoint, is_hash,
+        HttpJsonClient, KeyImageSpentStatus, MoneroDaemon, MoneroWallet, RpcCredentials,
+        SweepSingleRequest, TransferRequest, endpoint, is_hash,
     };
     use serde_json::{Value, json};
     use std::{
@@ -1541,6 +1557,80 @@ mod tests {
                 .await
                 .is_err()
         );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn digest_authentication_reuses_connection_after_delayed_challenge_body() {
+        use std::io::{BufRead as _, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut original_body = Vec::new();
+            for authenticated in [false, true] {
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    headers.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let headers = headers.to_ascii_lowercase();
+                assert_eq!(headers.contains("authorization: digest "), authenticated);
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if !authenticated {
+                    original_body = body;
+                    write!(stream, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"wallet\", nonce=\"connection-bound\", algorithm=MD5, qop=\"auth\"\r\nContent-Length: 9\r\n\r\n").unwrap();
+                    stream.flush().unwrap();
+                    thread::sleep(Duration::from_millis(100));
+                    stream.write_all(b"challenge").unwrap();
+                } else {
+                    assert_eq!(body, original_body);
+                    assert!(headers.contains("nonce=\"connection-bound\""));
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    let response =
+                        json!({"jsonrpc": "2.0", "id": body["id"], "result": {"height": 7}})
+                            .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .unwrap();
+                }
+                stream.flush().unwrap();
+            }
+        });
+        let client = HttpJsonClient::new(
+            format!("http://{address}").parse().unwrap(),
+            Some(RpcCredentials::new("test".into(), "test".to_owned().into())),
+        )
+        .unwrap();
+        let result: Value = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.json_rpc("get_height", json!({})),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["height"], 7);
         server.join().unwrap();
     }
 

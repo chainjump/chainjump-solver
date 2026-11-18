@@ -126,8 +126,8 @@ hashes are computed locally; transaction propagation alone is insufficient.
 Review [BIDDING_HALTS.md](BIDDING_HALTS.md) before enabling bidding. Confirmed bond loss and primary
 Monero failure block new bids across service restarts until explicit acknowledgement; existing
 commitments keep recovering. Monitor the documented ERROR events and service restart loops.
-These units retain logs and restart processes but do not send operator notifications; configure
-your monitoring destination separately.
+These units retain logs and restart processes but do not send operator notifications.
+The agreed deployment uses local inspection; external notification delivery is optional.
 
 ## Check persistence and retrieve logs
 

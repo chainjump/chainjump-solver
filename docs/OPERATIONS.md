@@ -15,8 +15,10 @@ solver retain their deployment attestations.
    manual phase call.
 2. Verify the sibling protocol revision and clean worktree.
 3. Reproduce or checksum the reviewed guest artifact.
-4. Confirm the configured primary and secondary Ethereum providers are independently operated. The
-   solver assumes they are honest but allows either to lag or fail. Each read operation selects one
+4. Record whether the primary and secondary Ethereum endpoints are independently operated.
+   The current accepted arrangement is documented in the shared
+   [release status](https://github.com/chainjump/chainjump-website/blob/main/docs/RELEASE_STATUS.md).
+   The solver assumes providers are honest but allows either to lag or fail. Each read operation selects one
    fresh, time-valid, chain/runtime-attested EIP-1898 provider. Any fallback must reproduce the
    originally selected canonical block and restart at that exact hash; inability to serve it and EVM
    reverts fail closed.
@@ -24,8 +26,9 @@ solver retain their deployment attestations.
    circuit breaker. That admission gate never strands an existing commitment.
    Every non-loopback RPC URL must use HTTPS. Repeated Ethereum URLs/hosts are accepted for
    testing the existing provider lists with one service, but do not test independent-provider
-   outage recovery. Use independently operated services for production. Separately
-   configure at least two independent `ethereum.submission_rpc_urls` and confirm each offers private, MEV-protected
+   outage recovery. Independently operated services reduce shared-provider outage risk.
+   Separately configure at least two `ethereum.submission_rpc_urls` and confirm the accepted
+   provider arrangement covers private, MEV-protected
    `eth_sendRawTransaction` submission, including exact-byte retries, with no public-mempool fallback
    or pre-inclusion disclosure outside its protected builder/validator path. A single public endpoint
    in the submission list invalidates this property. Read endpoints are never submission fallbacks;
@@ -47,9 +50,9 @@ solver retain their deployment attestations.
    the wallet-reported account-zero primary address.
 7. Confirm wallet unlocked balance, bidder ETH balance, prover balance, fee caps, and deadlines.
 8. Verify the `[logging]` destination is owner-only, its filesystem and service journal have
-   monitored retention/capacity, and the operator can alert on `error`/`warn` events and immutable
-   deadlines. Keep the early-deployment `debug` level unless an approved incident policy says
-   otherwise.
+   monitored retention/capacity, and the operator inspects `error`/`warn` events and immutable
+   deadlines. The agreed deployment uses local monitoring; external notifications are optional.
+   Keep the early-deployment `debug` level unless an approved incident policy says otherwise.
 9. Verify the sibling `<state filename>.artifacts` path is either absent or a real directory, never
    a symlink. Keep configuration, state, signer/requester keys, wallet password, reviewed ELF, logs,
    and unrelated exports outside it. Artifact-producing diagnostic commands accept only a swap ID
@@ -438,8 +441,8 @@ operator acknowledgement and monitoring. A systemd restart does not clear either
   `newBiddingHaltedForMoneroRpcFailure` and `moneroRpcFailure`.
 - Fatal: state decoding, permissions, trust-domain, signed-transaction, or nonce invariants cannot
   be established; a post-replacement directory sync exhausts its retries and poisons the shared
-  state store; or a worker panics. The process exits and systemd may restart it. External monitoring
-  must notify the operator; the supplied units do not configure notifications. Do not
+  state store; or a worker panics. The process exits and systemd may restart it. Inspect the
+  local error and restart-loop events; the supplied units send no notifications. Do not
   edit state to make it start; preserve the replaced snapshot, inspect the storage error, and
   correct the durability or trust boundary.
 

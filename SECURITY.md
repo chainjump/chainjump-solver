@@ -394,23 +394,33 @@ residual delayed-rebroadcast risk an explicit operator decision.
 
 ## Dependency advisories
 
-The lockfile must be audited at every release freeze. The SP1 6.10.0 upgrade removes
-SP1's old `lru` dependency and includes compatible Tokio, TLS and compression fixes.
-The 2026-11-12 raw audit reports one vulnerability and an unsoundness warning:
+Inspect `cargo audit` when freezing a release. Record the affected dependency,
+reachable operation and operating assumptions separately from whether an exploit
+has been demonstrated. An advisory match alone does not establish a solver bug or
+an additional launch requirement; a passing functional test does not disprove one.
 
-- `RUSTSEC-2026-0387`: timing variability in `crypto-bigint 0.5.5`, through the
-  current SP1/elliptic-curve dependency line; the patch requires version 0.7.6 or newer.
-- `RUSTSEC-2026-0253` (unsoundness warning): panic-safety use-after-free in `lru 0.16.4`, through
-  Alloy 2.3.0; the patch requires version 0.18.2 or newer.
+The pinned release has these findings:
 
-These major-version changes cannot be applied within the existing transitive
-constraints. Run `cargo audit` to inspect these findings and maintenance warnings.
-The [2026-11-12 dependency assessment](docs/DEPENDENCY_REVIEW_2026-11-12.md)
-records the reachable signing path, the remaining timing risk, and why the LRU
-panic trigger does not apply to the pinned key types. It also records the host
-`rustix` update to 1.1.6 for `RUSTSEC-2026-0486`. The timing advisory remains open;
-the raw audit is not clean and no advisory is suppressed. This source assessment
-supports only the bounded rehearsal, not expansion of funded service.
+- [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387.html):
+  `crypto-bigint 0.5.5` is used through `elliptic-curve`/`k256` in the Ethereum and
+  requester signing dependencies. The published patch is 0.7.6 or newer, outside
+  the current transitive constraint. The signer uses fixed-width arithmetic and
+  fixed-sequence inversion rather than the reported boxed inversion; its older
+  subtraction implementation also differs from the implementation in the upstream
+  fix. No secret-dependent leak or practical exploit has been demonstrated against
+  these compiled solver binaries. Source inspection does not certify their timing
+  behavior. The finding remains recorded without claiming a clean audit or an
+  automatic requirement to replace the signing stack.
+- [RUSTSEC-2026-0253](https://rustsec.org/advisories/RUSTSEC-2026-0253.html):
+  `lru 0.16.4` has a panic-safety unsoundness warning. The trigger requires a key
+  destructor to panic, caught unwinding, and cache reuse. The pinned Alloy caches
+  use `B256` and `u64` keys, which have no such destructor. Reassess if those uses
+  change; 0.18.2 is outside the present dependency constraint.
+
+The host `rustix` dependency is already 1.1.6, which fixes RUSTSEC-2026-0486.
+Upstream maintenance warnings remain visible in the raw audit. Keep findings
+separate from independent review recommendations and from deployment-specific
+operator decisions. The previous dated assessment is preserved in Git history.
 
 ## Reporting
 

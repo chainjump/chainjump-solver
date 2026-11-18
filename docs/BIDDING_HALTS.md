@@ -84,10 +84,10 @@ is enabled. Read logs while the runner is active:
 sudo journalctl --namespace=chainjump -u chainjump-solver.service --follow --output=cat
 ```
 
-Configure external monitoring to notify the operator on these ERROR events, process exits or
-restart loops, and committed recovery errors approaching a deadline. The supplied systemd units
-restart processes and retain journals; they do **not** send email, Matrix messages or other
-notifications. No notification destination is configured by the solver.
+Inspect these ERROR events, process exits, restart loops and committed recovery errors
+approaching a deadline. The agreed deployment uses local logs/status and automatic restarts;
+it sends no external notifications. External delivery is optional. The operator must inspect
+and respond to the local signals; retained journals do not imply that a message was delivered.
 
 After investigating and repairing the incident, use the same service account and configuration:
 

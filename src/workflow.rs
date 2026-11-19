@@ -514,15 +514,18 @@ async fn place_bid_inner(
 
             // Signing performs provider reads and simulation. Revalidate every
             // volatile input before making the signature durable.
-            fiat_quote.ensure_fresh()?;
             let current = contract.live_swap_snapshot(swap_id).await?;
             ensure!(
                 current.live == live,
                 "intent terms changed while signing the bid"
             );
+            let clock = contract
+                .active_sp1_route_clock(Some(&current.clock))
+                .await?;
+            fiat_quote.ensure_fresh()?;
             // An unchanged getSwap result does not mean the auction is still
             // open. Slow RPC reads must not make a now-late signature durable.
-            ensure_bid_signing_window(live.auction_end_timestamp, current.clock.timestamp)?;
+            ensure_bid_signing_window(live.auction_end_timestamp, clock.timestamp)?;
             let mut store = open_state(state)?;
             store
                 .state
@@ -583,7 +586,10 @@ async fn place_bid_inner(
         transaction.nonce = transaction.nonce,
         "broadcasting exact durable bid transaction"
     );
-    let broadcast_result = contract.broadcast(&transaction).await;
+    let broadcast_result = match contract.active_sp1_route_clock(None).await {
+        Ok(_) => contract.broadcast(&transaction).await,
+        Err(error) => Err(error),
+    };
     if broadcast_result.is_ok() {
         let mut store = open_state(state)?;
         let record = store.state.record_mut(&key)?;
@@ -1802,7 +1808,9 @@ pub async fn relay_payment(
     // calls, immediately before relaying the durable transaction.
     let (_, snapshot) = revalidate_award_anchor(contract, swap_id, &record).await?;
     let live = snapshot.live;
-    let clock = snapshot.clock;
+    let clock = contract
+        .active_sp1_route_clock(Some(&snapshot.clock))
+        .await?;
     ensure_live_matches_snapshot(&live, &record)?;
     ensure!(
         live.best_solver == contract.signer_address()?,
@@ -3146,7 +3154,7 @@ async fn maybe_rebroadcast_payment(
             return Ok(());
         }
     } else {
-        let clock = contract.latest_clock().await?;
+        let clock = contract.active_sp1_route_clock(None).await?;
         ensure_before_settlement_deadline(
             settlement_deadline,
             clock.timestamp,
@@ -3198,7 +3206,7 @@ async fn maybe_rebroadcast_payment(
         // cross the immutable EVM deadline. Fail closed at every outbound
         // propagation boundary rather than relying only on the loop-level
         // check in `confirm_payment`.
-        let clock = contract.latest_clock().await?;
+        let clock = contract.active_sp1_route_clock(None).await?;
         ensure_before_settlement_deadline(
             settlement_deadline,
             clock.timestamp,

@@ -11,6 +11,7 @@ use crate::{
         Deployment, SignedTransaction,
         tests::{
             RpcExpectation, receipt_recovery_contract, rpc_block, rpc_error_result, serve_rpc,
+            sp1_route_expectation,
         },
     },
     pricing::PriceOracle,
@@ -24,6 +25,7 @@ const RECEIPT_BLOCK: B256 = B256::repeat_byte(0x66);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiptCase {
     Success,
+    IncludedBeforeFreeze,
     Revert,
     Missing,
     ReadFailure,
@@ -125,7 +127,12 @@ impl Fixture {
 
         let mut servers = Vec::new();
         let mut writers = Vec::new();
-        for index in 0..2 {
+        let writer_count = if receipt == ReceiptCase::IncludedBeforeFreeze {
+            0
+        } else {
+            2
+        };
+        for index in 0..writer_count {
             let accepted = acknowledge && index == 0;
             let mut requests = vec![RpcExpectation {
                 method: "eth_sendRawTransaction",
@@ -172,6 +179,16 @@ impl Fixture {
                 }),
             },
         }];
+        if !terminal && phase == PaymentPhase::BidBroadcast {
+            reads.insert(
+                0,
+                sp1_route_expectation(
+                    B256::repeat_byte(0xee),
+                    Address::repeat_byte(0x33),
+                    receipt == ReceiptCase::IncludedBeforeFreeze,
+                ),
+            );
+        }
         if !matches!(
             receipt,
             ReceiptCase::Missing
@@ -207,6 +224,10 @@ impl Fixture {
         }
         let (read_url, reader) = serve_rpc(reads);
         servers.push(reader);
+        if receipt == ReceiptCase::IncludedBeforeFreeze {
+            // This endpoint expects the receipt read next and rejects any attempted send.
+            writers.push(read_url.clone());
+        }
         let wallet_url =
             if !terminal && phase == PaymentPhase::BidBroadcast && receipt == ReceiptCase::Revert {
                 let key_image = "51".repeat(32);
@@ -339,6 +360,26 @@ async fn receipt_recovery_bid_does_not_require_or_fabricate_writer_acknowledgeme
         f.assert_consumed();
         f.finish();
     }
+}
+
+#[tokio::test]
+async fn frozen_route_suppresses_bid_replay_and_recovers_the_existing_receipt() {
+    let f = Fixture::new(
+        PaymentPhase::BidBroadcast,
+        ReceiptCase::IncludedBeforeFreeze,
+        false,
+        false,
+    );
+    assert!(
+        place_bid(&f.config, &f.clients, &f.state, TEST_SWAP, 42)
+            .await
+            .unwrap()
+            .succeeded
+    );
+    assert_eq!(f.record().phase, PaymentPhase::BidConfirmed);
+    assert!(!f.record().bid_broadcast_acknowledged);
+    f.assert_consumed();
+    f.finish();
 }
 
 #[tokio::test]

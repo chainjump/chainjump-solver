@@ -224,22 +224,47 @@ async fn official_wallet_connects_to_verified_https_daemons() {
 
 #[tokio::test]
 async fn awarded_payment_retries_through_failed_relays_without_changing_the_payment() {
-    exercise_awarded_payment_recovery(false).await;
+    exercise_awarded_payment_recovery(RelayScenario::Active).await;
 }
 
 #[tokio::test]
 async fn awarded_payment_never_sends_after_deadline_expires_during_fallback_selection() {
-    exercise_awarded_payment_recovery(true).await;
+    exercise_awarded_payment_recovery(RelayScenario::DeadlineOnFallback).await;
 }
 
-async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
+#[tokio::test]
+async fn frozen_route_stops_the_first_wallet_relay_and_an_ambiguous_retry() {
+    exercise_awarded_payment_recovery(RelayScenario::FrozenBeforeRelay).await;
+    exercise_awarded_payment_recovery(RelayScenario::FreezeOnFallback).await;
+}
+
+#[tokio::test]
+async fn raw_payment_rebroadcast_rechecks_the_route_before_each_daemon() {
+    exercise_awarded_payment_recovery(RelayScenario::FrozenBeforeRawSend).await;
+    exercise_awarded_payment_recovery(RelayScenario::FreezeAfterTrustedRawSend).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayScenario {
+    Active,
+    DeadlineOnFallback,
+    FrozenBeforeRelay,
+    FreezeOnFallback,
+    FrozenBeforeRawSend,
+    FreezeAfterTrustedRawSend,
+}
+
+async fn exercise_awarded_payment_recovery(scenario: RelayScenario) {
     use crate::{
         ProcessClients,
-        ethereum::{Deployment, IEthXmrIntentSwap, tests::receipt_recovery_contract},
+        ethereum::{
+            Deployment, IEthXmrIntentSwap,
+            tests::{receipt_recovery_contract, sp1_route_expectation},
+        },
         pricing::PriceOracle,
         state::PaymentPhase,
         workflow::{
-            relay_payment,
+            confirm_payment, relay_payment,
             tests::{populate_payment_reservation, signed_bid, valid_payment_blob},
         },
     };
@@ -253,13 +278,28 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
     let blob = valid_payment_blob();
     let txid = hex::encode(transaction_blob_id(&blob).unwrap());
     let clock = Arc::new(AtomicUsize::new(100));
+    let freeze_height = match scenario {
+        RelayScenario::Active | RelayScenario::DeadlineOnFallback => None,
+        RelayScenario::FrozenBeforeRelay => Some(100),
+        _ => Some(101),
+    };
+    let raw_sends = Arc::new(AtomicUsize::new(0));
     let provider = || {
         let fixture = Arc::clone(&fixture);
         let txid = txid.clone();
+        let raw_sends = Arc::clone(&raw_sends);
+        let clock = Arc::clone(&clock);
         MockRpc::new(move |request| {
             let (path, body) = request_parts(request);
             if path == "/get_transactions" && body["txs_hashes"][0] == txid {
                 return Some(json!({"status": "OK", "txs": [], "missed_tx": [txid]}).to_string());
+            }
+            if path == "/send_raw_transaction" {
+                raw_sends.fetch_add(1, Ordering::Relaxed);
+                if scenario == RelayScenario::FreezeAfterTrustedRawSend {
+                    clock.store(101, Ordering::Relaxed);
+                }
+                return Some(json!({"status": "OK", "untrusted": false}).to_string());
             }
             Some(primary_response(request, &fixture))
         })
@@ -314,6 +354,21 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
                     json!({"number": format!("0x{number:x}"), "timestamp": format!("0x{number:x}"),
                         "hash": format!("{:#x}", block_hash(number)), "baseFeePerGas": "0x1"})
                 }
+                "eth_call"
+                    if body["params"][0]["to"]
+                        .as_str()
+                        .is_some_and(|to| to.eq_ignore_ascii_case(crate::ETHEREUM_SP1_GATEWAY)) =>
+                {
+                    let head = clock.load(Ordering::Relaxed);
+                    let frozen = freeze_height.is_some_and(|height| head >= height);
+                    let route = sp1_route_expectation(
+                        block_hash(head as u64),
+                        Address::repeat_byte(0x33),
+                        frozen,
+                    );
+                    assert_eq!(body["params"], route.params);
+                    route.result
+                }
                 "eth_call" => json!(format!(
                     "0x{}",
                     hex::encode(IEthXmrIntentSwap::getSwapCall::abi_encode_returns(
@@ -356,8 +411,14 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
                         .position(|url| body["params"]["address"] == *url)
                         .unwrap();
                     *selected.lock().unwrap() = index;
-                    if index != 0 && expire_on_fallback {
-                        clock.store(1_000, Ordering::Relaxed);
+                    if index != 0 {
+                        match scenario {
+                            RelayScenario::DeadlineOnFallback => {
+                                clock.store(1_000, Ordering::Relaxed)
+                            }
+                            RelayScenario::FreezeOnFallback => clock.store(101, Ordering::Relaxed),
+                            _ => {}
+                        }
                     }
                     json!({})
                 }
@@ -410,7 +471,13 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
             minimum_gas_before_refund: U256::from(100_000),
         },
         monero: MoneroDaemon::with_failover(&config.monero, &state).unwrap(),
-        monero_relays: vec![],
+        monero_relays: config
+            .monero
+            .rebroadcast_daemon_urls
+            .iter()
+            .cloned()
+            .map(|url| MoneroDaemon::new(url).unwrap())
+            .collect(),
         wallet: MoneroWallet::new(wallet_rpc.url.clone(), None).unwrap(),
         prices: PriceOracle::new(&config.pricing).unwrap(),
     };
@@ -418,6 +485,15 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
     let error = relay_payment(&config, &clients, &state, swap_id)
         .await
         .unwrap_err();
+    if scenario == RelayScenario::FrozenBeforeRelay {
+        assert!(error.to_string().contains("frozen or missing"), "{error:#}");
+        assert!(sends.lock().unwrap().is_empty());
+        let session = state.session().unwrap();
+        let record = session.state.record(&key).unwrap().unwrap();
+        assert_eq!(record.phase, PaymentPhase::Awarded);
+        assert_eq!(record.payment_relay_tip, None);
+        return;
+    }
     assert!(error.to_string().contains("payment absent"), "{error:#}");
     assert_eq!(*sends.lock().unwrap(), [0]);
     assert_eq!(clients.monero.pin().unwrap().url(), &relay.url);
@@ -435,12 +511,18 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
     clients.monero = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
     clients.monero.initialize_suitability().await.unwrap();
     let result = relay_payment(&config, &clients, &state, swap_id).await;
-    if expire_on_fallback {
+    let blocked_on_fallback = matches!(
+        scenario,
+        RelayScenario::DeadlineOnFallback | RelayScenario::FreezeOnFallback
+    );
+    if blocked_on_fallback {
         let error = result.unwrap_err();
-        assert!(
-            error.to_string().contains("settlement deadline"),
-            "{error:#}"
-        );
+        let expected = if scenario == RelayScenario::DeadlineOnFallback {
+            "settlement deadline"
+        } else {
+            "frozen or missing"
+        };
+        assert!(error.to_string().contains(expected), "{error:#}");
         assert_eq!(*sends.lock().unwrap(), [0]);
     } else {
         assert!(result.unwrap_err().to_string().contains("payment absent"));
@@ -455,7 +537,7 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
     let record = session.state.record(&key).unwrap().unwrap();
     assert_eq!(
         record.phase,
-        if expire_on_fallback {
+        if blocked_on_fallback {
             PaymentPhase::Awarded
         } else {
             PaymentPhase::PaymentRelayed
@@ -470,6 +552,34 @@ async fn exercise_awarded_payment_recovery(expire_on_fallback: bool) {
     assert_eq!(record.payment_relay_tip, Some(fixture.payment_height));
     assert!(record.payment_inputs_reserved);
     assert!(session.state.monero_rpc_halted());
+    drop(session);
+
+    if matches!(
+        scenario,
+        RelayScenario::FrozenBeforeRawSend | RelayScenario::FreezeAfterTrustedRawSend
+    ) {
+        // Model a still-missing payment whose original relay is now two Monero blocks old.
+        let mut session = state.session().unwrap();
+        session.state.record_mut(&key).unwrap().payment_relay_tip =
+            Some(fixture.payment_height - crate::PAYMENT_REBROADCAST_DELAY_BLOCKS);
+        session.save().unwrap();
+        drop(session);
+        if scenario == RelayScenario::FrozenBeforeRawSend {
+            clock.store(101, Ordering::Relaxed);
+        }
+        let error = confirm_payment(&config, &clients, &state, swap_id)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("frozen or missing"), "{error:#}");
+        assert_eq!(
+            raw_sends.load(Ordering::Relaxed),
+            usize::from(scenario == RelayScenario::FreezeAfterTrustedRawSend)
+        );
+        let session = state.session().unwrap();
+        let record = session.state.record(&key).unwrap().unwrap();
+        assert_eq!(record.phase, PaymentPhase::PaymentRelayed);
+        assert!(record.payment_rebroadcast_tip.is_none());
+    }
 }
 
 #[tokio::test]

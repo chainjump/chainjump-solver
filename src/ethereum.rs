@@ -39,6 +39,8 @@ use crate::{
 const MAX_RPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 sol! {
+    function routes(bytes4 selector) external view returns (address verifier, bool frozen);
+
     // The fixed IntentCreated event has nine fields. Scope the allowance to
     // the generated ABI module, not hand-written solver functions.
     #[allow(clippy::too_many_arguments)]
@@ -1135,6 +1137,45 @@ impl ChainjumpContract {
             .as_ref()
             .map(PrivateKeySigner::address)
             .context("this command requires the Ethereum signer")
+    }
+
+    /// Read the pinned gateway route at the latest eligible canonical head. If the
+    /// caller just checked a swap, the route read must extend that same chain.
+    pub(crate) async fn active_sp1_route_clock(
+        &self,
+        swap_clock: Option<&ChainClock>,
+    ) -> Result<ChainClock> {
+        let gateway = Address::from_str(ETHEREUM_SP1_GATEWAY)?;
+        self.execute_read("SP1 settlement route", move |operation| async move {
+            if let Some(previous) = swap_clock
+                && previous.hash != operation.clock.hash
+            {
+                if operation.clock.number <= previous.number {
+                    return Err(integrity_failure(
+                        "SP1 route head is behind or conflicts with the swap snapshot",
+                    ));
+                }
+                operation.rpc.ensure_canonical_clock(previous).await?;
+            }
+            let call = routesCall {
+                selector: SP1_GROTH16_SELECTOR.into(),
+            };
+            let bytes = operation
+                .call_at(gateway, call.abi_encode(), None, None, None, None)
+                .await?;
+            if bytes.len() != 64 {
+                return Err(anyhow::anyhow!("expected two ABI words from SP1 routes").into());
+            }
+            let route =
+                routesCall::abi_decode_returns_validate(&bytes).context("decoding SP1 route")?;
+            if route.frozen || route.verifier == Address::ZERO {
+                return Err(integrity_failure(
+                    "SP1 settlement route is frozen or missing",
+                ));
+            }
+            Ok(operation.clock)
+        })
+        .await
     }
 
     pub async fn latest_clock(&self) -> Result<ChainClock> {
@@ -2996,6 +3037,50 @@ pub(crate) mod tests {
         assert!(ensure_bid_signing_window_at(end, 980, 988).is_err());
         assert!(ensure_bid_signing_window_at(end, 980, 1_004).is_err());
         ensure_bid_signing_window_at(U256::from(u64::MAX), u64::MAX - 13, 0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sp1_route_read_requires_a_registered_active_verifier() {
+        let head = B256::repeat_byte(0xee);
+        let verifier = Address::repeat_byte(0x33);
+        for (address, frozen, active) in [
+            (verifier, false, true),
+            (verifier, true, false),
+            (Address::ZERO, false, false),
+        ] {
+            let (url, server) = serve_rpc(vec![sp1_route_expectation(head, address, frozen)]);
+            let result = test_contract(url, 2).active_sp1_route_clock(None).await;
+            if active {
+                assert_eq!(result.unwrap().hash, head);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("frozen or missing")
+                );
+            }
+            server.join().unwrap();
+        }
+
+        let active = sp1_route_expectation(head, verifier, false).result;
+        for result in [
+            json!("0x"),
+            json!(format!("{}00", active.as_str().unwrap())),
+            rpc_error_result(-32000, "read unavailable", None),
+        ] {
+            let (url, server) = serve_rpc(vec![RpcExpectation {
+                result,
+                ..sp1_route_expectation(head, verifier, false)
+            }]);
+            assert!(
+                test_contract(url, 2)
+                    .active_sp1_route_clock(None)
+                    .await
+                    .is_err()
+            );
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -5043,6 +5128,26 @@ pub(crate) mod tests {
 
     pub(crate) fn rpc_block(number: u64, hash: B256) -> Value {
         rpc_block_at(number, hash, 0x6553_f100)
+    }
+
+    pub(crate) fn sp1_route_expectation(
+        head: B256,
+        verifier: Address,
+        frozen: bool,
+    ) -> RpcExpectation {
+        let selector = hex::encode(&keccak256("routes(bytes4)")[..4]);
+        let route = hex::encode(SP1_GROTH16_SELECTOR);
+        RpcExpectation {
+            method: "eth_call",
+            params: json!([{
+                "to": ETHEREUM_SP1_GATEWAY.to_ascii_lowercase(),
+                "data": format!("0x{selector}{route:0<64}"),
+            }, canonical_block(head)]),
+            result: json!(format!(
+                "0x{}",
+                hex::encode((verifier, frozen).abi_encode_params())
+            )),
+        }
     }
 
     fn rpc_block_at(number: u64, hash: B256, timestamp: u64) -> Value {

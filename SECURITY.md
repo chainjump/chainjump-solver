@@ -5,8 +5,8 @@ the host as a high-value signing system. The protocol remains the research const
 in `../chainjump/SPECIFICATION.md`; a correct solver does not strengthen its certificate into
 canonical-chain validation.
 
-Before deploying with real funds, the operator must complete the technical and operational
-requirements in [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md). Independent review
+For a new solver on the shared contract, follow the [fresh deployment guide](docs/FRESH_DEPLOYMENT.md)
+and the [checks before bidding](docs/OPERATIONS.md#before-bidding). Independent review
 is not required before real-fund deployment; it is strongly recommended before large amounts
 of real funds are risked. Historical gateway evidence for another vkey does not validate the
 current guest.

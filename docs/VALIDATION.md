@@ -1,9 +1,9 @@
 # Validation
 
+Release maintainers use these procedures when validating a new build. To install
+the verified release on another solver host, follow the [fresh deployment guide](FRESH_DEPLOYMENT.md).
 The [current release status](https://github.com/chainjump/chainjump-website/blob/main/docs/RELEASE_STATUS.md)
 records the frozen revisions, completed full-suite results and public evidence.
-Use that record for deployment readiness. Historical development logs are retained
-in Git history; they are not outstanding release gates.
 
 ## Local checks
 

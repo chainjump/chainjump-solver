@@ -17,9 +17,8 @@ before risking large amounts of real funds, not required before real-fund deploy
 | Task | Reference |
 | --- | --- |
 | Understand the supported operating model | [Operating assumptions](docs/ASSUMPTIONS.md) |
-| Install on a fresh host, including DNS and systemd | [Fresh deployment](docs/FRESH_DEPLOYMENT.md) |
+| Build the verified solver and set up wallet RPC and systemd on a fresh host | [Fresh deployment](docs/FRESH_DEPLOYMENT.md) |
 | Configure the solver | [Annotated example](config/example.toml) and [configuration reference](https://docs.chainjump.org/solvers/setup/configuration/) |
-| Prepare a release or production installation | [Deployment checklist](docs/DEPLOYMENT_CHECKLIST.md) |
 | Operate and recover swaps | [Operations runbook](docs/OPERATIONS.md) |
 | Investigate and acknowledge a bidding halt | [Bidding halts](docs/BIDDING_HALTS.md) |
 | Review signing, custody and dependency findings | [Security model](SECURITY.md) |
@@ -28,10 +27,10 @@ before risking large amounts of real funds, not required before real-fund deploy
 
 ## Source and release pins
 
-Use clean sibling checkouts of `chainjump` and `randomx-sp1` at the revisions in the
-release harness's `revisions.toml`. The verified runtime release is tagged
-`sp1-6.10.0-20261118-verified` in all five repositories. Check out those revisions
-when reproducing the release; current documentation may be newer.
+For a new mainnet solver, use the three exact checkout commands in the
+[fresh deployment guide](docs/FRESH_DEPLOYMENT.md#build-the-verified-solver).
+They reproduce the November 29 solver build against the shared contract deployed
+on November 18. The `sp1-6.10.0-20261118-verified` tags identify the earlier build.
 
 The solver compiles the protocol's own `Witness` and `PublicValues` types from
 `../chainjump/crates/protocol`, and local PoW hashing uses
@@ -53,7 +52,7 @@ core; release validation must include the workspace.
 
 ## Prerequisites
 
-Use the pinned Rust/SP1/Foundry toolchains and lockfiles. Supply Ethereum endpoints
+Build the host binaries with the pinned Rust toolchain and Cargo lockfile. Supply Ethereum endpoints
 with canonical block-hash reads and the required private, revert-including
 submission behavior; see [provider requirements](docs/OPERATIONS.md#before-bidding).
 Use a synchronized trusted Monero primary and separately hosted recovery relays.

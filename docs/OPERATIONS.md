@@ -10,6 +10,9 @@ solver retain their deployment attestations.
 
 ## Before bidding
 
+For a new solver, take the build revisions and shared Ethereum contract binding
+from the [fresh deployment guide](FRESH_DEPLOYMENT.md).
+
 1. Confirm that every adopted assumption in [ASSUMPTIONS.md](ASSUMPTIONS.md) is true for this
    deployment. Do not compensate for a violated assumption with an undocumented second process or
    manual phase call.
@@ -61,13 +64,10 @@ solver retain their deployment attestations.
     creates and syncs the initial checkpoint without network access and refuses any existing
     state path. Never use it to recover a lost checkpoint. Service restarts must use the existing
     state and must not invoke initialization.
-11. Start `run`; it executes the mandatory preflight immediately before signing the bid. Use the
+11. Start the solver through its systemd unit or use `run` for a foreground installation.
+   The runner executes the mandatory preflight immediately before signing the bid. Use the
    `preflight` command separately only with the runner stopped. It makes no transactions but can
    persist a detected primary-Monero failure in the existing state file.
-
-Do not begin this checklist until every item in `DEPLOYMENT_CHECKLIST.md` is closed. In particular,
-the configured contract address/runtime hash and the current guest's measured proof limits cannot
-be inferred from the example configuration.
 
 ## Required Monero RPC behavior: PoW hashes
 

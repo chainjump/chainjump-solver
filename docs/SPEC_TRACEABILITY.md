@@ -54,4 +54,5 @@ The current SP1 6.10.0 proof gate passed on 2026-11-12; the protocol repository
 retains it under `evidence/sp1-6.10.0-network-proof/`. The September SP1 6.3.1
 and earlier proofs cannot satisfy it. Its isolated testing-only requester is separate from
 and plays no role in this production solver.
-See [the current release status](https://github.com/chainjump/chainjump-website/blob/main/docs/RELEASE_STATUS.md) for deployment results; [validation](VALIDATION.md) and the [deployment checklist](DEPLOYMENT_CHECKLIST.md) describe the reusable procedures.
+The [current release status](https://github.com/chainjump/chainjump-website/blob/main/docs/RELEASE_STATUS.md)
+records the results of the [release validation procedures](VALIDATION.md).

@@ -927,8 +927,8 @@ async fn determine_and_place_bid(
         bid.xmr = format_xmr(bid),
         current_best.xmr_atomic = live.best_xmr_amount,
         intent.eth_principal_wei = %live.eth_principal,
-        kucoin.eth_usdt_bid = quote.kucoin_eth_usdt_bid,
-        kucoin.xmr_usdt_ask = quote.kucoin_xmr_usdt_ask,
+        binance.eth_usdt_bid = quote.binance_eth_usdt_bid,
+        bitfinex.xmr_usdt_ask = quote.bitfinex_xmr_usdt_ask,
         kraken.eth_usd_bid = quote.kraken_eth_usd_bid,
         kraken.xmr_usd_ask = quote.kraken_xmr_usd_ask,
         "derived and selected an improving XMR bid"

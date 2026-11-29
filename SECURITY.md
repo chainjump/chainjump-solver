@@ -140,12 +140,14 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   the complete live preparation snapshot; mismatch releases the uncommitted inputs. This relies on
   the documented assumption that only the current tip may reorganize—reorganizations replacing two
   or more blocks are unsupported. Bid calculation weights
-  KuCoin's provider-local ETH-USDT/XMR-USDT executable ratio at
-  80% and Kraken's ETH-USD/XMR-USD ratio at 20%, using exact integer arithmetic. Both providers must
-  return a complete 60-minute OHLC4 TWAP. Every used bid/ask must remain within 10% of its own TWAP,
-  each provider-local ETH/XMR ratio must remain within 10% of the ratio implied by those TWAPs, and
-  the two live provider-local ratios must be no more than 2% apart using the lower ratio as the
-  denominator. Pricing is an off-chain pre-bid input, not part of the settlement proof. When worker
+  the Binance ETH/USDT best bid divided by the Bitfinex XMR/USDT best ask at 50%,
+  and the Kraken ETH/USD best bid divided by its XMR/USD best ask at 50%, using exact
+  integer arithmetic. All four markets must supply the full previous 60 minutes of
+  completed OHLC data. A missing Bitfinex minute blocks admission. Every used bid/ask
+  must remain within 10% of its own OHLC4 TWAP, each live ratio within 10% of its
+  corresponding TWAP ratio, and the two live ratios within 2% of the lower ratio.
+  Pricing governs off-chain bid admission. A failed refresh blocks fresh bid commitments until all markets recover.
+  Already signed bids continue through their normal recovery paths. When worker
   capacity is full, additional intents are intentionally ignored as a safe loss of opportunity.
 
 Before a new bid, the runner also checks the exact SP1 requester key, reviewed ELF/vkey, program

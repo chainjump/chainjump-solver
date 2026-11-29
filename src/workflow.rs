@@ -30,7 +30,7 @@ use crate::{
     preflight::{
         PreflightReport, ensure_minimum_payment_height_is_relayable,
         ensure_recipient_differs_from_wallet_primary, ensure_wallet_ready, preflight,
-        trusted_daemon_state,
+        trusted_daemon_state, validate_intent_policy,
     },
     pricing::FiatQuote,
     proof::ProofService,
@@ -431,11 +431,15 @@ async fn place_bid_inner(
             "prepared and froze the exact Monero payment before bid signing"
         );
 
-        if let Err(error) = contract
-            .wait_until_block(successor)
-            .await
-            .context("waiting for the intent creation block's canonical successor")
-        {
+        let signing_ready = async {
+            contract
+                .wait_until_block(successor)
+                .await
+                .context("waiting for the intent creation block's canonical successor")?;
+            clients.prices.quote().await
+        }
+        .await;
+        if let Err(error) = signing_ready {
             let cleanup = discard_uncommitted_payment_reservation(clients, state, &key).await;
             drop(admission);
             return match cleanup {
@@ -526,6 +530,15 @@ async fn place_bid_inner(
             // An unchanged getSwap result does not mean the auction is still
             // open. Slow RPC reads must not make a now-late signature durable.
             ensure_bid_signing_window(live.auction_end_timestamp, clock.timestamp)?;
+            let market = clients.prices.signing_quote()?;
+            validate_intent_policy(
+                config,
+                &live,
+                clock.timestamp,
+                bid,
+                market.bid_xmr_atomic(&config.pricing, live.eth_principal)?,
+                market.wei_per_atomic_xmr()?,
+            )?;
             let mut store = open_state(state)?;
             store
                 .state
@@ -551,6 +564,7 @@ async fn place_bid_inner(
             record.bid_raw_transaction = Some(transaction.raw_hex());
             record.advance(PaymentPhase::BidBroadcast)?;
             store.save()?;
+            drop(market);
             tracing::info!(
                 event = "bid_transaction_persisted",
                 swap_id = key,

@@ -10,24 +10,21 @@ use alloy::primitives::U256;
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::Value;
-use tokio::sync::Mutex;
+use serde_json::{Value, value::RawValue};
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
 use crate::config::PricingConfig;
 
-const KUCOIN_ETH_TICKER_URL: &str =
-    "https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=ETH-USDT";
-const KUCOIN_XMR_TICKER_URL: &str =
-    "https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=XMR-USDT";
+const BINANCE_ETH_TICKER_URL: &str =
+    "https://data-api.binance.vision/api/v3/ticker/24hr?symbol=ETHUSDT";
+// The v1 quote includes the exchange timestamp and exact decimal bid/ask strings.
+const BITFINEX_XMR_TICKER_URL: &str = "https://api.bitfinex.com/v1/pubticker/xmrust";
 const KRAKEN_TICKER_URL: &str =
     "https://api.kraken.com/0/public/Ticker?pair=ETHUSD%2CXMRUSD&assetVersion=1";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const PRICE_SCALE: u128 = 100_000_000;
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const ATOMIC_PER_XMR: u128 = 1_000_000_000_000;
-const KUCOIN_WEIGHT: u128 = 4;
-const KRAKEN_WEIGHT: u128 = 1;
-const TOTAL_WEIGHT: u128 = KUCOIN_WEIGHT + KRAKEN_WEIGHT;
 const MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT: u128 = 2;
 const TWAP_CANDLES: usize = 60;
 const TWAP_CANDLE_SECONDS: u64 = 60;
@@ -49,22 +46,21 @@ pub(crate) enum UndersizedIntent {
     MinimumProfit,
 }
 
-/// One independently validated public market snapshot. Each provider's
-/// executable ETH/XMR ratio is weighted directly, avoiding any assumption
-/// that KuCoin's USDT quote currency is identical to Kraken's USD.
+/// XMR per ETH from two independently validated ratios. Both USDT prices
+/// are divided before averaging with Kraken's USD-based ratio.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FiatQuote {
-    pub kucoin_eth_usdt_bid: String,
-    pub kucoin_xmr_usdt_ask: String,
+    pub binance_eth_usdt_bid: String,
+    pub bitfinex_xmr_usdt_ask: String,
     pub kraken_eth_usd_bid: String,
     pub kraken_xmr_usd_ask: String,
-    pub kucoin_eth_usdt_twap: String,
-    pub kucoin_xmr_usdt_twap: String,
+    pub binance_eth_usdt_twap: String,
+    pub bitfinex_xmr_usdt_twap: String,
     pub kraken_eth_usd_twap: String,
     pub kraken_xmr_usd_twap: String,
     pub observed_at_unix_seconds: u64,
-    kucoin_eth_bid_scaled: u128,
-    kucoin_xmr_ask_scaled: u128,
+    binance_eth_bid_scaled: u128,
+    bitfinex_xmr_ask_scaled: u128,
     kraken_eth_bid_scaled: u128,
     kraken_xmr_ask_scaled: u128,
 }
@@ -101,7 +97,7 @@ impl PriceOracle {
     }
 
     /// Return a recent fully healthy snapshot. The lock intentionally covers
-    /// refresh so concurrent intent workers cannot stampede either exchange.
+    /// refresh so concurrent intent workers share the same exchange requests.
     /// An unsuccessful refresh is never replaced with a stale cached quote.
     pub async fn quote(&self) -> Result<FiatQuote> {
         let mut cache = self.cache.lock().await;
@@ -125,8 +121,22 @@ impl PriceOracle {
             requested_at = now,
             "refreshing fiat market snapshot"
         );
+        *cache = None;
         let quote = self.fetch_quote(now).await?;
         *cache = Some(quote.clone());
+        Ok(quote)
+    }
+
+    /// Hold the latest healthy snapshot through local bid persistence. Never wait
+    /// for an exchange request while holding the shared Ethereum signer.
+    pub(crate) fn signing_quote(&self) -> Result<MappedMutexGuard<'_, FiatQuote>> {
+        let cache = self
+            .cache
+            .try_lock()
+            .context("market pricing is being refreshed")?;
+        let quote = MutexGuard::try_map(cache, Option::as_mut)
+            .map_err(|_| anyhow::anyhow!("no healthy combined market quote for bid signing"))?;
+        quote.ensure_fresh()?;
         Ok(quote)
     }
 
@@ -145,11 +155,18 @@ impl PriceOracle {
             request.count = 7,
             "requesting independent ticker and one-hour candle data"
         );
-        let kucoin_eth_candles = format!(
-            "https://api.kucoin.com/api/v1/market/candles?symbol=ETH-USDT&type=1min&startAt={window_start}&endAt={window_end}"
+        let start_ms = window_start
+            .checked_mul(1_000)
+            .context("candle start overflows milliseconds")?;
+        let end_ms = window_end
+            .checked_mul(1_000)
+            .context("candle end overflows milliseconds")?
+            - 1;
+        let binance_eth_candles = format!(
+            "https://data-api.binance.vision/api/v3/klines?symbol=ETHUSDT&interval=1m&startTime={start_ms}&endTime={end_ms}&limit={TWAP_CANDLES}"
         );
-        let kucoin_xmr_candles = format!(
-            "https://api.kucoin.com/api/v1/market/candles?symbol=XMR-USDT&type=1min&startAt={window_start}&endAt={window_end}"
+        let bitfinex_xmr_candles = format!(
+            "https://api-pub.bitfinex.com/v2/candles/trade:1m:tXMRUST/hist?start={start_ms}&end={end_ms}&limit={TWAP_CANDLES}&sort=1"
         );
         let kraken_eth_candles = format!(
             "https://api.kraken.com/0/public/OHLC?pair=ETHUSD&interval=1&since={window_start}&assetVersion=1"
@@ -159,36 +176,36 @@ impl PriceOracle {
         );
 
         let (
-            kucoin_eth_ticker,
-            kucoin_xmr_ticker,
-            kucoin_eth_ohlc,
-            kucoin_xmr_ohlc,
+            binance_eth_ticker,
+            bitfinex_xmr_ticker,
+            binance_eth_ohlc,
+            bitfinex_xmr_ohlc,
             kraken_ticker,
             kraken_eth_ohlc,
             kraken_xmr_ohlc,
         ) = tokio::try_join!(
-            self.get(KUCOIN_ETH_TICKER_URL, "KuCoin ETH-USDT ticker"),
-            self.get(KUCOIN_XMR_TICKER_URL, "KuCoin XMR-USDT ticker"),
-            self.get(&kucoin_eth_candles, "KuCoin ETH-USDT candles"),
-            self.get(&kucoin_xmr_candles, "KuCoin XMR-USDT candles"),
+            self.get(BINANCE_ETH_TICKER_URL, "Binance ETH/USDT ticker"),
+            self.get(BITFINEX_XMR_TICKER_URL, "Bitfinex XMR/USDT ticker"),
+            self.get(&binance_eth_candles, "Binance ETH/USDT candles"),
+            self.get(&bitfinex_xmr_candles, "Bitfinex XMR/USDT candles"),
             self.get(KRAKEN_TICKER_URL, "Kraken ETH/XMR tickers"),
             self.get(&kraken_eth_candles, "Kraken ETH/USD candles"),
             self.get(&kraken_xmr_candles, "Kraken XMR/USD candles"),
         )?;
 
         let completed_at = unix_time()?;
-        let kucoin_eth = parse_kucoin_ticker(&kucoin_eth_ticker, "ETH-USDT", completed_at)?;
-        let kucoin_xmr = parse_kucoin_ticker(&kucoin_xmr_ticker, "XMR-USDT", completed_at)?;
+        let binance_eth = parse_binance_ticker(&binance_eth_ticker, completed_at)?;
+        let bitfinex_xmr = parse_bitfinex_ticker(&bitfinex_xmr_ticker, completed_at)?;
         let kraken = parse_kraken_ticker(&kraken_ticker)?;
-        let kucoin_eth_twap = one_hour_twap(
-            parse_kucoin_candles(&kucoin_eth_ohlc, "ETH-USDT")?,
+        let binance_eth_twap = one_hour_twap(
+            parse_binance_candles(&binance_eth_ohlc)?,
             window_start,
-            "KuCoin ETH-USDT",
+            "Binance ETH/USDT",
         )?;
-        let kucoin_xmr_twap = one_hour_twap(
-            parse_kucoin_candles(&kucoin_xmr_ohlc, "XMR-USDT")?,
+        let bitfinex_xmr_twap = one_hour_twap(
+            parse_bitfinex_candles(&bitfinex_xmr_ohlc)?,
             window_start,
-            "KuCoin XMR-USDT",
+            "Bitfinex XMR/USDT",
         )?;
         let kraken_eth_twap = one_hour_twap(
             parse_kraken_candles(&kraken_eth_ohlc, "ETH/USD", window_start, window_end)?,
@@ -202,23 +219,23 @@ impl PriceOracle {
         )?;
 
         ensure_within_twap(
-            "KuCoin ETH-USDT bid",
-            kucoin_eth.bid_scaled,
-            kucoin_eth_twap,
+            "Binance ETH/USDT bid",
+            binance_eth.bid_scaled,
+            binance_eth_twap,
         )?;
         ensure_within_twap(
-            "KuCoin XMR-USDT ask",
-            kucoin_xmr.ask_scaled,
-            kucoin_xmr_twap,
+            "Bitfinex XMR/USDT ask",
+            bitfinex_xmr.ask_scaled,
+            bitfinex_xmr_twap,
         )?;
         ensure_within_twap("Kraken ETH/USD bid", kraken.eth_bid_scaled, kraken_eth_twap)?;
         ensure_within_twap("Kraken XMR/USD ask", kraken.xmr_ask_scaled, kraken_xmr_twap)?;
         ensure_ratio_within_twap(
-            "KuCoin ETH/XMR executable ratio",
-            kucoin_eth.bid_scaled,
-            kucoin_xmr.ask_scaled,
-            kucoin_eth_twap,
-            kucoin_xmr_twap,
+            "Binance/Bitfinex executable ratio",
+            binance_eth.bid_scaled,
+            bitfinex_xmr.ask_scaled,
+            binance_eth_twap,
+            bitfinex_xmr_twap,
         )?;
         ensure_ratio_within_twap(
             "Kraken ETH/XMR executable ratio",
@@ -228,34 +245,34 @@ impl PriceOracle {
             kraken_xmr_twap,
         )?;
         ensure_provider_ratios_agree(
-            kucoin_eth.bid_scaled,
-            kucoin_xmr.ask_scaled,
+            binance_eth.bid_scaled,
+            bitfinex_xmr.ask_scaled,
             kraken.eth_bid_scaled,
             kraken.xmr_ask_scaled,
         )?;
 
         let quote = FiatQuote {
-            kucoin_eth_usdt_bid: kucoin_eth.bid,
-            kucoin_xmr_usdt_ask: kucoin_xmr.ask,
+            binance_eth_usdt_bid: binance_eth.bid,
+            bitfinex_xmr_usdt_ask: bitfinex_xmr.ask,
             kraken_eth_usd_bid: kraken.eth_bid,
             kraken_xmr_usd_ask: kraken.xmr_ask,
-            kucoin_eth_usdt_twap: format_scaled_price(kucoin_eth_twap),
-            kucoin_xmr_usdt_twap: format_scaled_price(kucoin_xmr_twap),
+            binance_eth_usdt_twap: format_scaled_price(binance_eth_twap),
+            bitfinex_xmr_usdt_twap: format_scaled_price(bitfinex_xmr_twap),
             kraken_eth_usd_twap: format_scaled_price(kraken_eth_twap),
             kraken_xmr_usd_twap: format_scaled_price(kraken_xmr_twap),
             observed_at_unix_seconds: completed_at,
-            kucoin_eth_bid_scaled: kucoin_eth.bid_scaled,
-            kucoin_xmr_ask_scaled: kucoin_xmr.ask_scaled,
+            binance_eth_bid_scaled: binance_eth.bid_scaled,
+            bitfinex_xmr_ask_scaled: bitfinex_xmr.ask_scaled,
             kraken_eth_bid_scaled: kraken.eth_bid_scaled,
             kraken_xmr_ask_scaled: kraken.xmr_ask_scaled,
         };
         tracing::info!(
             event = "price_quote_validated",
             quote.observed_at = quote.observed_at_unix_seconds,
-            kucoin.eth_usdt_bid = quote.kucoin_eth_usdt_bid,
-            kucoin.xmr_usdt_ask = quote.kucoin_xmr_usdt_ask,
-            kucoin.eth_usdt_twap = quote.kucoin_eth_usdt_twap,
-            kucoin.xmr_usdt_twap = quote.kucoin_xmr_usdt_twap,
+            binance.eth_usdt_bid = quote.binance_eth_usdt_bid,
+            bitfinex.xmr_usdt_ask = quote.bitfinex_xmr_usdt_ask,
+            binance.eth_usdt_twap = quote.binance_eth_usdt_twap,
+            bitfinex.xmr_usdt_twap = quote.bitfinex_xmr_usdt_twap,
             kraken.eth_usd_bid = quote.kraken_eth_usd_bid,
             kraken.xmr_usd_ask = quote.kraken_xmr_usd_ask,
             kraken.eth_usd_twap = quote.kraken_eth_usd_twap,
@@ -310,7 +327,7 @@ impl PriceOracle {
 }
 
 impl FiatQuote {
-    /// Apply exactly: principal * weighted provider-local ETH/XMR ratio * the
+    /// Apply exactly: principal * mean XMR-per-ETH ratio * the
     /// configured multiplier - the configured fixed XMR subtraction. The
     /// result is floored once in atomic XMR.
     pub fn bid_xmr_atomic(&self, config: &PricingConfig, eth_principal_wei: U256) -> Result<u64> {
@@ -394,45 +411,46 @@ impl FiatQuote {
 
     fn weighted_ratio(&self) -> Result<(U256, U256)> {
         ensure_provider_ratios_agree(
-            self.kucoin_eth_bid_scaled,
-            self.kucoin_xmr_ask_scaled,
+            self.binance_eth_bid_scaled,
+            self.bitfinex_xmr_ask_scaled,
             self.kraken_eth_bid_scaled,
             self.kraken_xmr_ask_scaled,
         )?;
-        let kucoin = U256::from(self.kucoin_eth_bid_scaled)
+        // (Binance bid / Bitfinex ask + Kraken bid / Kraken ask) / 2.
+        let usdt = U256::from(self.binance_eth_bid_scaled)
             .checked_mul(U256::from(self.kraken_xmr_ask_scaled))
-            .and_then(|value| value.checked_mul(U256::from(KUCOIN_WEIGHT)))
-            .context("KuCoin weighted ratio overflows uint256")?;
+            .context("USDT ratio cross-product overflows uint256")?;
         let kraken = U256::from(self.kraken_eth_bid_scaled)
-            .checked_mul(U256::from(self.kucoin_xmr_ask_scaled))
-            .and_then(|value| value.checked_mul(U256::from(KRAKEN_WEIGHT)))
-            .context("Kraken weighted ratio overflows uint256")?;
-        let numerator = kucoin
+            .checked_mul(U256::from(self.bitfinex_xmr_ask_scaled))
+            .context("Kraken ratio cross-product overflows uint256")?;
+        let numerator = usdt
             .checked_add(kraken)
             .context("weighted price ratio overflows uint256")?;
-        let denominator = U256::from(self.kucoin_xmr_ask_scaled)
+        let denominator = U256::from(self.bitfinex_xmr_ask_scaled)
             .checked_mul(U256::from(self.kraken_xmr_ask_scaled))
-            .and_then(|value| value.checked_mul(U256::from(TOTAL_WEIGHT)))
+            .and_then(|value| value.checked_mul(U256::from(2)))
             .context("weighted price denominator overflows uint256")?;
         Ok((numerator, denominator))
     }
 }
 
 #[derive(Deserialize)]
-struct KucoinResponse<T> {
-    code: String,
-    data: T,
+#[serde(rename_all = "camelCase")]
+struct BinanceTicker {
+    symbol: String,
+    bid_price: String,
+    ask_price: String,
+    close_time: u64,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct KucoinTickerData {
-    time: u64,
-    best_bid: String,
-    best_ask: String,
+struct BitfinexTicker {
+    bid: String,
+    ask: String,
+    timestamp: String,
 }
 
-struct KucoinTicker {
+struct BookTicker {
     bid: String,
     ask: String,
     bid_scaled: u128,
@@ -473,34 +491,66 @@ struct Candle {
     close: u128,
 }
 
-fn parse_kucoin_ticker(body: &[u8], market: &str, now: u64) -> Result<KucoinTicker> {
-    let response: KucoinResponse<KucoinTickerData> =
-        serde_json::from_slice(body).with_context(|| format!("decoding KuCoin {market} ticker"))?;
+fn parse_binance_ticker(body: &[u8], now: u64) -> Result<BookTicker> {
+    let ticker: BinanceTicker =
+        serde_json::from_slice(body).context("decoding Binance ETH/USDT ticker")?;
     ensure!(
-        response.code == "200000",
-        "KuCoin {market} ticker returned code {}",
-        response.code
+        ticker.symbol == "ETHUSDT",
+        "unexpected Binance ticker symbol"
     );
-    let timestamp = response.data.time / 1_000;
+    validated_ticker(
+        "Binance ETH/USDT",
+        ticker.bid_price,
+        ticker.ask_price,
+        ticker.close_time / 1_000,
+        now,
+    )
+}
+
+fn parse_bitfinex_ticker(body: &[u8], now: u64) -> Result<BookTicker> {
+    let ticker: BitfinexTicker =
+        serde_json::from_slice(body).context("decoding Bitfinex XMR/USDT ticker")?;
+    let (seconds, fraction) = ticker
+        .timestamp
+        .split_once('.')
+        .unwrap_or((&ticker.timestamp, "0"));
+    ensure!(
+        !seconds.is_empty()
+            && seconds.bytes().all(|b| b.is_ascii_digit())
+            && !fraction.is_empty()
+            && fraction.bytes().all(|b| b.is_ascii_digit()),
+        "invalid Bitfinex ticker timestamp"
+    );
+    let timestamp = seconds.parse().context("Bitfinex timestamp exceeds u64")?;
+    validated_ticker("Bitfinex XMR/USDT", ticker.bid, ticker.ask, timestamp, now)
+}
+
+fn validated_ticker(
+    market: &str,
+    bid: String,
+    ask: String,
+    timestamp: u64,
+    now: u64,
+) -> Result<BookTicker> {
     ensure!(
         timestamp <= now.saturating_add(MAX_TICKER_FUTURE_SKEW_SECONDS),
-        "KuCoin {market} ticker timestamp is too far in the future"
+        "{market} ticker timestamp is too far in the future"
     );
     ensure!(
         now.saturating_sub(timestamp) <= MAX_TICKER_AGE_SECONDS,
-        "KuCoin {market} ticker is stale"
+        "{market} ticker is stale"
     );
-    let bid_scaled = parse_decimal_price(&response.data.best_bid)?;
-    let ask_scaled = parse_decimal_price(&response.data.best_ask)?;
+    let bid_scaled = parse_decimal_price(&bid)?;
+    let ask_scaled = parse_decimal_price(&ask)?;
     ensure!(
         bid_scaled <= ask_scaled,
-        "KuCoin {market} ticker has a crossed market"
+        "{market} ticker has a crossed market"
     );
-    Ok(KucoinTicker {
+    Ok(BookTicker {
+        bid,
+        ask,
         bid_scaled,
         ask_scaled,
-        bid: response.data.best_bid,
-        ask: response.data.best_ask,
     })
 }
 
@@ -546,31 +596,59 @@ fn parse_kraken_ticker(body: &[u8]) -> Result<KrakenTicker> {
     })
 }
 
-fn parse_kucoin_candles(body: &[u8], market: &str) -> Result<Vec<Candle>> {
-    let response: KucoinResponse<Vec<Vec<String>>> = serde_json::from_slice(body)
-        .with_context(|| format!("decoding KuCoin {market} candles"))?;
-    ensure!(
-        response.code == "200000",
-        "KuCoin {market} candles returned code {}",
-        response.code
-    );
-    response
-        .data
-        .into_iter()
-        .map(|values| {
+fn parse_binance_candles(body: &[u8]) -> Result<Vec<Candle>> {
+    let rows: Vec<[Value; 12]> =
+        serde_json::from_slice(body).context("decoding Binance ETH/USDT candles")?;
+    rows.into_iter()
+        .map(|row| {
+            let open_ms = row[0]
+                .as_u64()
+                .context("invalid Binance candle open time")?;
+            let close_ms = row[6]
+                .as_u64()
+                .context("invalid Binance candle close time")?;
             ensure!(
-                values.len() == 7,
-                "KuCoin {market} candle has the wrong shape"
+                open_ms.checked_add(59_999) == Some(close_ms),
+                "Binance candle is not one minute long"
             );
             Ok(Candle {
-                timestamp: parse_decimal_timestamp(&values[0])?,
-                open: parse_decimal_price(&values[1])?,
-                close: parse_decimal_price(&values[2])?,
-                high: parse_decimal_price(&values[3])?,
-                low: parse_decimal_price(&values[4])?,
+                timestamp: candle_minute(open_ms, "Binance ETH/USDT")?,
+                open: parse_json_price(&row[1], "Binance ETH/USDT")?,
+                high: parse_json_price(&row[2], "Binance ETH/USDT")?,
+                low: parse_json_price(&row[3], "Binance ETH/USDT")?,
+                close: parse_json_price(&row[4], "Binance ETH/USDT")?,
             })
         })
         .collect()
+}
+
+fn parse_bitfinex_candles(body: &[u8]) -> Result<Vec<Candle>> {
+    // Bitfinex sends decimal prices as JSON numbers. Keep the exact decimal text.
+    let rows: Vec<[&RawValue; 6]> =
+        serde_json::from_slice(body).context("decoding Bitfinex XMR/USDT candles")?;
+    rows.into_iter()
+        .map(|[mts, open, close, high, low, _volume]| {
+            let open_ms = mts
+                .get()
+                .parse::<u64>()
+                .context("invalid Bitfinex candle open time")?;
+            Ok(Candle {
+                timestamp: candle_minute(open_ms, "Bitfinex XMR/USDT")?,
+                open: parse_decimal_price(open.get())?,
+                high: parse_decimal_price(high.get())?,
+                low: parse_decimal_price(low.get())?,
+                close: parse_decimal_price(close.get())?,
+            })
+        })
+        .collect()
+}
+
+fn candle_minute(open_ms: u64, market: &str) -> Result<u64> {
+    ensure!(
+        open_ms.is_multiple_of(TWAP_CANDLE_SECONDS * 1_000),
+        "{market} candle time is off the minute boundary"
+    );
+    Ok(open_ms / 1_000)
 }
 
 fn parse_kraken_candles(
@@ -633,7 +711,8 @@ fn parse_kraken_candles(
 fn one_hour_twap(mut candles: Vec<Candle>, window_start: u64, market: &str) -> Result<u128> {
     ensure!(
         candles.len() == TWAP_CANDLES,
-        "{market} TWAP requires exactly {TWAP_CANDLES} completed one-minute candles"
+        "{market} TWAP requires {TWAP_CANDLES} completed one-minute candles, received {}",
+        candles.len()
     );
     candles.sort_by_key(|candle| candle.timestamp);
     let mut sum = U256::ZERO;
@@ -706,28 +785,28 @@ fn ensure_ratio_within_twap(
     Ok(())
 }
 
-/// Compare the two positive provider-local ETH/XMR ratios symmetrically and
+/// Compare the two positive XMR-per-ETH ratios symmetrically and
 /// without rounding. Exactly 2% above the lower ratio is accepted.
 fn ensure_provider_ratios_agree(
-    kucoin_eth_bid: u128,
-    kucoin_xmr_ask: u128,
+    binance_eth_bid: u128,
+    bitfinex_xmr_ask: u128,
     kraken_eth_bid: u128,
     kraken_xmr_ask: u128,
 ) -> Result<()> {
     ensure!(
-        kucoin_eth_bid != 0 && kucoin_xmr_ask != 0 && kraken_eth_bid != 0 && kraken_xmr_ask != 0,
+        binance_eth_bid != 0 && bitfinex_xmr_ask != 0 && kraken_eth_bid != 0 && kraken_xmr_ask != 0,
         "provider ratio contains a zero price"
     );
-    let kucoin_cross = U256::from(kucoin_eth_bid)
+    let usdt_cross = U256::from(binance_eth_bid)
         .checked_mul(U256::from(kraken_xmr_ask))
-        .context("KuCoin provider-ratio comparison overflows uint256")?;
+        .context("USDT ratio comparison overflows uint256")?;
     let kraken_cross = U256::from(kraken_eth_bid)
-        .checked_mul(U256::from(kucoin_xmr_ask))
+        .checked_mul(U256::from(bitfinex_xmr_ask))
         .context("Kraken provider-ratio comparison overflows uint256")?;
-    let (lower, higher) = if kucoin_cross <= kraken_cross {
-        (kucoin_cross, kraken_cross)
+    let (lower, higher) = if usdt_cross <= kraken_cross {
+        (usdt_cross, kraken_cross)
     } else {
-        (kraken_cross, kucoin_cross)
+        (kraken_cross, usdt_cross)
     };
     let scaled_difference = (higher - lower)
         .checked_mul(U256::from(100))
@@ -737,7 +816,7 @@ fn ensure_provider_ratios_agree(
         .context("provider-ratio divergence limit overflows uint256")?;
     ensure!(
         scaled_difference <= maximum_difference,
-        "KuCoin and Kraken executable ETH/XMR ratios differ by more than 2%"
+        "Binance/Bitfinex and Kraken executable ratios differ by more than 2%"
     );
     Ok(())
 }
@@ -746,16 +825,8 @@ fn parse_json_price(value: &Value, market: &str) -> Result<u128> {
     parse_decimal_price(
         value
             .as_str()
-            .with_context(|| format!("Kraken {market} candle price is not a string"))?,
+            .with_context(|| format!("{market} candle price is not a string"))?,
     )
-}
-
-fn parse_decimal_timestamp(value: &str) -> Result<u64> {
-    ensure!(
-        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
-        "candle timestamp is not an unsigned decimal"
-    );
-    value.parse().context("candle timestamp does not fit u64")
 }
 
 fn parse_decimal_price(value: &str) -> Result<u128> {
@@ -817,8 +888,9 @@ mod tests {
 
     use super::{
         Candle, FiatQuote, UndersizedIntent, ensure_provider_ratios_agree,
-        ensure_ratio_within_twap, ensure_within_twap, one_hour_twap, parse_decimal_price,
-        parse_kraken_candles, parse_kraken_ticker, parse_kucoin_candles, parse_kucoin_ticker,
+        ensure_ratio_within_twap, ensure_within_twap, one_hour_twap, parse_binance_candles,
+        parse_binance_ticker, parse_bitfinex_candles, parse_bitfinex_ticker, parse_decimal_price,
+        parse_kraken_candles, parse_kraken_ticker,
     };
     use crate::config::PricingConfig;
 
@@ -850,31 +922,45 @@ mod tests {
         assert_eq!(cached.observed_at_unix_seconds, observed_at);
     }
 
+    #[tokio::test]
+    async fn a_previous_quote_cannot_authorize_signing_during_or_after_a_failed_refresh() {
+        let oracle = super::PriceOracle::with_test_quote(&pricing(), "3000", "150");
+        let previous = oracle.quote().await.unwrap();
+        let mut refresh = oracle.cache.lock().await;
+        assert!(oracle.signing_quote().is_err());
+        *refresh = None;
+        drop(refresh);
+        previous.ensure_fresh().unwrap();
+        assert!(oracle.signing_quote().is_err());
+        *oracle.cache.lock().await = Some(previous);
+        assert!(oracle.signing_quote().is_ok());
+    }
+
     pub(super) fn quote(
-        kucoin_eth: &str,
-        kucoin_xmr: &str,
+        binance_eth: &str,
+        bitfinex_xmr: &str,
         kraken_eth: &str,
         kraken_xmr: &str,
     ) -> FiatQuote {
         FiatQuote {
-            kucoin_eth_usdt_bid: kucoin_eth.to_owned(),
-            kucoin_xmr_usdt_ask: kucoin_xmr.to_owned(),
+            binance_eth_usdt_bid: binance_eth.to_owned(),
+            bitfinex_xmr_usdt_ask: bitfinex_xmr.to_owned(),
             kraken_eth_usd_bid: kraken_eth.to_owned(),
             kraken_xmr_usd_ask: kraken_xmr.to_owned(),
-            kucoin_eth_usdt_twap: kucoin_eth.to_owned(),
-            kucoin_xmr_usdt_twap: kucoin_xmr.to_owned(),
+            binance_eth_usdt_twap: binance_eth.to_owned(),
+            bitfinex_xmr_usdt_twap: bitfinex_xmr.to_owned(),
             kraken_eth_usd_twap: kraken_eth.to_owned(),
             kraken_xmr_usd_twap: kraken_xmr.to_owned(),
             observed_at_unix_seconds: 1,
-            kucoin_eth_bid_scaled: parse_decimal_price(kucoin_eth).unwrap(),
-            kucoin_xmr_ask_scaled: parse_decimal_price(kucoin_xmr).unwrap(),
+            binance_eth_bid_scaled: parse_decimal_price(binance_eth).unwrap(),
+            bitfinex_xmr_ask_scaled: parse_decimal_price(bitfinex_xmr).unwrap(),
             kraken_eth_bid_scaled: parse_decimal_price(kraken_eth).unwrap(),
             kraken_xmr_ask_scaled: parse_decimal_price(kraken_xmr).unwrap(),
         }
     }
 
     #[test]
-    fn bid_formula_is_exact_and_weights_provider_ratios_four_to_one() {
+    fn bid_formula_is_exact_and_weights_the_usdt_and_kraken_ratios_equally() {
         let one_eth = U256::from(1_000_000_000_000_000_000_u128);
         assert_eq!(
             quote("3000", "150", "3000", "150")
@@ -883,10 +969,16 @@ mod tests {
             19_797_000_000_000
         );
         assert_eq!(
-            quote("3000", "150", "2970", "150")
+            quote("3000", "150", "3960", "200")
                 .bid_xmr_atomic(&pricing(), one_eth)
                 .unwrap(),
-            19_757_400_000_000
+            19_698_000_000_000
+        );
+        assert_eq!(
+            quote("3000", "150", "3960", "200")
+                .wei_per_atomic_xmr()
+                .unwrap(),
+            50_252
         );
         assert_eq!(
             quote("3000", "150", "3000", "150")
@@ -1022,12 +1114,29 @@ mod tests {
 
     #[test]
     fn parses_strict_exchange_tickers() {
-        let kucoin = br#"{
-          "code":"200000",
-          "data":{"time":1000000,"bestBid":"3000","bestAsk":"3001"}
-        }"#;
-        let parsed = parse_kucoin_ticker(kucoin, "ETH-USDT", 1_000).unwrap();
-        assert_eq!(parsed.bid, "3000");
+        let binance =
+            br#"{"symbol":"ETHUSDT","bidPrice":"3000","askPrice":"3001","closeTime":1000000}"#;
+        assert_eq!(parse_binance_ticker(binance, 1_000).unwrap().bid, "3000");
+        assert!(parse_binance_ticker(binance, 1_061).is_err());
+        assert!(
+            parse_binance_ticker(
+                br#"{"symbol":"ETHUSD","bidPrice":"3000","askPrice":"3001","closeTime":1000000}"#,
+                1000
+            )
+            .is_err()
+        );
+
+        let bitfinex = br#"{"bid":"149.01","ask":"150.25","timestamp":"1000.9876543"}"#;
+        assert_eq!(
+            parse_bitfinex_ticker(bitfinex, 1_000).unwrap().ask_scaled,
+            15_025_000_000
+        );
+        assert!(parse_bitfinex_ticker(bitfinex, 1_061).is_err());
+        assert!(parse_bitfinex_ticker(bitfinex, 969).is_err());
+        assert!(
+            parse_bitfinex_ticker(br#"{"bid":"151","ask":"150","timestamp":"1000"}"#, 1000)
+                .is_err()
+        );
 
         let kraken = br#"{
           "error": [],
@@ -1043,13 +1152,24 @@ mod tests {
 
     #[test]
     fn parses_strict_exchange_candle_shapes_and_drops_kraken_current_minute() {
-        let kucoin = br#"{
-          "code":"200000",
-          "data":[["60","100","101","102","99","1","1"]]
-        }"#;
-        let candles = parse_kucoin_candles(kucoin, "ETH-USDT").unwrap();
+        let binance = br#"[[60000,"100","102","99","101","1",119999,"101",1,"1","101","0"]]"#;
+        let candles = parse_binance_candles(binance).unwrap();
         assert_eq!(candles[0].timestamp, 60);
         assert_eq!(candles[0].close, 10_100_000_000);
+        assert_eq!(candles[0].high, 10_200_000_000);
+        assert!(
+            parse_binance_candles(
+                br#"[[60000,"100","102","99","101","1",120000,"101",1,"1","101","0"]]"#
+            )
+            .is_err()
+        );
+
+        let bitfinex = br#"[[60000,100,101.12345678,102,99,1]]"#;
+        let candles = parse_bitfinex_candles(bitfinex).unwrap();
+        assert_eq!(candles[0].timestamp, 60);
+        assert_eq!(candles[0].close, 10_112_345_678);
+        assert_eq!(candles[0].low, 9_900_000_000);
+        assert!(parse_bitfinex_candles(br#"[[60001,100,101,102,99,1]]"#).is_err());
 
         let kraken = br#"{
           "error": [],

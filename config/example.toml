@@ -323,7 +323,7 @@ maximum_concurrent_swaps = 4
 
 # Positive per-bid cap on the exact XMR payment amount. This is independent of
 # the ETH bond cap and aggregate wallet-input availability.
-maximum_xmr = "2"
+maximum_xmr = "1"
 
 # Positive per-bid cap on the solver bond required by the live contract,
 # expressed in ETH. A swap is rejected if its computed bond exceeds this cap.

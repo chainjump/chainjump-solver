@@ -142,10 +142,9 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   or more blocks are unsupported. Bid calculation weights
   the Binance ETH/USDT best bid divided by the Bitfinex XMR/USDT best ask at 50%,
   and the Kraken ETH/USD best bid divided by its XMR/USD best ask at 50%, using exact
-  integer arithmetic. All four markets must supply the full previous 60 minutes of
-  completed OHLC data. A missing Bitfinex minute blocks admission. Every used bid/ask
-  must remain within 10% of its own OHLC4 TWAP, each live ratio within 10% of its
-  corresponding TWAP ratio, and the two live ratios within 2% of the lower ratio.
+  integer arithmetic. The solver requires valid tickers for all four markets. The
+  difference between the two current XMR-per-ETH ratios must be at most 2% of the
+  lower ratio. Quotes that move together can pass even during a rapid market move.
   Pricing governs off-chain bid admission. A failed refresh blocks fresh bid commitments until all markets recover.
   Already signed bids continue through their normal recovery paths. When worker
   capacity is full, additional intents are intentionally ignored as a safe loss of opportunity.

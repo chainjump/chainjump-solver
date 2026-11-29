@@ -294,7 +294,8 @@ poll_seconds = 2
 refresh_seconds = 5
 
 # Per-request HTTP timeout for Binance ETH/USDT, Bitfinex XMR/USDT, and Kraken
-# ETH/USD and XMR/USD ticker/candle requests. All markets must pass for new bids.
+# ETH/USD and XMR/USD ticker requests. New bids require both ratios to agree
+# within 2% of the lower ratio.
 # Allowed range: 1..=30 seconds.
 request_timeout_seconds = 10
 

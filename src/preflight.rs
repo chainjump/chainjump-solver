@@ -32,10 +32,6 @@ pub struct PreflightReport {
     pub bitfinex_xmr_usdt_ask: String,
     pub kraken_eth_usd_bid: String,
     pub kraken_xmr_usd_ask: String,
-    pub binance_eth_usdt_twap: String,
-    pub bitfinex_xmr_usdt_twap: String,
-    pub kraken_eth_usd_twap: String,
-    pub kraken_xmr_usd_twap: String,
     pub price_observed_at_unix_seconds: u64,
     pub conservative_wei_per_xmr: u128,
     pub eth_principal_wei: String,
@@ -231,10 +227,6 @@ pub(crate) async fn preflight_with_quote(
         bitfinex_xmr_usdt_ask: fiat_quote.bitfinex_xmr_usdt_ask.clone(),
         kraken_eth_usd_bid: fiat_quote.kraken_eth_usd_bid.clone(),
         kraken_xmr_usd_ask: fiat_quote.kraken_xmr_usd_ask.clone(),
-        binance_eth_usdt_twap: fiat_quote.binance_eth_usdt_twap.clone(),
-        bitfinex_xmr_usdt_twap: fiat_quote.bitfinex_xmr_usdt_twap.clone(),
-        kraken_eth_usd_twap: fiat_quote.kraken_eth_usd_twap.clone(),
-        kraken_xmr_usd_twap: fiat_quote.kraken_xmr_usd_twap.clone(),
         price_observed_at_unix_seconds: fiat_quote.observed_at_unix_seconds,
         conservative_wei_per_xmr: wei_per_atomic_xmr
             .checked_mul(1_000_000_000_000)

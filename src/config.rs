@@ -153,9 +153,9 @@ pub struct EthereumConfig {
     pub deployment_block: u64,
 }
 
-/// Public market data and exact autonomous-bid formula policy. Endpoints,
-/// markets, equal USDT/USD ratio weights, the one-hour TWAP window, its 10% local
-/// guards, and the 2% cross-provider ratio guard remain fixed in code.
+/// Public market data and exact autonomous-bid formula policy. The endpoints,
+/// markets, equal weights, and 2% limit on divergence between the two live
+/// XMR-per-ETH ratios are fixed in code.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {

@@ -10,7 +10,6 @@ use alloy::primitives::U256;
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
 
 use crate::config::PricingConfig;
@@ -26,9 +25,6 @@ const PRICE_SCALE: u128 = 100_000_000;
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const ATOMIC_PER_XMR: u128 = 1_000_000_000_000;
 const MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT: u128 = 2;
-const TWAP_CANDLES: usize = 60;
-const TWAP_CANDLE_SECONDS: u64 = 60;
-const TWAP_WINDOW_SECONDS: u64 = TWAP_CANDLES as u64 * TWAP_CANDLE_SECONDS;
 const MAX_TICKER_AGE_SECONDS: u64 = 60;
 const MAX_TICKER_FUTURE_SKEW_SECONDS: u64 = 30;
 pub const MAX_QUOTE_AGE_SECONDS: u64 = 60;
@@ -54,10 +50,6 @@ pub struct FiatQuote {
     pub bitfinex_xmr_usdt_ask: String,
     pub kraken_eth_usd_bid: String,
     pub kraken_xmr_usd_ask: String,
-    pub binance_eth_usdt_twap: String,
-    pub bitfinex_xmr_usdt_twap: String,
-    pub kraken_eth_usd_twap: String,
-    pub kraken_xmr_usd_twap: String,
     pub observed_at_unix_seconds: u64,
     binance_eth_bid_scaled: u128,
     bitfinex_xmr_ask_scaled: u128,
@@ -142,108 +134,22 @@ impl PriceOracle {
 
     async fn fetch_quote(&self, requested_at: u64) -> Result<FiatQuote> {
         let started = Instant::now();
-        let window_end = requested_at - requested_at % TWAP_CANDLE_SECONDS;
-        let window_start = window_end
-            .checked_sub(TWAP_WINDOW_SECONDS)
-            .context("system clock predates the pricing TWAP window")?;
         tracing::debug!(
             event = "price_market_requests_started",
             requested_at,
-            twap.window_start = window_start,
-            twap.window_end = window_end,
-            twap.candle_count = TWAP_CANDLES,
-            request.count = 7,
-            "requesting independent ticker and one-hour candle data"
+            request.count = 3,
+            "requesting current market tickers"
         );
-        let start_ms = window_start
-            .checked_mul(1_000)
-            .context("candle start overflows milliseconds")?;
-        let end_ms = window_end
-            .checked_mul(1_000)
-            .context("candle end overflows milliseconds")?
-            - 1;
-        let binance_eth_candles = format!(
-            "https://data-api.binance.vision/api/v3/klines?symbol=ETHUSDT&interval=1m&startTime={start_ms}&endTime={end_ms}&limit={TWAP_CANDLES}"
-        );
-        let bitfinex_xmr_candles = format!(
-            "https://api-pub.bitfinex.com/v2/candles/trade:1m:tXMRUST/hist?start={start_ms}&end={end_ms}&limit={TWAP_CANDLES}&sort=1"
-        );
-        let kraken_eth_candles = format!(
-            "https://api.kraken.com/0/public/OHLC?pair=ETHUSD&interval=1&since={window_start}&assetVersion=1"
-        );
-        let kraken_xmr_candles = format!(
-            "https://api.kraken.com/0/public/OHLC?pair=XMRUSD&interval=1&since={window_start}&assetVersion=1"
-        );
-
-        let (
-            binance_eth_ticker,
-            bitfinex_xmr_ticker,
-            binance_eth_ohlc,
-            bitfinex_xmr_ohlc,
-            kraken_ticker,
-            kraken_eth_ohlc,
-            kraken_xmr_ohlc,
-        ) = tokio::try_join!(
+        let (binance_eth_ticker, bitfinex_xmr_ticker, kraken_ticker) = tokio::try_join!(
             self.get(BINANCE_ETH_TICKER_URL, "Binance ETH/USDT ticker"),
             self.get(BITFINEX_XMR_TICKER_URL, "Bitfinex XMR/USDT ticker"),
-            self.get(&binance_eth_candles, "Binance ETH/USDT candles"),
-            self.get(&bitfinex_xmr_candles, "Bitfinex XMR/USDT candles"),
-            self.get(KRAKEN_TICKER_URL, "Kraken ETH/XMR tickers"),
-            self.get(&kraken_eth_candles, "Kraken ETH/USD candles"),
-            self.get(&kraken_xmr_candles, "Kraken XMR/USD candles"),
+            self.get(KRAKEN_TICKER_URL, "Kraken ETH and XMR tickers"),
         )?;
 
         let completed_at = unix_time()?;
         let binance_eth = parse_binance_ticker(&binance_eth_ticker, completed_at)?;
         let bitfinex_xmr = parse_bitfinex_ticker(&bitfinex_xmr_ticker, completed_at)?;
         let kraken = parse_kraken_ticker(&kraken_ticker)?;
-        let binance_eth_twap = one_hour_twap(
-            parse_binance_candles(&binance_eth_ohlc)?,
-            window_start,
-            "Binance ETH/USDT",
-        )?;
-        let bitfinex_xmr_twap = one_hour_twap(
-            parse_bitfinex_candles(&bitfinex_xmr_ohlc)?,
-            window_start,
-            "Bitfinex XMR/USDT",
-        )?;
-        let kraken_eth_twap = one_hour_twap(
-            parse_kraken_candles(&kraken_eth_ohlc, "ETH/USD", window_start, window_end)?,
-            window_start,
-            "Kraken ETH/USD",
-        )?;
-        let kraken_xmr_twap = one_hour_twap(
-            parse_kraken_candles(&kraken_xmr_ohlc, "XMR/USD", window_start, window_end)?,
-            window_start,
-            "Kraken XMR/USD",
-        )?;
-
-        ensure_within_twap(
-            "Binance ETH/USDT bid",
-            binance_eth.bid_scaled,
-            binance_eth_twap,
-        )?;
-        ensure_within_twap(
-            "Bitfinex XMR/USDT ask",
-            bitfinex_xmr.ask_scaled,
-            bitfinex_xmr_twap,
-        )?;
-        ensure_within_twap("Kraken ETH/USD bid", kraken.eth_bid_scaled, kraken_eth_twap)?;
-        ensure_within_twap("Kraken XMR/USD ask", kraken.xmr_ask_scaled, kraken_xmr_twap)?;
-        ensure_ratio_within_twap(
-            "Binance/Bitfinex executable ratio",
-            binance_eth.bid_scaled,
-            bitfinex_xmr.ask_scaled,
-            binance_eth_twap,
-            bitfinex_xmr_twap,
-        )?;
-        ensure_ratio_within_twap(
-            "Kraken ETH/XMR executable ratio",
-            kraken.eth_bid_scaled,
-            kraken.xmr_ask_scaled,
-            kraken_eth_twap,
-            kraken_xmr_twap,
-        )?;
         ensure_provider_ratios_agree(
             binance_eth.bid_scaled,
             bitfinex_xmr.ask_scaled,
@@ -256,10 +162,6 @@ impl PriceOracle {
             bitfinex_xmr_usdt_ask: bitfinex_xmr.ask,
             kraken_eth_usd_bid: kraken.eth_bid,
             kraken_xmr_usd_ask: kraken.xmr_ask,
-            binance_eth_usdt_twap: format_scaled_price(binance_eth_twap),
-            bitfinex_xmr_usdt_twap: format_scaled_price(bitfinex_xmr_twap),
-            kraken_eth_usd_twap: format_scaled_price(kraken_eth_twap),
-            kraken_xmr_usd_twap: format_scaled_price(kraken_xmr_twap),
             observed_at_unix_seconds: completed_at,
             binance_eth_bid_scaled: binance_eth.bid_scaled,
             bitfinex_xmr_ask_scaled: bitfinex_xmr.ask_scaled,
@@ -271,12 +173,8 @@ impl PriceOracle {
             quote.observed_at = quote.observed_at_unix_seconds,
             binance.eth_usdt_bid = quote.binance_eth_usdt_bid,
             bitfinex.xmr_usdt_ask = quote.bitfinex_xmr_usdt_ask,
-            binance.eth_usdt_twap = quote.binance_eth_usdt_twap,
-            bitfinex.xmr_usdt_twap = quote.bitfinex_xmr_usdt_twap,
             kraken.eth_usd_bid = quote.kraken_eth_usd_bid,
             kraken.xmr_usd_ask = quote.kraken_xmr_usd_ask,
-            kraken.eth_usd_twap = quote.kraken_eth_usd_twap,
-            kraken.xmr_usd_twap = quote.kraken_xmr_usd_twap,
             provider_ratio_maximum_divergence_percent = MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT,
             elapsed_ms = started.elapsed().as_millis(),
             "validated complete independent fiat quote"
@@ -476,21 +374,6 @@ struct KrakenTicker {
     xmr_ask_scaled: u128,
 }
 
-#[derive(Deserialize)]
-struct KrakenOhlcResponse {
-    error: Vec<String>,
-    result: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug)]
-struct Candle {
-    timestamp: u64,
-    open: u128,
-    high: u128,
-    low: u128,
-    close: u128,
-}
-
 fn parse_binance_ticker(body: &[u8], now: u64) -> Result<BookTicker> {
     let ticker: BinanceTicker =
         serde_json::from_slice(body).context("decoding Binance ETH/USDT ticker")?;
@@ -596,195 +479,6 @@ fn parse_kraken_ticker(body: &[u8]) -> Result<KrakenTicker> {
     })
 }
 
-fn parse_binance_candles(body: &[u8]) -> Result<Vec<Candle>> {
-    let rows: Vec<[Value; 12]> =
-        serde_json::from_slice(body).context("decoding Binance ETH/USDT candles")?;
-    rows.into_iter()
-        .map(|row| {
-            let open_ms = row[0]
-                .as_u64()
-                .context("invalid Binance candle open time")?;
-            let close_ms = row[6]
-                .as_u64()
-                .context("invalid Binance candle close time")?;
-            ensure!(
-                open_ms.checked_add(59_999) == Some(close_ms),
-                "Binance candle is not one minute long"
-            );
-            Ok(Candle {
-                timestamp: candle_minute(open_ms, "Binance ETH/USDT")?,
-                open: parse_json_price(&row[1], "Binance ETH/USDT")?,
-                high: parse_json_price(&row[2], "Binance ETH/USDT")?,
-                low: parse_json_price(&row[3], "Binance ETH/USDT")?,
-                close: parse_json_price(&row[4], "Binance ETH/USDT")?,
-            })
-        })
-        .collect()
-}
-
-fn parse_bitfinex_candles(body: &[u8]) -> Result<Vec<Candle>> {
-    // Bitfinex sends decimal prices as JSON numbers. Keep the exact decimal text.
-    let rows: Vec<[&RawValue; 6]> =
-        serde_json::from_slice(body).context("decoding Bitfinex XMR/USDT candles")?;
-    rows.into_iter()
-        .map(|[mts, open, close, high, low, _volume]| {
-            let open_ms = mts
-                .get()
-                .parse::<u64>()
-                .context("invalid Bitfinex candle open time")?;
-            Ok(Candle {
-                timestamp: candle_minute(open_ms, "Bitfinex XMR/USDT")?,
-                open: parse_decimal_price(open.get())?,
-                high: parse_decimal_price(high.get())?,
-                low: parse_decimal_price(low.get())?,
-                close: parse_decimal_price(close.get())?,
-            })
-        })
-        .collect()
-}
-
-fn candle_minute(open_ms: u64, market: &str) -> Result<u64> {
-    ensure!(
-        open_ms.is_multiple_of(TWAP_CANDLE_SECONDS * 1_000),
-        "{market} candle time is off the minute boundary"
-    );
-    Ok(open_ms / 1_000)
-}
-
-fn parse_kraken_candles(
-    body: &[u8],
-    market: &str,
-    window_start: u64,
-    window_end: u64,
-) -> Result<Vec<Candle>> {
-    let mut response: KrakenOhlcResponse = serde_json::from_slice(body)
-        .with_context(|| format!("decoding Kraken {market} candles"))?;
-    ensure!(
-        response.error.is_empty(),
-        "Kraken {market} OHLC error: {}",
-        response.error.join(", ")
-    );
-    let last = response
-        .result
-        .remove("last")
-        .and_then(|value| value.as_u64())
-        .context("Kraken OHLC response omitted the last committed timestamp")?;
-    ensure!(
-        (window_end.saturating_sub(TWAP_CANDLE_SECONDS)..=window_end).contains(&last),
-        "Kraken {market} OHLC data is stale or future-dated"
-    );
-    let entries = response
-        .result
-        .remove(market)
-        .and_then(|value| value.as_array().cloned())
-        .with_context(|| format!("Kraken OHLC response omitted {market}"))?;
-    ensure!(
-        response.result.is_empty(),
-        "Kraken {market} OHLC response contains unexpected markets"
-    );
-    let mut candles = Vec::new();
-    for entry in entries {
-        let values = entry
-            .as_array()
-            .with_context(|| format!("Kraken {market} candle is not an array"))?;
-        ensure!(
-            values.len() == 8,
-            "Kraken {market} candle has the wrong shape"
-        );
-        let timestamp = values[0]
-            .as_u64()
-            .with_context(|| format!("Kraken {market} candle timestamp is invalid"))?;
-        let candle = Candle {
-            timestamp,
-            open: parse_json_price(&values[1], market)?,
-            high: parse_json_price(&values[2], market)?,
-            low: parse_json_price(&values[3], market)?,
-            close: parse_json_price(&values[4], market)?,
-        };
-        if (window_start..window_end).contains(&timestamp) {
-            candles.push(candle);
-        }
-    }
-    Ok(candles)
-}
-
-fn one_hour_twap(mut candles: Vec<Candle>, window_start: u64, market: &str) -> Result<u128> {
-    ensure!(
-        candles.len() == TWAP_CANDLES,
-        "{market} TWAP requires {TWAP_CANDLES} completed one-minute candles, received {}",
-        candles.len()
-    );
-    candles.sort_by_key(|candle| candle.timestamp);
-    let mut sum = U256::ZERO;
-    for (index, candle) in candles.into_iter().enumerate() {
-        let expected = window_start
-            .checked_add(index as u64 * TWAP_CANDLE_SECONDS)
-            .context("TWAP candle timestamp overflow")?;
-        ensure!(
-            candle.timestamp == expected,
-            "{market} TWAP has a missing or duplicate minute at {expected}"
-        );
-        ensure!(
-            candle.low <= candle.open
-                && candle.low <= candle.close
-                && candle.high >= candle.open
-                && candle.high >= candle.close
-                && candle.low <= candle.high,
-            "{market} candle OHLC bounds are inconsistent"
-        );
-        for price in [candle.open, candle.high, candle.low, candle.close] {
-            sum = sum
-                .checked_add(U256::from(price))
-                .context("TWAP price sum overflows uint256")?;
-        }
-    }
-    let divisor = U256::from(TWAP_CANDLES as u64 * 4);
-    u128::try_from(sum / divisor).context("TWAP price exceeds u128")
-}
-
-fn ensure_within_twap(description: &str, spot: u128, twap: u128) -> Result<()> {
-    let difference = spot.abs_diff(twap);
-    ensure!(
-        U256::from(difference)
-            .checked_mul(U256::from(10))
-            .context("TWAP deviation calculation overflows uint256")?
-            <= U256::from(twap),
-        "{description} deviates from its one-hour TWAP by more than 10%"
-    );
-    Ok(())
-}
-
-/// Compare two positive rational prices without rounding. Checking the ratio
-/// as well as its component markets prevents opposite in-bound leg moves from
-/// combining into an out-of-bound ETH/XMR rate.
-fn ensure_ratio_within_twap(
-    description: &str,
-    spot_numerator: u128,
-    spot_denominator: u128,
-    twap_numerator: u128,
-    twap_denominator: u128,
-) -> Result<()> {
-    let spot_cross = U256::from(spot_numerator)
-        .checked_mul(U256::from(twap_denominator))
-        .context("spot ratio comparison overflows uint256")?;
-    let twap_cross = U256::from(twap_numerator)
-        .checked_mul(U256::from(spot_denominator))
-        .context("TWAP ratio comparison overflows uint256")?;
-    let difference = if spot_cross >= twap_cross {
-        spot_cross - twap_cross
-    } else {
-        twap_cross - spot_cross
-    };
-    ensure!(
-        difference
-            .checked_mul(U256::from(10))
-            .context("ratio TWAP deviation calculation overflows uint256")?
-            <= twap_cross,
-        "{description} deviates from its one-hour TWAP ratio by more than 10%"
-    );
-    Ok(())
-}
-
 /// Compare the two positive XMR-per-ETH ratios symmetrically and
 /// without rounding. Exactly 2% above the lower ratio is accepted.
 fn ensure_provider_ratios_agree(
@@ -819,14 +513,6 @@ fn ensure_provider_ratios_agree(
         "Binance/Bitfinex and Kraken executable ratios differ by more than 2%"
     );
     Ok(())
-}
-
-fn parse_json_price(value: &Value, market: &str) -> Result<u128> {
-    parse_decimal_price(
-        value
-            .as_str()
-            .with_context(|| format!("{market} candle price is not a string"))?,
-    )
 }
 
 fn parse_decimal_price(value: &str) -> Result<u128> {
@@ -865,16 +551,6 @@ fn parse_decimal_price(value: &str) -> Result<u128> {
     Ok(scaled)
 }
 
-fn format_scaled_price(value: u128) -> String {
-    let whole = value / PRICE_SCALE;
-    let fraction = value % PRICE_SCALE;
-    if fraction == 0 {
-        return whole.to_string();
-    }
-    let fraction = format!("{fraction:08}").trim_end_matches('0').to_owned();
-    format!("{whole}.{fraction}")
-}
-
 fn unix_time() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -887,10 +563,8 @@ mod tests {
     use alloy::primitives::U256;
 
     use super::{
-        Candle, FiatQuote, UndersizedIntent, ensure_provider_ratios_agree,
-        ensure_ratio_within_twap, ensure_within_twap, one_hour_twap, parse_binance_candles,
-        parse_binance_ticker, parse_bitfinex_candles, parse_bitfinex_ticker, parse_decimal_price,
-        parse_kraken_candles, parse_kraken_ticker,
+        FiatQuote, UndersizedIntent, ensure_provider_ratios_agree, parse_binance_ticker,
+        parse_bitfinex_ticker, parse_decimal_price, parse_kraken_ticker,
     };
     use crate::config::PricingConfig;
 
@@ -947,10 +621,6 @@ mod tests {
             bitfinex_xmr_usdt_ask: bitfinex_xmr.to_owned(),
             kraken_eth_usd_bid: kraken_eth.to_owned(),
             kraken_xmr_usd_ask: kraken_xmr.to_owned(),
-            binance_eth_usdt_twap: binance_eth.to_owned(),
-            bitfinex_xmr_usdt_twap: bitfinex_xmr.to_owned(),
-            kraken_eth_usd_twap: kraken_eth.to_owned(),
-            kraken_xmr_usd_twap: kraken_xmr.to_owned(),
             observed_at_unix_seconds: 1,
             binance_eth_bid_scaled: parse_decimal_price(binance_eth).unwrap(),
             bitfinex_xmr_ask_scaled: parse_decimal_price(bitfinex_xmr).unwrap(),
@@ -1080,31 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn twap_requires_every_completed_minute_and_rejects_over_ten_percent() {
-        let start = 1_000_000;
-        let candles: Vec<_> = (0..60)
-            .map(|index| Candle {
-                timestamp: start + index * 60,
-                open: 100,
-                high: 100,
-                low: 100,
-                close: 100,
-            })
-            .collect();
-        assert_eq!(one_hour_twap(candles.clone(), start, "test").unwrap(), 100);
-        assert!(one_hour_twap(candles[..59].to_vec(), start, "test").is_err());
-        let mut duplicate = candles;
-        duplicate[59].timestamp = duplicate[58].timestamp;
-        assert!(one_hour_twap(duplicate, start, "test").is_err());
-        assert!(ensure_within_twap("test", 110, 100).is_ok());
-        assert!(ensure_within_twap("test", 111, 100).is_err());
-        assert!(ensure_within_twap("test", 89, 100).is_err());
-        assert!(ensure_ratio_within_twap("test", 110, 100, 100, 100).is_ok());
-        assert!(ensure_ratio_within_twap("test", 111, 100, 100, 100).is_err());
-        assert!(ensure_ratio_within_twap("test", 100, 90, 100, 100).is_err());
-    }
-
-    #[test]
     fn parses_only_positive_plain_prices() {
         assert_eq!(parse_decimal_price("123.45").unwrap(), 12_345_000_000);
         assert!(parse_decimal_price("0").is_err());
@@ -1148,47 +793,5 @@ mod tests {
         let parsed = parse_kraken_ticker(kraken).unwrap();
         assert_eq!(parsed.eth_bid, "3000");
         assert_eq!(parsed.xmr_ask, "150");
-    }
-
-    #[test]
-    fn parses_strict_exchange_candle_shapes_and_drops_kraken_current_minute() {
-        let binance = br#"[[60000,"100","102","99","101","1",119999,"101",1,"1","101","0"]]"#;
-        let candles = parse_binance_candles(binance).unwrap();
-        assert_eq!(candles[0].timestamp, 60);
-        assert_eq!(candles[0].close, 10_100_000_000);
-        assert_eq!(candles[0].high, 10_200_000_000);
-        assert!(
-            parse_binance_candles(
-                br#"[[60000,"100","102","99","101","1",120000,"101",1,"1","101","0"]]"#
-            )
-            .is_err()
-        );
-
-        let bitfinex = br#"[[60000,100,101.12345678,102,99,1]]"#;
-        let candles = parse_bitfinex_candles(bitfinex).unwrap();
-        assert_eq!(candles[0].timestamp, 60);
-        assert_eq!(candles[0].close, 10_112_345_678);
-        assert_eq!(candles[0].low, 9_900_000_000);
-        assert!(parse_bitfinex_candles(br#"[[60001,100,101,102,99,1]]"#).is_err());
-
-        let kraken = br#"{
-          "error": [],
-          "result": {
-            "last": 60,
-            "ETH/USD": [
-              [60,"100","102","99","101","100","1",1],
-              [120,"101","103","100","102","101","1",1]
-            ]
-          }
-        }"#;
-        let candles = parse_kraken_candles(kraken, "ETH/USD", 60, 120).unwrap();
-        assert_eq!(candles.len(), 1);
-        assert_eq!(candles[0].timestamp, 60);
-
-        let future = br#"{
-          "error": [],
-          "result": {"last": 180, "ETH/USD": []}
-        }"#;
-        assert!(parse_kraken_candles(future, "ETH/USD", 60, 120).is_err());
     }
 }

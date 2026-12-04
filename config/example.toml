@@ -142,8 +142,8 @@ contract_address = "0x1111111111111111111111111111111111111111"
 # immutables. Before it may serve reads, each provider must return mainnet chain
 # ID and code with this hash through an EIP-1898 exact-block selector. Failed or
 # unsupported providers are excluded while another healthy provider can serve
-# the operation. Use the independently reviewed deployment hash, not a source-
-# build artifact hash.
+# the operation. Pin the deployed runtime hash from the deployment record so
+# each provider's response is checked against a value obtained separately.
 contract_code_keccak = "0x1111111111111111111111111111111111111111111111111111111111111111"
 
 # File containing the dedicated Ethereum signer's 32-byte secp256k1 private key

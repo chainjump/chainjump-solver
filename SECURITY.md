@@ -6,10 +6,8 @@ in `../chainjump/SPECIFICATION.md`; a correct solver does not strengthen its cer
 canonical-chain validation.
 
 For a new solver on the shared contract, follow the [fresh deployment guide](docs/FRESH_DEPLOYMENT.md)
-and the [checks before bidding](docs/OPERATIONS.md#before-bidding). Independent review
-is not required before real-fund deployment; it is strongly recommended before large amounts
-of real funds are risked. Historical gateway evidence for another vkey does not validate the
-current guest.
+and the [checks before bidding](docs/OPERATIONS.md#before-bidding). Verify that
+the gateway evidence uses the current guest's vkey.
 The supported trust and operating boundaries are defined in
 [docs/ASSUMPTIONS.md](docs/ASSUMPTIONS.md). They are part of the security model, not optional
 deployment suggestions.
@@ -419,9 +417,9 @@ The pinned release has these findings:
   change; 0.18.2 is outside the present dependency constraint.
 
 The host `rustix` dependency is already 1.1.6, which fixes RUSTSEC-2026-0486.
-Upstream maintenance warnings remain visible in the raw audit. Keep findings
-separate from independent review recommendations and from deployment-specific
-operator decisions. The previous dated assessment is preserved in Git history.
+Upstream maintenance warnings remain visible in the raw audit. Operators decide
+how the findings affect their deployment. The previous dated assessment is
+preserved in Git history.
 
 ## Reporting
 

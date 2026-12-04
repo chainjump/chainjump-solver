@@ -6,11 +6,9 @@ the SP1 6.10.0 witness, verifies the returned proof locally, and settles the
 immutable Ethereum contract. One persistent `run` process handles concurrent swaps
 and resumes their saved state after interruption.
 
-The [current release status](https://github.com/chainjump/chainjump-website/blob/main/docs/RELEASE_STATUS.md)
-is the shared record of the verified deployment, live results and remaining launch
-work. It identifies the tested revisions; documentation commits do not change the
-installed binaries or replace that evidence. Independent review is recommended
-before risking large amounts of real funds, not required before real-fund deployment.
+The release record lists the tested revisions, verified deployment, mainnet
+results and remaining launch work.
+[Current release status](https://github.com/chainjump/chainjump-website/blob/master/docs/RELEASE_STATUS.md)
 
 ## Documentation
 

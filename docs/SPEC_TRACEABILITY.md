@@ -46,8 +46,7 @@ The raw output key remains in durable state, proof journals, and settlement call
 New solver hosts use the shared contract and the build pins in the
 [fresh deployment guide](FRESH_DEPLOYMENT.md). Release maintainers use the
 [validation procedures](VALIDATION.md) for new builds. The shared release record
-lists independent outside review as deferred and recommends it before risking
-large amounts. [Release status][status]
+lists the tested revisions and mainnet results. [Release status][status]
 
 [spec]: https://github.com/chainjump/chainjump/blob/f15a5a5b7409d968e8c10b6382ae7f2ced364870/SPECIFICATION.md#11-implementation-requirements
 [pins]: https://github.com/chainjump/chainjump-deployment-test/blob/ba4de39be1bb0ab4949a3d7c91200e8f4ee2d9ed/revisions.toml

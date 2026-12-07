@@ -22,6 +22,7 @@ mod rebalance;
 pub mod rpc;
 pub mod runner;
 pub mod state;
+mod wallet_tls;
 pub mod workflow;
 
 pub use clients::ProcessClients;

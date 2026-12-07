@@ -33,6 +33,7 @@ libc = "=0.2.189"
 num-bigint = "=0.4.8"
 prost = "=0.14.4"
 randomx-sp1 = { version = "=0.1.1", path = "../randomx-sp1/randomx-sp1" }
+rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem", "zeroize"] }
 reqwest = { version = "=0.13.3", default-features = false, features = ["json", "rustls"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.145"

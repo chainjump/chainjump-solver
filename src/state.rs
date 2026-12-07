@@ -1707,6 +1707,10 @@ pub struct StateSession<'a> {
 }
 
 impl StateStore {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Record operator acknowledgement with the runner stopped. Normal startup
     /// must qualify every endpoint again before any fresh bid can be admitted.
     pub fn acknowledge_monero_rpc_failure(&self) -> Result<()> {

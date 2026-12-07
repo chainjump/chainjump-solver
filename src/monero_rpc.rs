@@ -8,8 +8,10 @@ use crate::{
     },
     rpc::{DaemonBlock, HttpJsonClient},
     state::{StateStore, unix_seconds},
+    wallet_tls::WalletTlsIdentity,
 };
 use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -183,6 +185,33 @@ impl MoneroDaemon {
         self.control.is_some()
     }
 
+    /// Build the wallet RPC parameters for this exact pinned endpoint.
+    pub(crate) async fn wallet_daemon_params(&self, fingerprints: Vec<String>) -> Result<Value> {
+        let url = self.url();
+        let mut params = json!({
+            "address": url.as_str(),
+            "trusted": true,
+            "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
+            "ssl_allow_any_cert": false,
+            "ssl_ca_file": "",
+            "ssl_allowed_fingerprints": fingerprints,
+        });
+        if let Some(control) = &self.control {
+            match WalletTlsIdentity::for_daemon(control.state.path(), url).await {
+                Ok(Some(identity)) => {
+                    params["ssl_private_key_path"] = serde_json::to_value(identity.private_key)?;
+                    params["ssl_certificate_path"] = serde_json::to_value(identity.certificate)?;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    error = crate::logging::render_error(&error),
+                    "wallet TLS identity unavailable; using wallet-generated client credentials"
+                ),
+            }
+        }
+        Ok(params)
+    }
+
     /// Attribute a failed wallet submission to the endpoint selected for that
     /// attempt, even if another request has already moved the shared selection.
     pub(crate) fn failed(&self, error: &anyhow::Error) -> Result<()> {
@@ -312,14 +341,25 @@ impl Failover {
     async fn check_all(&self) -> Result<Vec<bool>> {
         let mut tasks = JoinSet::new();
         for (index, endpoint) in self.endpoints.iter().cloned().enumerate() {
+            let state_path = self.state.path().to_owned();
             tasks.spawn(async move {
-                (
-                    index,
-                    timeout(Duration::from_secs(30), qualify_daemon(&endpoint))
-                        .await
-                        .context("Monero suitability probe timed out")
-                        .and_then(|result| result),
-                )
+                let result = timeout(Duration::from_secs(30), qualify_daemon(&endpoint))
+                    .await
+                    .context("Monero suitability probe timed out")
+                    .and_then(|result| result);
+                // Generate outside the bidding path. A local storage error must
+                // not mark a remote provider as failed. Selection retries it.
+                if result.is_ok()
+                    && let Err(error) =
+                        WalletTlsIdentity::for_daemon(&state_path, endpoint.url()).await
+                {
+                    tracing::warn!(
+                        provider.index = index,
+                        error = crate::logging::render_error(&error),
+                        "could not prepare wallet TLS identity during startup"
+                    );
+                }
+                (index, result)
             });
         }
         let mut tips = vec![None; self.endpoints.len()];
@@ -354,6 +394,137 @@ impl Failover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wallet_tls_params_reuse_the_primary_pair_after_restart_and_switch_pairs_on_failover() {
+        let config: crate::Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("state.json");
+        let domain = config.state_domain_for_signer(alloy::primitives::Address::repeat_byte(0x22));
+        let state = StateStore::initialize(&state_path, &domain).unwrap();
+        let qualified = |state: &StateStore| {
+            let daemon = MoneroDaemon::with_failover(&config.monero, state).unwrap();
+            let control = daemon.control.as_ref().unwrap();
+            control
+                .qualified
+                .set(vec![true; control.endpoints.len()])
+                .unwrap();
+            daemon
+        };
+        let original = qualified(&state);
+        let first = original
+            .pin()
+            .unwrap()
+            .wallet_daemon_params(vec!["aa".repeat(32)])
+            .await
+            .unwrap();
+        let certificate = |params: &Value| {
+            std::fs::read(params["ssl_certificate_path"].as_str().unwrap()).unwrap()
+        };
+        let public_cert = certificate(&first);
+        drop(original);
+        drop(state);
+
+        let reopened = StateStore::open(&state_path, &domain).unwrap();
+        let daemon = qualified(&reopened);
+        let primary = daemon.pin().unwrap();
+        let renewed_pin = "bb".repeat(32);
+        let second = primary
+            .wallet_daemon_params(vec![renewed_pin.clone()])
+            .await
+            .unwrap();
+        assert_eq!(second["address"], config.monero.daemon_url.as_str());
+        assert_eq!(second["ssl_support"], "enabled");
+        assert_eq!(second["ssl_allow_any_cert"], false);
+        assert_eq!(second["ssl_ca_file"], "");
+        assert_eq!(second["ssl_allowed_fingerprints"], json!([renewed_pin]));
+        assert_ne!(
+            first["ssl_allowed_fingerprints"],
+            second["ssl_allowed_fingerprints"]
+        );
+        assert_eq!(
+            first["ssl_private_key_path"],
+            second["ssl_private_key_path"]
+        );
+        assert_eq!(
+            first["ssl_certificate_path"],
+            second["ssl_certificate_path"]
+        );
+        assert_eq!(certificate(&second), public_cert);
+
+        primary
+            .failed(&anyhow::anyhow!("unit test primary outage"))
+            .unwrap();
+        let relay = daemon
+            .pin()
+            .unwrap()
+            .wallet_daemon_params(vec!["cc".repeat(32)])
+            .await
+            .unwrap();
+        assert_eq!(
+            relay["address"],
+            config.monero.rebroadcast_daemon_urls[0].as_str()
+        );
+        assert_eq!(relay["ssl_allow_any_cert"], false);
+        assert_eq!(relay["ssl_allowed_fingerprints"], json!(["cc".repeat(32)]));
+        assert_ne!(
+            relay["ssl_private_key_path"],
+            second["ssl_private_key_path"]
+        );
+        assert_ne!(
+            relay["ssl_certificate_path"],
+            second["ssl_certificate_path"]
+        );
+        assert_ne!(certificate(&relay), public_cert);
+    }
+
+    #[tokio::test]
+    async fn wallet_tls_unavailable_storage_preserves_verified_https() {
+        let config: crate::Config = toml::from_str(include_str!("../config/example.toml")).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("state.json");
+        let domain = config.state_domain_for_signer(alloy::primitives::Address::repeat_byte(0x22));
+        let state = StateStore::initialize(&state_path, &domain).unwrap();
+        // An existing unrelated file must survive setup and never be sent as a key.
+        let existing = state_path.with_added_extension("wallet-tls");
+        std::fs::write(&existing, b"sentinel").unwrap();
+        let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+        let params = daemon
+            .wallet_daemon_params(vec!["dd".repeat(32)])
+            .await
+            .unwrap();
+        assert_eq!(params["address"], config.monero.daemon_url.as_str());
+        assert_eq!(params["ssl_support"], "enabled");
+        assert_eq!(params["ssl_allow_any_cert"], false);
+        assert_eq!(params["ssl_allowed_fingerprints"], json!(["dd".repeat(32)]));
+        assert!(params.get("ssl_private_key_path").is_none());
+        assert!(params.get("ssl_certificate_path").is_none());
+        assert_eq!(std::fs::read(existing).unwrap(), b"sentinel");
+    }
+
+    #[tokio::test]
+    async fn wallet_tls_loopback_http_omits_identity_files() {
+        let mut config: crate::Config =
+            toml::from_str(include_str!("../config/example.toml")).unwrap();
+        config.monero.daemon_url = "http://127.0.0.1:38089".parse().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("state.json");
+        let domain = config.state_domain_for_signer(alloy::primitives::Address::repeat_byte(0x22));
+        let state = StateStore::initialize(&state_path, &domain).unwrap();
+        let daemon = MoneroDaemon::with_failover(&config.monero, &state).unwrap();
+        assert_eq!(
+            daemon.wallet_daemon_params(vec![]).await.unwrap(),
+            json!({
+                "address": config.monero.daemon_url,
+                "trusted": true,
+                "ssl_support": "disabled",
+                "ssl_allow_any_cert": false,
+                "ssl_ca_file": "",
+                "ssl_allowed_fingerprints": [],
+            }),
+        );
+        assert!(!state_path.with_added_extension("wallet-tls").exists());
+    }
 
     #[tokio::test]
     async fn local_pow_cache_bounds_forks_and_survives_cancelled_waiters() {

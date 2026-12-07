@@ -248,14 +248,13 @@ impl HttpJsonClient {
                 rpc.error_data = diagnostic_data.as_deref().map(crate::logging::redact_text),
                 "Monero RPC returned a JSON-RPC error"
             );
-            if let Some(data) = diagnostic_data {
-                bail!(
-                    "{method} JSON-RPC error {}: {}; data: {data}",
-                    error.code,
-                    error.message
-                );
+            return Err(RpcMethodError {
+                method: method.to_owned(),
+                code: error.code,
+                message: error.message,
+                details: diagnostic_data.map_or_else(String::new, |data| format!("; data: {data}")),
             }
-            bail!("{method} JSON-RPC error {}: {}", error.code, error.message);
+            .into());
         }
         envelope
             .result
@@ -287,6 +286,15 @@ struct JsonRpcError {
     message: String,
     #[serde(default)]
     data: Option<Value>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{method} JSON-RPC error {code}: {message}{details}")]
+struct RpcMethodError {
+    method: String,
+    code: i64,
+    message: String,
+    details: String,
 }
 
 impl MoneroDaemon {
@@ -746,19 +754,8 @@ impl MoneroWallet {
         let endpoint = daemon.pin()?;
         let url = endpoint.url();
         let fingerprints = self.daemon_fingerprints(url).await?;
-        let _: Value = self
-            .http
-            .json_rpc(
-                "set_daemon",
-                json!({
-                    "address": url.as_str(),
-                    "trusted": true,
-                    "ssl_support": if url.scheme() == "https" { "enabled" } else { "disabled" },
-                    "ssl_allow_any_cert": false,
-                    "ssl_ca_file": "",
-                    "ssl_allowed_fingerprints": fingerprints,
-                }),
-            )
+        let params = endpoint.wallet_daemon_params(fingerprints).await?;
+        self.apply_daemon_params(params)
             .await
             .context("selecting the wallet's Monero daemon")?;
         tracing::info!(
@@ -769,6 +766,35 @@ impl MoneroWallet {
             "wallet accepted the selected Monero recovery endpoint"
         );
         Ok(endpoint)
+    }
+
+    async fn apply_daemon_params(&self, mut params: Value) -> Result<()> {
+        let Err(error) = self
+            .http
+            .json_rpc::<Value>("set_daemon", params.clone())
+            .await
+        else {
+            return Ok(());
+        };
+        // v0.18.5.4 returns an empty code-zero JSON-RPC error when loading a
+        // client key throws, e.g. if wallet RPC runs in a separate filesystem.
+        // Retry only that wallet reply, using the same address and server pin.
+        let wallet_setup_error = error
+            .downcast_ref::<RpcMethodError>()
+            .is_some_and(|reply| reply.code == 0 && reply.message.is_empty());
+        if !wallet_setup_error || params.get("ssl_private_key_path").is_none() {
+            return Err(error);
+        }
+        let fields = params
+            .as_object_mut()
+            .expect("set_daemon parameters are an object");
+        fields.remove("ssl_private_key_path");
+        fields.remove("ssl_certificate_path");
+        tracing::warn!(
+            "wallet rejected the local TLS identity; retrying with wallet-generated client credentials"
+        );
+        self.http.json_rpc::<Value>("set_daemon", params).await?;
+        Ok(())
     }
 
     pub async fn validate_address(&self, address: &str) -> Result<WalletAddressValidation> {
@@ -1518,6 +1544,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wallet_tls_unreadable_identity_retries_only_the_client_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wallet_url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let expected = json!({
+            "address": "https://daemon.example/",
+            "trusted": true,
+            "ssl_support": "enabled",
+            "ssl_allow_any_cert": false,
+            "ssl_ca_file": "",
+            "ssl_allowed_fingerprints": ["aa".repeat(32)],
+        });
+        let mut with_identity = expected.clone();
+        with_identity["ssl_private_key_path"] = "/test/client.key".into();
+        with_identity["ssl_certificate_path"] = "/test/client.crt".into();
+        let request = with_identity.clone();
+        let server = thread::spawn(move || {
+            for (params, retry) in [(with_identity, false), (expected, true)] {
+                serve_request(&listener, "200 OK", |request| {
+                    let body: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(body["method"], "set_daemon");
+                    assert_eq!(body["params"], params);
+                    if retry {
+                        json!({"jsonrpc": "2.0", "id": body["id"], "result": {}}).to_string()
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": 0, "message": ""}}).to_string()
+                    }
+                });
+            }
+        });
+        MoneroWallet::new(wallet_url, None)
+            .unwrap()
+            .apply_daemon_params(request)
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wallet_tls_other_wallet_errors_propagate_without_retry() {
+        let (url, server) = serve_once(|request| {
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -13, "message": "no wallet file"}}).to_string()
+        });
+        let error = MoneroWallet::new(url, None).unwrap()
+            .apply_daemon_params(json!({"ssl_private_key_path": "/test/client.key", "ssl_certificate_path": "/test/client.crt"}))
+            .await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("JSON-RPC error -13: no wallet file")
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn json_rpc_uses_prefixed_path_and_validates_envelope() {
         let (url, server) = serve_once(|request| {
             assert!(request.starts_with("POST /proxy/json_rpc HTTP/1.1\r\n"));
@@ -2207,50 +2292,51 @@ mod tests {
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
-            let header_end = loop {
-                let read = stream.read(&mut buffer).unwrap();
-                assert_ne!(read, 0, "client closed before sending headers");
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    break position + 4;
-                }
-            };
-            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
-            let content_length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(str::trim)
-                        .map(str::parse)
-                })
-                .unwrap()
-                .unwrap();
-            while request.len() < header_end + content_length {
-                let read = stream.read(&mut buffer).unwrap();
-                assert_ne!(read, 0, "client closed before sending its body");
-                request.extend_from_slice(&buffer[..read]);
-            }
-            request.truncate(header_end + content_length);
-            let request = String::from_utf8(request).unwrap();
-            let body = handler(&request);
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-            stream.flush().unwrap();
-        });
+        let server = thread::spawn(move || serve_request(&listener, status, handler));
         (format!("http://{address}/proxy").parse().unwrap(), server)
+    }
+
+    fn serve_request(listener: &TcpListener, status: &str, handler: impl FnOnce(&str) -> String) {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "client closed before sending headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(str::trim)
+                    .map(str::parse)
+            })
+            .unwrap()
+            .unwrap();
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert_ne!(read, 0, "client closed before sending its body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        request.truncate(header_end + content_length);
+        let request = String::from_utf8(request).unwrap();
+        let body = handler(&request);
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        stream.flush().unwrap();
     }
 }

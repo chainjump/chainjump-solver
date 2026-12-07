@@ -94,6 +94,11 @@ the solver. Each selection obtains a fresh fingerprint, including after certific
 Certificate verification remains enabled. Passing a root CA bundle directly to `set_daemon`
 selects Monero's non-chain verification mode and can reject otherwise valid HTTPS providers.
 
+On startup the solver generates an RSA-4096 client key and certificate for each qualified HTTPS
+daemon. It stores the pairs in an owner-only directory beside the state file (for example,
+`solver.json.wallet-tls/`) and reuses them across wallet and solver restarts. If the wallet
+cannot read the files, it can still generate its own client credentials with the same server pin.
+
 Startup runs full automatic qualification once on all configured providers.
 Fresh-bid preflight reads the recorded qualification results and performs its existing fresh
 synchronization and height checks. Bid, payment and recovery paths never launch full suitability

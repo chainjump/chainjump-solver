@@ -267,7 +267,7 @@ pub struct ConfirmedReceipt {
     pub succeeded: bool,
 }
 
-/// A mined treasury transaction and the signer's nonce at the checked head.
+/// A mined ETH transfer and the signer's nonce at the checked head.
 #[derive(Debug)]
 pub struct ConfirmedWithdrawal {
     pub receipt: ConfirmedReceipt,
@@ -1674,7 +1674,6 @@ impl ChainjumpContract {
         &self,
         hash: B256,
         signer: Address,
-        recipient: Address,
     ) -> Result<ConfirmedWithdrawal> {
         self.execute_read("record ETH withdrawal", |operation| async move {
             let receipt: Option<RpcReceipt> = operation
@@ -1699,11 +1698,14 @@ impl ChainjumpContract {
                     "withdrawal transaction differs from its canonical receipt",
                 ));
             }
-            if tx.from != signer || tx.to != Some(recipient) {
+            if tx.from != signer {
                 return Err(integrity_failure(
-                    "withdrawal sender or configured treasury address mismatch",
+                    "withdrawal sender differs from solver signer",
                 ));
             }
+            let recipient = tx
+                .to
+                .ok_or_else(|| integrity_failure("withdrawal transaction has no recipient"))?;
             let value = parse_quantity_u256(&tx.value)?;
             if value.is_zero()
                 || tx.input != "0x"
@@ -3570,18 +3572,17 @@ pub(crate) mod tests {
         let hash = B256::repeat_byte(0x11);
         let block = B256::repeat_byte(0x22);
         let signer = Address::repeat_byte(0x33);
-        let treasury = Address::repeat_byte(0x44);
+        let recipient = Address::repeat_byte(0x44);
         let transfer = json!({
             "hash": hash, "blockHash": block, "blockNumber": "0xa", "nonce": "0x7",
-            "from": signer, "to": treasury, "value": "0x2a", "input": "0x", "type": "0x2"
+            "from": signer, "to": recipient, "value": "0x2a", "input": "0x", "type": "0x2"
         });
         for change in [
             None,
             Some(("hash", json!(block))),
             Some(("blockHash", json!(hash))),
             Some(("blockNumber", json!("0xb"))),
-            Some(("from", json!(treasury))),
-            Some(("to", json!(signer))),
+            Some(("from", json!(recipient))),
             Some(("to", Value::Null)),
             Some(("value", json!("0x0"))),
             Some(("input", json!("0x12"))),
@@ -3617,13 +3618,14 @@ pub(crate) mod tests {
             }
             let (url, server) = serve_rpc(calls);
             let result = test_contract(url, 2)
-                .confirmed_withdrawal(hash, signer, treasury)
+                .confirmed_withdrawal(hash, signer)
                 .await;
             if let Some((field, _)) = change {
                 assert!(result.is_err(), "accepted invalid withdrawal field {field}");
             } else {
                 let withdrawal = result.unwrap();
                 assert_eq!((withdrawal.nonce, withdrawal.next_nonce), (7, 8));
+                assert_eq!(withdrawal.recipient, recipient);
                 assert_eq!(withdrawal.value, U256::from(42));
                 assert!(withdrawal.receipt.succeeded);
             }

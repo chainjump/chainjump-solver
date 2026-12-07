@@ -93,10 +93,10 @@ configuration. The paths below match the fresh deployment guide.
    The pinned November rehearsal build predates this command. For that installation,
    update the solver checkout to a revision with the command and rebuild with
    `cargo build --release --locked -p chainjump-solver-sp1 --bins` before sending ETH.
-2. Set `withdrawal_address` under `[ethereum]` in `config/solver.toml` to an
-   Ethereum mainnet treasury address you control. Verify the address in your
-   receiving wallet and run `./target/release/chainjump-solver --config config/solver.toml check-config`.
-3. Use your Ethereum wallet tool to send **one plain native ETH transfer** from
+   If your existing config contains `withdrawal_address` under `[ethereum]`,
+   remove that line when upgrading.
+2. Verify the Ethereum mainnet address in your receiving wallet.
+   Use your Ethereum wallet tool to send **one plain native ETH transfer** from
    the solver signer to that address through your approved mainnet submission
    endpoint. Use a standard ETH transfer (legacy, access-list or EIP-1559)
    with a positive amount and empty data.
@@ -104,22 +104,22 @@ configuration. The paths below match the fresh deployment guide.
    The wallet's transaction nonce should match the saved next nonce. A fresh
    checkpoint shows `null` and uses the signer's confirmed account nonce as its
    starting point. Save the transaction hash.
-4. Once the transfer reaches `ethereum.confirmations`, set `TX_HASH` to its full
+3. Once the transfer reaches `ethereum.confirmations`, set `TX_HASH` to its full
    `0x`-prefixed hash and run the reconciliation command.
 
    ```sh
    ./target/release/chainjump-solver --config config/solver.toml record-withdrawal "$TX_HASH"
    ```
 
-   The command checks the canonical receipt, sender, treasury, value, data, and
-   nonce. It updates the saved next nonce only when this transaction accounts for
-   exactly one outgoing transfer. Repeating the hash before the signer's next
+   The command checks the canonical receipt, sender, value, data, and nonce.
+   It prints the recipient from the confirmed transaction and updates the saved
+   nonce for exactly one outgoing transfer. Repeating the hash before the next
    spend leaves the checkpoint untouched. For a missing or shallow receipt, wait
-   and retry that hash. For a nonce or address mismatch, keep the service stopped
-   and check the transaction and configuration. A confirmed reverted transfer
+   and retry that hash. For a nonce or sender mismatch, keep the service stopped
+   and check the transaction and signer. A confirmed reverted transfer
    also consumes its nonce. In that case the command reconciles the checkpoint
    and reports an error explaining that no ETH moved.
-5. After reconciling the nonce, restart the service with its existing checkpoint.
+4. After reconciling the nonce, restart the service with its existing checkpoint.
 
    ```sh
    sudo systemctl start chainjump-solver.service

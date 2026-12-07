@@ -48,7 +48,7 @@ enum Command {
     InitState,
     /// Print non-secret durable state for one swap.
     Status { swap_id: String },
-    /// Record a confirmed manual ETH transfer to the configured treasury with the solver stopped.
+    /// Record a confirmed manual ETH transfer from the signer with the solver stopped.
     RecordWithdrawal { tx_hash: String },
     /// Acknowledge an investigated persistent bidding halt with the runner stopped.
     ResumeBidding {
@@ -173,7 +173,7 @@ async fn main() -> Result<()> {
                     "withdrawal reverted on-chain. No ETH was transferred. Its nonce has been reconciled"
                 );
                 println!(
-                    "Recorded withdrawal of {} wei to {:#x}.",
+                    "Recorded transfer of {} wei to {:#x}.",
                     withdrawal.value, withdrawal.recipient
                 );
             }

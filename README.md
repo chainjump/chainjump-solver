@@ -103,9 +103,9 @@ the same identities, contract and state while any obligation remains active.
 
 Only one solver process owns the state. Stop the runner before any other solver
 command, including status and recovery commands. Prefer journald for inspection
-while running. The supported external Ethereum spend is a manual transfer to the
-configured treasury while the solver is stopped and drained. Run
-`record-withdrawal <tx-hash>` before restarting. The solver retains exclusive
+while running. To withdraw ETH, let active work finish and stop the solver. Send one
+transfer to an address you control and run `record-withdrawal <tx-hash>` before
+restarting. The solver retains exclusive
 use of the Monero wallet for outgoing payments and of the requester for proof submissions.
 
 The runner persists signed transactions, exact payment metadata and proof requests

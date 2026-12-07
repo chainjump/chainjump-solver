@@ -153,10 +153,6 @@ contract_code_keccak = "0x111111111111111111111111111111111111111111111111111111
 # example, mode 0600 on Unix). Manual ETH withdrawals follow docs/OPERATIONS.md.
 signer_key_file = "state/ethereum.key"
 
-# Optional fixed Ethereum mainnet address you control. Set this before sending
-# a manual ETH withdrawal and recording it with the stopped solver.
-# withdrawal_address = "0xYOUR_TREASURY_ADDRESS"
-
 # Canonical depth required for solver-sent bid/settlement receipts and for
 # post-auction, deadline, and terminal-event anchors. It does not delay
 # IntentCreated discovery: intents are scanned through a selected provider's

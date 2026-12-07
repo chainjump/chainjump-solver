@@ -3293,20 +3293,15 @@ fn payment_rebroadcast_due(relay_tip: u64, current_tip: u64) -> Result<bool> {
             .context("Monero rebroadcast height overflow")?)
 }
 
-/// Reconcile a supervised treasury transfer. Only the Ethereum read client is needed.
+/// Reconcile a confirmed manual ETH transfer using the Ethereum read client.
 pub async fn record_withdrawal(config: &Config, hash: [u8; 32]) -> Result<ConfirmedWithdrawal> {
-    let recipient = config.ethereum.withdrawal_address.context(
-        "set ethereum.withdrawal_address to your treasury address before recording a withdrawal",
-    )?;
     let signer = config.ethereum.signer_address()?;
     let state = StateStore::open_for_withdrawal(
         &config.storage.state_file,
         &config.state_domain_for_signer(signer),
     )?;
     let ethereum = ChainjumpContract::connect(&config.ethereum, false).await?;
-    let withdrawal = ethereum
-        .confirmed_withdrawal(hash.into(), signer, recipient)
-        .await?;
+    let withdrawal = ethereum.confirmed_withdrawal(hash.into(), signer).await?;
     state
         .session()?
         .record_withdrawal_nonce(withdrawal.nonce, withdrawal.next_nonce)?;

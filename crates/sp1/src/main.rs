@@ -12,7 +12,8 @@ use chainjump_solver::{
     state::StateStore,
     workflow::{
         build_witness, check_preflight, confirm_award, confirm_payment, parse_bytes32, place_bid,
-        prepare_payment, recover_terminal_payment, relay_payment, resume_bidding, settle, status,
+        prepare_payment, record_withdrawal, recover_terminal_payment, relay_payment,
+        resume_bidding, settle, status,
     },
 };
 use chainjump_solver_sp1::{Sp1ProofService, prover::ensure_release_circuit_mode};
@@ -47,6 +48,8 @@ enum Command {
     InitState,
     /// Print non-secret durable state for one swap.
     Status { swap_id: String },
+    /// Record a confirmed manual ETH transfer to the configured treasury with the solver stopped.
+    RecordWithdrawal { tx_hash: String },
     /// Acknowledge an investigated persistent bidding halt with the runner stopped.
     ResumeBidding {
         #[arg(
@@ -154,6 +157,24 @@ async fn main() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&status(&state, swap_id)?)?
+                );
+            }
+            Command::RecordWithdrawal { tx_hash } => {
+                let hash = parse_bytes32(&tx_hash, "withdrawal transaction hash")?;
+                let withdrawal = record_withdrawal(&config, hash).await?;
+                println!(
+                    "Transaction {:#x} confirmed in block {}. Next solver nonce is {}.",
+                    withdrawal.receipt.transaction_hash,
+                    withdrawal.receipt.block_number,
+                    withdrawal.next_nonce
+                );
+                anyhow::ensure!(
+                    withdrawal.receipt.succeeded,
+                    "withdrawal reverted on-chain. No ETH was transferred. Its nonce has been reconciled"
+                );
+                println!(
+                    "Recorded withdrawal of {} wei to {:#x}.",
+                    withdrawal.value, withdrawal.recipient
                 );
             }
             Command::ResumeBidding {
@@ -318,6 +339,7 @@ impl Command {
             Self::CheckConfig => "check-config",
             Self::InitState => "init-state",
             Self::Status { .. } => "status",
+            Self::RecordWithdrawal { .. } => "record-withdrawal",
             Self::ResumeBidding { .. } => "resume-bidding",
             Self::RecoverTerminalPayment { .. } => "recover-terminal-payment",
             Self::Preflight { .. } => "preflight",

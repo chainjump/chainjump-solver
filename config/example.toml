@@ -150,8 +150,12 @@ contract_code_keccak = "0x111111111111111111111111111111111111111111111111111111
 # as exactly 64 hexadecimal digits, optionally prefixed by 0x, on one line. It
 # is raw key text, not JSON, a mnemonic, or KEY=value syntax. Secret paths may
 # not be symlinks; files must be regular and inaccessible to group/others (for
-# example, mode 0600 on Unix). Do not use this signer outside the solver.
+# example, mode 0600 on Unix). Manual ETH withdrawals follow docs/OPERATIONS.md.
 signer_key_file = "state/ethereum.key"
+
+# Optional fixed Ethereum mainnet address you control. Set this before sending
+# a manual ETH withdrawal and recording it with the stopped solver.
+# withdrawal_address = "0xYOUR_TREASURY_ADDRESS"
 
 # Canonical depth required for solver-sent bid/settlement receipts and for
 # post-auction, deadline, and terminal-event anchors. It does not delay

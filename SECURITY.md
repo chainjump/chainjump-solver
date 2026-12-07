@@ -103,10 +103,11 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   from the public mempool and from any unprotected delivery path until inclusion. One public
   endpoint would invalidate this protection. The EOA may be used to deploy the contract only before
   the deployment is canonically confirmed, all of its pending transactions are clear, and the
-  solver signs its first durable EVM transaction. That first signature is the nonce-domain handoff:
-  the EOA must not send an external transaction afterward, even while the solver is stopped, until
-  this state domain is permanently drained and retired. External nonce use is unsupported; inbound
-  funding does not consume the EOA nonce.
+  solver signs its first durable EVM transaction. After this handoff, the one supported
+  external spend is a manual ETH transfer to the configured treasury with a
+  stopped solver and a drained checkpoint. Before restart, `record-withdrawal` verifies the
+  exact canonical transaction and the signer's next nonce. Inbound funding does not consume
+  the EOA nonce. [Operator procedure](docs/OPERATIONS.md#withdraw-earned-eth)
 - Before an EVM bid, `do_not_relay = true` returns the payment, transaction keys, relay metadata,
   and selected key images. The solver validates and journals the complete transaction plus a
   logical reservation before setting wallet freezes. An interrupted uncommitted reservation is

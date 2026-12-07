@@ -1694,6 +1694,9 @@ pub struct StateStore {
     domain: StateDomain,
     state: Arc<Mutex<SolverState>>,
     durability_poisoned: Arc<AtomicBool>,
+    // The directory inode survives atomic checkpoint replacement. A withdrawal
+    // requires exclusive access; regular users retain their shared lock.
+    _directory_lock: Arc<File>,
 }
 
 /// A short, synchronous state access guard.
@@ -1759,6 +1762,22 @@ impl StateStore {
 
     /// Load the existing state snapshot owned by this process.
     pub fn open(path: &Path, domain: &StateDomain) -> Result<Self> {
+        Self::open_with_lock(path, domain, false)
+    }
+
+    pub(crate) fn open_for_withdrawal(path: &Path, domain: &StateDomain) -> Result<Self> {
+        let store = Self::open_with_lock(path, domain, true)?;
+        {
+            let state = store.lock()?;
+            ensure!(
+                state.swaps.is_empty() && state.output_rebalance.is_none(),
+                "withdrawal requires a drained checkpoint: finish all swaps and any Monero output split"
+            );
+        }
+        Ok(store)
+    }
+
+    fn open_with_lock(path: &Path, domain: &StateDomain, exclusive: bool) -> Result<Self> {
         let started = Instant::now();
         // A lost checkpoint must never become an empty wallet reservation set.
         fs::symlink_metadata(path).with_context(|| {
@@ -1771,6 +1790,15 @@ impl StateStore {
         prepare_state_directory_with(parent, &OperatingSystemStatePersistence)?;
         ensure_not_symlink(path)?;
         let directory = open_state_directory(parent)?;
+        if exclusive {
+            directory.try_lock().context(
+                "stop the solver and other state commands before recording a withdrawal",
+            )?;
+        } else {
+            directory
+                .try_lock_shared()
+                .context("cannot open solver state during withdrawal maintenance")?;
+        }
         sync_state_directory_with_retry(&OperatingSystemStatePersistence, &directory, parent)
             .with_context(|| {
                 format!(
@@ -1818,6 +1846,7 @@ impl StateStore {
             domain: domain.clone(),
             state: Arc::new(Mutex::new(state)),
             durability_poisoned: Arc::new(AtomicBool::new(false)),
+            _directory_lock: Arc::new(directory),
         })
     }
 
@@ -1849,6 +1878,30 @@ impl StateStore {
 }
 
 impl StateSession<'_> {
+    /// Account for exactly one externally consumed nonce on the exclusively
+    /// opened, drained checkpoint. A repeat at the same nonce is read-only.
+    pub(crate) fn record_withdrawal_nonce(
+        &mut self,
+        nonce: u64,
+        confirmed_next: u64,
+    ) -> Result<()> {
+        ensure!(
+            nonce.checked_add(1) == Some(confirmed_next),
+            "withdrawal nonce {nonce} does not immediately precede the confirmed account nonce {confirmed_next}"
+        );
+        if let Some(saved) = self.state.next_evm_nonce {
+            if saved == confirmed_next {
+                return Ok(());
+            }
+            ensure!(
+                saved == nonce,
+                "withdrawal nonce {nonce} differs from checkpoint nonce {saved}"
+            );
+        }
+        self.state.next_evm_nonce = Some(confirmed_next);
+        self.save()
+    }
+
     /// Validate, fsync, and atomically replace the durable snapshot. If the
     /// replacement succeeds but directory synchronization cannot, retain the
     /// new snapshot and poison the repository rather than rolling back.
@@ -2621,6 +2674,60 @@ mod tests {
 
     fn read_state(path: &Path) -> SolverState {
         super::decode_state(&fs::read(path).unwrap(), path).unwrap()
+    }
+
+    #[test]
+    fn withdrawal_preserves_state_and_advances_exactly_one_nonce_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        let normal = super::StateStore::initialize(&path, &domain()).unwrap();
+        normal.persist_monero_rpc_failure(100).unwrap();
+        {
+            let mut session = normal.session().unwrap();
+            session.state.next_evm_nonce = Some(7);
+            session.save().unwrap();
+        }
+        assert!(super::StateStore::open_for_withdrawal(&path, &domain()).is_err());
+        drop(normal);
+        let before = fs::read(&path).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        expected["next_evm_nonce"] = 8.into();
+        let maintenance = super::StateStore::open_for_withdrawal(&path, &domain()).unwrap();
+        assert!(super::StateStore::open(&path, &domain()).is_err());
+        let mut session = maintenance.session().unwrap();
+        for (nonce, next) in [(7, 9), (8, 9), (4, 5), (u64::MAX, 0)] {
+            assert!(session.record_withdrawal_nonce(nonce, next).is_err());
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        session.record_withdrawal_nonce(7, 8).unwrap();
+        let recorded = fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&recorded).unwrap(),
+            expected
+        );
+        drop(session);
+        drop(maintenance);
+        let retry = super::StateStore::open_for_withdrawal(&path, &domain()).unwrap();
+        retry
+            .session()
+            .unwrap()
+            .record_withdrawal_nonce(7, 8)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), recorded);
+    }
+
+    #[test]
+    fn withdrawal_requires_finished_swaps_and_output_maintenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("solver.json");
+        drop(repository_with_bid(&path));
+        assert!(super::StateStore::open_for_withdrawal(&path, &domain()).is_err());
+        let split_path = directory.path().join("split.json");
+        let mut split = StateStore::open(&split_path, &domain()).unwrap();
+        split.state.output_rebalance = Some(output_rebalance(crate::OUTPUT_REBALANCE_FANOUT));
+        split.save().unwrap();
+        drop(split);
+        assert!(super::StateStore::open_for_withdrawal(&split_path, &domain()).is_err());
     }
 
     fn repository_with_bid(path: &Path) -> super::StateStore {

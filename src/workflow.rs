@@ -19,8 +19,8 @@ use crate::{
     clients::ProcessClients,
     config::format_xmr,
     ethereum::{
-        ChainjumpContract, ConfirmedReceipt, LiveSwap, LiveSwapSnapshot, SignedTransaction,
-        ensure_bid_signing_window,
+        ChainjumpContract, ConfirmedReceipt, ConfirmedWithdrawal, LiveSwap, LiveSwapSnapshot,
+        SignedTransaction, ensure_bid_signing_window,
     },
     monero::{
         WitnessBuilder, create_payment_out_proof, payment_proof_message, transaction_blob_fee,
@@ -3291,6 +3291,26 @@ fn payment_rebroadcast_due(relay_tip: u64, current_tip: u64) -> Result<bool> {
         >= relay_tip
             .checked_add(crate::PAYMENT_REBROADCAST_DELAY_BLOCKS)
             .context("Monero rebroadcast height overflow")?)
+}
+
+/// Reconcile a supervised treasury transfer. Only the Ethereum read client is needed.
+pub async fn record_withdrawal(config: &Config, hash: [u8; 32]) -> Result<ConfirmedWithdrawal> {
+    let recipient = config.ethereum.withdrawal_address.context(
+        "set ethereum.withdrawal_address to your treasury address before recording a withdrawal",
+    )?;
+    let signer = config.ethereum.signer_address()?;
+    let state = StateStore::open_for_withdrawal(
+        &config.storage.state_file,
+        &config.state_domain_for_signer(signer),
+    )?;
+    let ethereum = ChainjumpContract::connect(&config.ethereum, false).await?;
+    let withdrawal = ethereum
+        .confirmed_withdrawal(hash.into(), signer, recipient)
+        .await?;
+    state
+        .session()?
+        .record_withdrawal_nonce(withdrawal.nonce, withdrawal.next_nonce)?;
+    Ok(withdrawal)
 }
 
 pub fn parse_bytes32(value: &str, description: &str) -> Result<[u8; 32]> {

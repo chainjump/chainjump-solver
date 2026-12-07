@@ -18,6 +18,7 @@ results and remaining launch work.
 | Build the verified solver and set up wallet RPC and systemd on a fresh host | [Fresh deployment](docs/FRESH_DEPLOYMENT.md) |
 | Configure the solver | [Annotated example](config/example.toml) and [configuration reference](https://docs.chainjump.org/solvers/setup/configuration/) |
 | Operate and recover swaps | [Operations runbook](docs/OPERATIONS.md) |
+| Withdraw earned ETH or top up the solver's XMR | [Wallet funding and withdrawals](docs/OPERATIONS.md#wallet-funding-and-withdrawals) |
 | Investigate and acknowledge a bidding halt | [Bidding halts](docs/BIDDING_HALTS.md) |
 | Review signing, custody and dependency findings | [Security model](SECURITY.md) |
 | Run development and release checks | [Validation](docs/VALIDATION.md) |
@@ -102,8 +103,10 @@ the same identities, contract and state while any obligation remains active.
 
 Only one solver process owns the state. Stop the runner before any other solver
 command, including status and recovery commands. Prefer journald for inspection
-while running. Do not spend from the solver's Ethereum or requester identity, or
-mutate its Monero wallet, from another process after handoff.
+while running. The supported external Ethereum spend is a manual transfer to the
+configured treasury while the solver is stopped and drained. Run
+`record-withdrawal <tx-hash>` before restarting. The solver retains exclusive
+use of the Monero wallet for outgoing payments and of the requester for proof submissions.
 
 The runner persists signed transactions, exact payment metadata and proof requests
 before external submission. Recovery reuses those records; it does not create

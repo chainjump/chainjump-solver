@@ -69,6 +69,88 @@ from the [fresh deployment guide](FRESH_DEPLOYMENT.md).
    `preflight` command separately only with the runner stopped. It makes no transactions but can
    persist a detected primary-Monero failure in the existing state file.
 
+## Wallet funding and withdrawals
+
+### Withdraw earned ETH
+
+Settlement pays the solver's Ethereum signer directly. On the solver host, run
+these steps from the service's working directory with its usual user and
+configuration. The paths below match the fresh deployment guide.
+
+1. Let outstanding swaps, recovery and any Monero output split finish. Stop the
+   solver and check its saved state again before spending. Use the actual
+   `storage.state_file` for your installation.
+
+   ```sh
+   sudo systemctl stop chainjump-solver.service
+   jq -e '(.swaps == {}) and has("output_rebalance") and (.output_rebalance == null)' state/solver-state.json
+   jq '.next_evm_nonce' state/solver-state.json
+   ```
+
+   The first check must print `true`. If work remains, restart the service to
+   finish it and repeat this step. Keep the runner stopped through reconciliation.
+   Check that `./target/release/chainjump-solver --help` lists `record-withdrawal`.
+   The pinned November rehearsal build predates this command. For that installation,
+   update the solver checkout to a revision with the command and rebuild with
+   `cargo build --release --locked -p chainjump-solver-sp1 --bins` before sending ETH.
+2. Set `withdrawal_address` under `[ethereum]` in `config/solver.toml` to an
+   Ethereum mainnet treasury address you control. Verify the address in your
+   receiving wallet and run `./target/release/chainjump-solver --config config/solver.toml check-config`.
+3. Use your Ethereum wallet tool to send **one plain native ETH transfer** from
+   the solver signer to that address through your approved mainnet submission
+   endpoint. Use a standard ETH transfer (legacy, access-list or EIP-1559)
+   with a positive amount and empty data.
+   Leave enough ETH for bid bonds, bid and settlement gas, and the withdrawal fee.
+   The wallet's transaction nonce should match the saved next nonce. A fresh
+   checkpoint shows `null` and uses the signer's confirmed account nonce as its
+   starting point. Save the transaction hash.
+4. Once the transfer reaches `ethereum.confirmations`, set `TX_HASH` to its full
+   `0x`-prefixed hash and run the reconciliation command.
+
+   ```sh
+   ./target/release/chainjump-solver --config config/solver.toml record-withdrawal "$TX_HASH"
+   ```
+
+   The command checks the canonical receipt, sender, treasury, value, data, and
+   nonce. It updates the saved next nonce only when this transaction accounts for
+   exactly one outgoing transfer. Repeating the hash before the signer's next
+   spend leaves the checkpoint untouched. For a missing or shallow receipt, wait
+   and retry that hash. For a nonce or address mismatch, keep the service stopped
+   and check the transaction and configuration. A confirmed reverted transfer
+   also consumes its nonce. In that case the command reconciles the checkpoint
+   and reports an error explaining that no ETH moved.
+5. After reconciling the nonce, restart the service with its existing checkpoint.
+
+   ```sh
+   sudo systemctl start chainjump-solver.service
+   ```
+
+### Top up XMR
+
+You can deposit native XMR while the solver runs. On the solver host, query its
+authenticated wallet RPC for account zero's primary address and verify it against
+the address recorded at setup. These examples use the deployment guide's URL and
+username. Each command prompts for the RPC password.
+
+```sh
+curl --fail --silent --show-error --digest --user chainjump -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":"0","method":"get_address","params":{"account_index":0,"address_index":[0]}}' \
+  http://127.0.0.1:18083/json_rpc | jq -er '.result.address // empty'
+```
+
+Send XMR from your wallet or exchange to that address. Check the credited and
+unlocked balances with `get_balance`. The amounts are in atomic units (1 XMR = 10¹² atomic units).
+
+```sh
+curl --fail --silent --show-error --digest --user chainjump -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":"0","method":"get_balance","params":{"account_index":0}}' \
+  http://127.0.0.1:18083/json_rpc | jq -e '.result // empty | {balance, unlocked_balance, blocks_to_unlock}'
+```
+
+Ordinary incoming outputs become spendable after ten confirmations, about twenty
+minutes at the target interval. Allow for the bid amount and `monero.fee_reserve_xmr`.
+The runner manages subsequent output splitting.
+
 ## Required Monero RPC behavior: PoW hashes
 
 The primary at `monero.daemon_url` and every `monero.rebroadcast_daemon_urls` endpoint must
@@ -756,9 +838,10 @@ The Ethereum signer is a dedicated nonce domain. State validates every raw envel
 signer, chain, contract, calldata, hash, and contiguous nonce sequence. The first transaction in a
 new state domain uses the confirmed account nonce at the exact block used for call simulation.
 After that, the durable local high-water mark assigns each nonce; provider mempools may legitimately
-differ and are not polled for agreement. Never send from this EOA outside the solver. If that
-assumption is violated, stop the solver and investigate; it will not skip or repair the sequence
-automatically.
+differ and are not polled for agreement. For a manual treasury transfer, follow
+[the stopped-solver withdrawal procedure](#withdraw-earned-eth). It verifies one
+confirmed transaction before advancing the checkpoint. Investigate any other
+external use with the runner stopped.
 
 ### Required RPC behavior: revert inclusion
 

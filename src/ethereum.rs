@@ -267,6 +267,16 @@ pub struct ConfirmedReceipt {
     pub succeeded: bool,
 }
 
+/// A mined treasury transaction and the signer's nonce at the checked head.
+#[derive(Debug)]
+pub struct ConfirmedWithdrawal {
+    pub receipt: ConfirmedReceipt,
+    pub recipient: Address,
+    pub value: U256,
+    pub nonce: u64,
+    pub next_nonce: u64,
+}
+
 /// One canonical intent-discovery event. Its principal and auction end allow
 /// ranking and expiry filtering without another RPC; live candidates still
 /// require creation-block checks and full intent revalidation through `getSwap`.
@@ -1658,6 +1668,65 @@ impl ChainjumpContract {
         Ok(balance)
     }
 
+    /// Read the mined transfer, canonical receipt, and account nonce together.
+    /// A later outgoing transaction must never be silently swept into this handoff.
+    pub(crate) async fn confirmed_withdrawal(
+        &self,
+        hash: B256,
+        signer: Address,
+        recipient: Address,
+    ) -> Result<ConfirmedWithdrawal> {
+        self.execute_read("record ETH withdrawal", |operation| async move {
+            let receipt: Option<RpcReceipt> = operation
+                .rpc
+                .request("eth_getTransactionReceipt", json!([hash]))
+                .await?;
+            let receipt = receipt
+                .context("withdrawal receipt unavailable; retry the hash after confirmation")?;
+            let receipt = operation
+                .validate_canonical_receipt(hash, receipt, self.confirmations)
+                .await?;
+            let tx: Option<RpcWithdrawal> = operation
+                .rpc
+                .request("eth_getTransactionByHash", json!([hash]))
+                .await?;
+            let tx = tx.context("confirmed withdrawal transaction unavailable")?;
+            if tx.hash != hash
+                || tx.block_hash != receipt.block_hash
+                || parse_quantity_u64(&tx.block_number)? != receipt.block_number
+            {
+                return Err(integrity_failure(
+                    "withdrawal transaction differs from its canonical receipt",
+                ));
+            }
+            if tx.from != signer || tx.to != Some(recipient) {
+                return Err(integrity_failure(
+                    "withdrawal sender or configured treasury address mismatch",
+                ));
+            }
+            let value = parse_quantity_u256(&tx.value)?;
+            if value.is_zero()
+                || tx.input != "0x"
+                || !matches!(
+                    tx.transaction_type.as_deref(),
+                    None | Some("0x0" | "0x1" | "0x2")
+                )
+            {
+                return Err(integrity_failure(
+                    "expected a plain, positive native ETH transfer",
+                ));
+            }
+            Ok(ConfirmedWithdrawal {
+                receipt,
+                recipient,
+                value,
+                nonce: parse_quantity_u64(&tx.nonce)?,
+                next_nonce: operation.account_nonce(signer).await?,
+            })
+        })
+        .await
+    }
+
     pub async fn account_code(&self, address: Address) -> Result<Vec<u8>> {
         let value: String = self
             .execute_read("account code", move |operation| async move {
@@ -1905,20 +1974,7 @@ impl ChainjumpContract {
                                 error.context("pre-broadcast eth_call simulation failed")
                             })?;
                         let provider_nonce = if local_next_nonce.is_none() {
-                            let nonce: String = operation
-                                .rpc
-                                .request(
-                                    "eth_getTransactionCount",
-                                    json!([
-                                        format!("{signer_address:#x}"),
-                                        operation.block_parameter()
-                                    ]),
-                                )
-                                .await?;
-                            Some(
-                                parse_quantity_u64(&nonce)
-                                    .context("parsing confirmed Ethereum signer nonce")?,
-                            )
+                            Some(operation.account_nonce(signer_address).await?)
                         } else {
                             None
                         };
@@ -2299,6 +2355,17 @@ impl ChainjumpContract {
 impl EthereumReadOperation {
     fn block_parameter(&self) -> Value {
         canonical_block(self.clock.hash)
+    }
+
+    async fn account_nonce(&self, address: Address) -> Result<u64> {
+        let nonce: String = self
+            .rpc
+            .request(
+                "eth_getTransactionCount",
+                json!([address, self.block_parameter()]),
+            )
+            .await?;
+        parse_quantity_u64(&nonce).context("parsing confirmed Ethereum signer nonce")
     }
 
     async fn block_clock(&self, number: u64) -> Result<ChainClock> {
@@ -2752,6 +2819,21 @@ struct RpcReceipt {
 #[derive(Deserialize)]
 struct RpcKnownTransaction {
     hash: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcWithdrawal {
+    hash: B256,
+    block_hash: B256,
+    block_number: String,
+    from: Address,
+    to: Option<Address>,
+    nonce: String,
+    value: String,
+    input: String,
+    #[serde(rename = "type")]
+    transaction_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -3481,6 +3563,72 @@ pub(crate) mod tests {
             (bid.block_number, bid.transaction_index, bid.log_index),
             (99, 3, 4)
         );
+    }
+
+    #[tokio::test]
+    async fn withdrawal_binds_the_confirmed_transaction_and_reads_the_nonce_at_the_same_tip() {
+        let hash = B256::repeat_byte(0x11);
+        let block = B256::repeat_byte(0x22);
+        let signer = Address::repeat_byte(0x33);
+        let treasury = Address::repeat_byte(0x44);
+        let transfer = json!({
+            "hash": hash, "blockHash": block, "blockNumber": "0xa", "nonce": "0x7",
+            "from": signer, "to": treasury, "value": "0x2a", "input": "0x", "type": "0x2"
+        });
+        for change in [
+            None,
+            Some(("hash", json!(block))),
+            Some(("blockHash", json!(hash))),
+            Some(("blockNumber", json!("0xb"))),
+            Some(("from", json!(treasury))),
+            Some(("to", json!(signer))),
+            Some(("to", Value::Null)),
+            Some(("value", json!("0x0"))),
+            Some(("input", json!("0x12"))),
+            Some(("type", json!("0x4"))),
+        ] {
+            let mut tx = transfer.clone();
+            if let Some((field, value)) = &change {
+                tx[*field] = value.clone();
+            }
+            let mut calls = vec![
+                RpcExpectation {
+                    method: "eth_getTransactionReceipt",
+                    params: json!([hash]),
+                    result: json!({"transactionHash":hash,"blockNumber":"0xa","blockHash":block,"status":"0x1"}),
+                },
+                RpcExpectation {
+                    method: "eth_getBlockByNumber",
+                    params: json!(["0xa", false]),
+                    result: rpc_block(10, block),
+                },
+                RpcExpectation {
+                    method: "eth_getTransactionByHash",
+                    params: json!([hash]),
+                    result: tx,
+                },
+            ];
+            if change.is_none() {
+                calls.push(RpcExpectation {
+                    method: "eth_getTransactionCount",
+                    params: json!([signer, canonical_block(B256::repeat_byte(0xee))]),
+                    result: json!("0x8"),
+                });
+            }
+            let (url, server) = serve_rpc(calls);
+            let result = test_contract(url, 2)
+                .confirmed_withdrawal(hash, signer, treasury)
+                .await;
+            if let Some((field, _)) = change {
+                assert!(result.is_err(), "accepted invalid withdrawal field {field}");
+            } else {
+                let withdrawal = result.unwrap();
+                assert_eq!((withdrawal.nonce, withdrawal.next_nonce), (7, 8));
+                assert_eq!(withdrawal.value, U256::from(42));
+                assert!(withdrawal.receipt.succeeded);
+            }
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]

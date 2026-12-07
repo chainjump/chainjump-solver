@@ -138,6 +138,8 @@ pub struct EthereumConfig {
     pub contract_address: String,
     pub contract_code_keccak: String,
     pub signer_key_file: PathBuf,
+    /// Operator-owned recipient for manually recorded ETH withdrawals.
+    pub withdrawal_address: Option<Address>,
     /// Canonical depth for EVM receipts and post-auction/terminal anchors.
     /// The minimum includes the anchor plus one canonical successor.
     pub confirmations: u64,
@@ -492,6 +494,10 @@ impl Config {
         ensure!(
             is_prefixed_address(&self.ethereum.contract_address),
             "settlement contract must be a nonzero 0x-prefixed address"
+        );
+        ensure!(
+            self.ethereum.withdrawal_address != Some(Address::ZERO),
+            "Ethereum withdrawal address must be nonzero"
         );
         ensure!(
             is_prefixed_hash(&self.ethereum.contract_code_keccak),

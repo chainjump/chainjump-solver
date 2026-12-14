@@ -295,11 +295,11 @@ refresh_seconds = 5
 
 # Per-request HTTP timeout for Binance ETH/USDT, Bitfinex XMR/USDT, and Kraken
 # ETH/USD and XMR/USD ticker requests. New bids require both ratios to agree
-# within 2% of the lower ratio.
+# within 8% of the lower ratio.
 # Allowed range: 1..=30 seconds.
 request_timeout_seconds = 10
 
-# Positive exact multiplier applied to the weighted executable ETH/XMR rate.
+# Positive exact multiplier applied to the lower of the two XMR-per-ETH rates.
 # It must be <= 1. The bid formula is floor-to-piconero(principal * rate *
 # multiplier) minus bid_fixed_subtraction_xmr.
 bid_price_multiplier = "0.99"

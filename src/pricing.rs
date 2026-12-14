@@ -24,7 +24,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const PRICE_SCALE: u128 = 100_000_000;
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const ATOMIC_PER_XMR: u128 = 1_000_000_000_000;
-const MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT: u128 = 2;
+const MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT: u128 = 8;
 const MAX_TICKER_AGE_SECONDS: u64 = 60;
 const MAX_TICKER_FUTURE_SKEW_SECONDS: u64 = 30;
 pub const MAX_QUOTE_AGE_SECONDS: u64 = 60;
@@ -42,8 +42,8 @@ pub(crate) enum UndersizedIntent {
     MinimumProfit,
 }
 
-/// XMR per ETH from two independently validated ratios. Both USDT prices
-/// are divided before averaging with Kraken's USD-based ratio.
+/// Two independently validated markets. The lower XMR-per-ETH ratio
+/// determines both the bid and the ETH cost of XMR.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FiatQuote {
     pub binance_eth_usdt_bid: String,
@@ -150,13 +150,6 @@ impl PriceOracle {
         let binance_eth = parse_binance_ticker(&binance_eth_ticker, completed_at)?;
         let bitfinex_xmr = parse_bitfinex_ticker(&bitfinex_xmr_ticker, completed_at)?;
         let kraken = parse_kraken_ticker(&kraken_ticker)?;
-        ensure_provider_ratios_agree(
-            binance_eth.bid_scaled,
-            bitfinex_xmr.ask_scaled,
-            kraken.eth_bid_scaled,
-            kraken.xmr_ask_scaled,
-        )?;
-
         let quote = FiatQuote {
             binance_eth_usdt_bid: binance_eth.bid,
             bitfinex_xmr_usdt_ask: bitfinex_xmr.ask,
@@ -168,6 +161,7 @@ impl PriceOracle {
             kraken_eth_bid_scaled: kraken.eth_bid_scaled,
             kraken_xmr_ask_scaled: kraken.xmr_ask_scaled,
         };
+        quote.lower_ratio()?;
         tracing::info!(
             event = "price_quote_validated",
             quote.observed_at = quote.observed_at_unix_seconds,
@@ -225,12 +219,11 @@ impl PriceOracle {
 }
 
 impl FiatQuote {
-    /// Apply exactly: principal * mean XMR-per-ETH ratio * the
-    /// configured multiplier - the configured fixed XMR subtraction. The
-    /// result is floored once in atomic XMR.
+    /// Multiply the principal by the lower XMR-per-ETH ratio and the configured
+    /// multiplier. Floor once in atomic XMR, then subtract the fixed amount.
     pub fn bid_xmr_atomic(&self, config: &PricingConfig, eth_principal_wei: U256) -> Result<u64> {
         ensure!(!eth_principal_wei.is_zero(), "ETH principal is zero");
-        let (ratio_numerator, ratio_denominator) = self.weighted_ratio()?;
+        let (ratio_numerator, ratio_denominator) = self.lower_ratio()?;
         let (multiplier_numerator, multiplier_denominator) = config.bid_price_multiplier_ratio()?;
         let fixed_subtraction = config.bid_fixed_subtraction_atomic()?;
         let numerator = eth_principal_wei
@@ -252,8 +245,8 @@ impl FiatQuote {
         tracing::debug!(
             event = "fiat_bid_calculated",
             principal.wei = %eth_principal_wei,
-            weighted_ratio.numerator = %ratio_numerator,
-            weighted_ratio.denominator = %ratio_denominator,
+            lower_ratio.numerator = %ratio_numerator,
+            lower_ratio.denominator = %ratio_denominator,
             multiplier.numerator = %multiplier_numerator,
             multiplier.denominator = %multiplier_denominator,
             discounted.xmr_atomic = %discounted,
@@ -267,7 +260,7 @@ impl FiatQuote {
     /// Conservative ETH cost of one atomic XMR, rounded up so economic policy
     /// never understates the XMR side of the swap.
     pub fn wei_per_atomic_xmr(&self) -> Result<u128> {
-        let (ratio_numerator, ratio_denominator) = self.weighted_ratio()?;
+        let (ratio_numerator, ratio_denominator) = self.lower_ratio()?;
         let numerator = ratio_denominator
             .checked_mul(U256::from(WEI_PER_ETH))
             .context("XMR/ETH conversion numerator overflows uint256")?;
@@ -307,28 +300,36 @@ impl FiatQuote {
         Ok(())
     }
 
-    fn weighted_ratio(&self) -> Result<(U256, U256)> {
-        ensure_provider_ratios_agree(
-            self.binance_eth_bid_scaled,
-            self.bitfinex_xmr_ask_scaled,
-            self.kraken_eth_bid_scaled,
-            self.kraken_xmr_ask_scaled,
-        )?;
-        // (Binance bid / Bitfinex ask + Kraken bid / Kraken ask) / 2.
-        let usdt = U256::from(self.binance_eth_bid_scaled)
-            .checked_mul(U256::from(self.kraken_xmr_ask_scaled))
-            .context("USDT ratio cross-product overflows uint256")?;
-        let kraken = U256::from(self.kraken_eth_bid_scaled)
-            .checked_mul(U256::from(self.bitfinex_xmr_ask_scaled))
-            .context("Kraken ratio cross-product overflows uint256")?;
-        let numerator = usdt
-            .checked_add(kraken)
-            .context("weighted price ratio overflows uint256")?;
-        let denominator = U256::from(self.bitfinex_xmr_ask_scaled)
-            .checked_mul(U256::from(self.kraken_xmr_ask_scaled))
-            .and_then(|value| value.checked_mul(U256::from(2)))
-            .context("weighted price denominator overflows uint256")?;
-        Ok((numerator, denominator))
+    /// Compare complete bid/ask ratios without rounding. Return the original
+    /// numerator and denominator of the lower rate if both markets agree.
+    fn lower_ratio(&self) -> Result<(U256, U256)> {
+        let usdt_bid = U256::from(self.binance_eth_bid_scaled);
+        let usdt_ask = U256::from(self.bitfinex_xmr_ask_scaled);
+        let kraken_bid = U256::from(self.kraken_eth_bid_scaled);
+        let kraken_ask = U256::from(self.kraken_xmr_ask_scaled);
+        let usdt_cross = usdt_bid
+            .checked_mul(kraken_ask)
+            .context("USDT ratio comparison overflows uint256")?;
+        let kraken_cross = kraken_bid
+            .checked_mul(usdt_ask)
+            .context("Kraken ratio comparison overflows uint256")?;
+        let (lower, higher, selected) = if usdt_cross <= kraken_cross {
+            (usdt_cross, kraken_cross, (usdt_bid, usdt_ask))
+        } else {
+            (kraken_cross, usdt_cross, (kraken_bid, kraken_ask))
+        };
+        ensure!(!lower.is_zero(), "provider ratio contains a zero price");
+        let scaled_difference = (higher - lower)
+            .checked_mul(U256::from(100))
+            .context("provider-ratio divergence calculation overflows uint256")?;
+        let maximum_difference = lower
+            .checked_mul(U256::from(MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT))
+            .context("provider-ratio divergence limit overflows uint256")?;
+        ensure!(
+            scaled_difference <= maximum_difference,
+            "Binance/Bitfinex and Kraken executable ratios differ by more than {MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT}%"
+        );
+        Ok(selected)
     }
 }
 
@@ -479,42 +480,6 @@ fn parse_kraken_ticker(body: &[u8]) -> Result<KrakenTicker> {
     })
 }
 
-/// Compare the two positive XMR-per-ETH ratios symmetrically and
-/// without rounding. Exactly 2% above the lower ratio is accepted.
-fn ensure_provider_ratios_agree(
-    binance_eth_bid: u128,
-    bitfinex_xmr_ask: u128,
-    kraken_eth_bid: u128,
-    kraken_xmr_ask: u128,
-) -> Result<()> {
-    ensure!(
-        binance_eth_bid != 0 && bitfinex_xmr_ask != 0 && kraken_eth_bid != 0 && kraken_xmr_ask != 0,
-        "provider ratio contains a zero price"
-    );
-    let usdt_cross = U256::from(binance_eth_bid)
-        .checked_mul(U256::from(kraken_xmr_ask))
-        .context("USDT ratio comparison overflows uint256")?;
-    let kraken_cross = U256::from(kraken_eth_bid)
-        .checked_mul(U256::from(bitfinex_xmr_ask))
-        .context("Kraken provider-ratio comparison overflows uint256")?;
-    let (lower, higher) = if usdt_cross <= kraken_cross {
-        (usdt_cross, kraken_cross)
-    } else {
-        (kraken_cross, usdt_cross)
-    };
-    let scaled_difference = (higher - lower)
-        .checked_mul(U256::from(100))
-        .context("provider-ratio divergence calculation overflows uint256")?;
-    let maximum_difference = lower
-        .checked_mul(U256::from(MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT))
-        .context("provider-ratio divergence limit overflows uint256")?;
-    ensure!(
-        scaled_difference <= maximum_difference,
-        "Binance/Bitfinex and Kraken executable ratios differ by more than 2%"
-    );
-    Ok(())
-}
-
 fn parse_decimal_price(value: &str) -> Result<u128> {
     ensure!(!value.is_empty(), "fiat price is empty");
     ensure!(
@@ -563,8 +528,8 @@ mod tests {
     use alloy::primitives::U256;
 
     use super::{
-        FiatQuote, UndersizedIntent, ensure_provider_ratios_agree, parse_binance_ticker,
-        parse_bitfinex_ticker, parse_decimal_price, parse_kraken_ticker,
+        FiatQuote, UndersizedIntent, parse_binance_ticker, parse_bitfinex_ticker,
+        parse_decimal_price, parse_kraken_ticker,
     };
     use crate::config::PricingConfig;
 
@@ -630,25 +595,29 @@ mod tests {
     }
 
     #[test]
-    fn bid_formula_is_exact_and_weights_the_usdt_and_kraken_ratios_equally() {
+    fn bid_and_eth_valuation_use_the_lower_xmr_per_eth_ratio() {
+        let one_eth = U256::from(super::WEI_PER_ETH);
+        // 3960 / 200 gives 19.8 XMR per ETH, below 3000 / 150 despite the higher ETH bid.
+        for market in [
+            quote("3000", "150", "3960", "200"),
+            quote("3960", "200", "3000", "150"),
+        ] {
+            assert_eq!(
+                market.bid_xmr_atomic(&pricing(), one_eth).unwrap(),
+                19_599_000_000_000
+            );
+            assert_eq!(market.wei_per_atomic_xmr().unwrap(), 50_506);
+        }
+    }
+
+    #[test]
+    fn bid_formula_preserves_the_configured_multiplier_and_fixed_subtraction() {
         let one_eth = U256::from(1_000_000_000_000_000_000_u128);
         assert_eq!(
             quote("3000", "150", "3000", "150")
                 .bid_xmr_atomic(&pricing(), one_eth)
                 .unwrap(),
             19_797_000_000_000
-        );
-        assert_eq!(
-            quote("3000", "150", "3960", "200")
-                .bid_xmr_atomic(&pricing(), one_eth)
-                .unwrap(),
-            19_698_000_000_000
-        );
-        assert_eq!(
-            quote("3000", "150", "3960", "200")
-                .wei_per_atomic_xmr()
-                .unwrap(),
-            50_252
         );
         assert_eq!(
             quote("3000", "150", "3000", "150")
@@ -738,15 +707,22 @@ mod tests {
     }
 
     #[test]
-    fn provider_ratios_must_agree_within_two_percent() {
-        assert!(ensure_provider_ratios_agree(102, 100, 100, 100).is_ok());
-        assert!(ensure_provider_ratios_agree(100, 100, 102, 100).is_ok());
-        assert!(ensure_provider_ratios_agree(102_000_001, 100_000_000, 1, 1).is_err());
-        assert!(
-            quote("3000", "150", "1500", "150")
-                .bid_xmr_atomic(&pricing(), U256::from(1_000_000_000_000_000_000_u128))
-                .is_err()
-        );
+    fn eight_percent_limit_is_inclusive_and_relative_to_the_lower_ratio() {
+        let one_eth = U256::from(super::WEI_PER_ETH);
+        for market in [quote("108", "100", "3", "3"), quote("3", "3", "108", "100")] {
+            assert_eq!(
+                market.bid_xmr_atomic(&pricing(), one_eth).unwrap(),
+                987_000_000_000
+            );
+            assert_eq!(market.wei_per_atomic_xmr().unwrap(), 1_000_000);
+        }
+        for market in [
+            quote("108.00000001", "100", "3", "3"),
+            quote("3", "3", "108.00000001", "100"),
+        ] {
+            assert!(market.bid_xmr_atomic(&pricing(), one_eth).is_err());
+            assert!(market.wei_per_atomic_xmr().is_err());
+        }
     }
 
     #[test]

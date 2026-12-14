@@ -138,12 +138,13 @@ configured MiB threshold disables fresh bids while committed proof/settlement re
   exact-block operation requires a selected head at or above `N + 1`, the unchanged hash at `N`, and
   the complete live preparation snapshot; mismatch releases the uncommitted inputs. This relies on
   the documented assumption that only the current tip may reorganize—reorganizations replacing two
-  or more blocks are unsupported. Bid calculation weights
-  the Binance ETH/USDT best bid divided by the Bitfinex XMR/USDT best ask at 50%,
-  and the Kraken ETH/USD best bid divided by its XMR/USD best ask at 50%, using exact
-  integer arithmetic. The solver requires valid tickers for all four markets. The
-  difference between the two current XMR-per-ETH ratios must be at most 2% of the
-  lower ratio. Quotes that move together can pass even during a rapid market move.
+  or more blocks are unsupported. The solver requires valid tickers for all four markets.
+  It divides the Binance ETH/USDT best bid by the Bitfinex XMR/USDT best ask and
+  the Kraken ETH/USD best bid by the Kraken XMR/USD best ask. It compares these
+  XMR-per-ETH ratios using exact integer arithmetic. The difference must be at most
+  8% of the lower ratio. The lower ratio gives the smaller XMR bid for a fixed ETH
+  principal and the higher ETH cost per XMR for the optional profitability check.
+  Quotes that move together can pass even during a rapid market move.
   Pricing governs off-chain bid admission. A failed refresh blocks fresh bid commitments until all markets recover.
   Already signed bids continue through their normal recovery paths. When worker
   capacity is full, additional intents are intentionally ignored as a safe loss of opportunity.

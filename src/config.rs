@@ -154,8 +154,8 @@ pub struct EthereumConfig {
 }
 
 /// Public market data and exact autonomous-bid formula policy. The endpoints,
-/// markets, equal weights, and 2% limit on divergence between the two live
-/// XMR-per-ETH ratios are fixed in code.
+/// markets, choice of the lower XMR-per-ETH ratio and 8% divergence limit
+/// are fixed in code.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {
@@ -165,7 +165,7 @@ pub struct PricingConfig {
     #[serde(default = "default_price_refresh_seconds")]
     pub refresh_seconds: u64,
     pub request_timeout_seconds: u64,
-    /// Exact decimal multiplier applied to the weighted ETH/XMR rate.
+    /// Exact decimal multiplier applied to the lower XMR-per-ETH rate.
     pub bid_price_multiplier: String,
     /// Exact decimal XMR amount subtracted after applying the multiplier.
     pub bid_fixed_subtraction_xmr: String,

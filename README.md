@@ -15,7 +15,7 @@ results and remaining launch work.
 | Task | Reference |
 | --- | --- |
 | Understand the supported operating model | [Operating assumptions](docs/ASSUMPTIONS.md) |
-| Build the verified solver and set up wallet RPC and systemd on a fresh host | [Fresh deployment](docs/FRESH_DEPLOYMENT.md) |
+| Build the solver from `main` and set up wallet RPC and systemd on a fresh host | [Fresh deployment](docs/FRESH_DEPLOYMENT.md) |
 | Configure the solver | [Annotated example](config/example.toml) and [configuration reference](https://docs.chainjump.org/solvers/setup/configuration/) |
 | Operate and recover swaps | [Operations runbook](docs/OPERATIONS.md) |
 | Withdraw earned ETH or top up the solver's XMR | [Wallet funding and withdrawals](docs/OPERATIONS.md#wallet-funding-and-withdrawals) |
@@ -26,10 +26,12 @@ results and remaining launch work.
 
 ## Source and release pins
 
-For a new mainnet solver, use the three exact checkout commands in the
-[fresh deployment guide](docs/FRESH_DEPLOYMENT.md#build-the-verified-solver).
-They reproduce the November 29 solver build against the shared contract deployed
-on November 18. The `sp1-6.10.0-20261118-verified` tags identify the earlier build.
+The [fresh deployment guide](docs/FRESH_DEPLOYMENT.md#build-the-solver-from-main)
+tracks the solver's `main` branch and pins the protocol and RandomX revisions.
+For an [existing installation](docs/FRESH_DEPLOYMENT.md#later-changes-and-existing-installations),
+pull `main` and rebuild both binaries. The November 29 mainnet run used solver
+`9371e74` against the shared contract deployed on November 18.
+The `sp1-6.10.0-20261118-verified` tags identify the earlier build.
 
 The solver compiles the protocol's own `Witness` and `PublicValues` types from
 `../chainjump/crates/protocol`, and local PoW hashing uses
@@ -88,7 +90,7 @@ signals directly. An active service can still have bidding halted.
 
 ## Safe workflow
 
-From the pinned source checkouts, after configuration and funding:
+For a new installation, run these commands from the solver checkout after configuration and funding.
 
 ```sh
 cargo build --release --locked -p chainjump-solver-sp1 --bins

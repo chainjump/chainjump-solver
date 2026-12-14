@@ -10,7 +10,7 @@ solver retain their deployment attestations.
 
 ## Before bidding
 
-For a new solver, take the build revisions and shared Ethereum contract binding
+For a new solver, take the build instructions and shared Ethereum contract binding
 from the [fresh deployment guide](FRESH_DEPLOYMENT.md).
 
 1. Confirm that every adopted assumption in [ASSUMPTIONS.md](ASSUMPTIONS.md) is true for this

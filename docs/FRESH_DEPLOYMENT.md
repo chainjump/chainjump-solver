@@ -3,24 +3,24 @@
 Run these commands as root on a Linux host with systemd 252 or newer. They
 install one solver for the shared Ethereum mainnet contract under `/srv/chainjump`.
 
-## Build the verified solver
+## Build the solver from main
 
-Read this guide on `main` and build in a fresh directory. The November 29 mainnet
-run used the three revisions below. Install Git, rustup, a C/C++ build toolchain,
-CMake, pkg-config and the Protocol Buffers compiler and headers. The repository
-selects Rust 1.97.1 and the lockfile selects SP1 6.10.0.
-[Verified source revisions](https://github.com/chainjump/chainjump-deployment-test/blob/ba4de39be1bb0ab4949a3d7c91200e8f4ee2d9ed/revisions.toml)
+New installations track the solver's `main` branch. Keep the protocol and
+RandomX at the revisions below. The [November 29 mainnet run](https://github.com/chainjump/chainjump-deployment-test/blob/ba4de39be1bb0ab4949a3d7c91200e8f4ee2d9ed/revisions.toml)
+verified solver `9371e74`. Later commits on `main` were outside that run.
+For an [existing installation](#later-changes-and-existing-installations), skip the clone and setup steps.
 
-Clone the repositories as siblings. Use HTTPS clone URLs if that is how you
-authenticate to GitHub.
+Install Git, rustup, a C/C++ build toolchain, CMake, pkg-config and the Protocol
+Buffers compiler and headers. The repository selects Rust 1.97.1 and the lockfile
+selects SP1 6.10.0. Clone the repositories as siblings in a fresh directory.
+Use HTTPS clone URLs if that is how you authenticate to GitHub.
 
 ```sh
 mkdir -p /srv/chainjump
 cd /srv/chainjump
-git clone --no-checkout git@github.com:chainjump/chainjump-solver.git
+git clone --branch main git@github.com:chainjump/chainjump-solver.git
 git clone --no-checkout git@github.com:chainjump/chainjump.git
 git clone --no-checkout git@github.com:chainjump/randomx-sp1.git
-git -C chainjump-solver checkout --detach 9371e74ffcd9f387ec0f19c655a4b66cfa88e531
 git -C chainjump checkout --detach f15a5a5b7409d968e8c10b6382ae7f2ced364870
 git -C randomx-sp1 checkout --detach af41b2c51b19d7a540ecbae781ad24ed569900d8
 cd chainjump-solver
@@ -172,7 +172,22 @@ and [bidding halts](BIDDING_HALTS.md).
 
 ## Later changes and existing installations
 
-Let outstanding swaps finish before changing the release or configuration. Stop
-the solver with `systemctl stop chainjump-solver.service` and restart it with
-`systemctl start chainjump-solver.service`. Reuse its existing wallet, keys,
-state file and sibling `.artifacts` directory. Run `init-state` only for a new solver.
+Let outstanding swaps finish before changing the build or configuration.
+Keep the existing configuration, wallet, keys, state file and sibling
+`.artifacts` directory. Do not repeat `init-state`.
+
+To update the solver, stop the service and rebuild from `main`. The
+`git switch` step also handles a checkout left at a detached revision by
+earlier versions of this guide.
+
+```sh
+cd /srv/chainjump/chainjump-solver &&
+systemctl stop chainjump-solver.service &&
+git switch main &&
+git pull --ff-only origin main &&
+cargo build --release --locked -p chainjump-solver-sp1 --bins &&
+./target/release/chainjump-solver --config config/solver.toml check-config &&
+systemctl start chainjump-solver.service
+```
+
+If any step fails, resolve the error before restarting the solver.

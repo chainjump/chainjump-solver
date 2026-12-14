@@ -43,7 +43,7 @@ The raw output key remains in durable state, proof journals, and settlement call
 - **November 18, 2026.** The shared contract was deployed at `0x73f27b7eec07f16ffd2919509093f57a0178d6fa` in Ethereum mainnet block `26438763`. Both RPC endpoints returned the reviewed runtime hash and deployment parameters. [Deployment readback][deployment]
 - **November 29, 2026.** The updated solver settled one isolated swap and four concurrent swaps on that same contract. Both expiry controls passed. The run also covered six swap restart points, a wallet output-split restart and Monero failover. It finished with no pending swaps and zero contract balance. [Verified run and transaction receipts][run]
 
-New solver hosts use the shared contract and the build pins in the
+New solver hosts use the shared contract and the build instructions in the
 [fresh deployment guide](FRESH_DEPLOYMENT.md). Release maintainers use the
 [validation procedures](VALIDATION.md) for new builds. The shared release record
 lists the tested revisions and mainnet results. [Release status][status]

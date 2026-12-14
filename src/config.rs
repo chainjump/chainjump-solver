@@ -154,8 +154,7 @@ pub struct EthereumConfig {
 }
 
 /// Public market data and exact autonomous-bid formula policy. The endpoints,
-/// markets, choice of the lower XMR-per-ETH ratio and 8% divergence limit
-/// are fixed in code.
+/// markets and choice of the lower XMR-per-ETH ratio are fixed in code.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingConfig {
@@ -165,6 +164,9 @@ pub struct PricingConfig {
     #[serde(default = "default_price_refresh_seconds")]
     pub refresh_seconds: u64,
     pub request_timeout_seconds: u64,
+    /// Inclusive limit on the gap between rates, as a whole percent of the lower rate.
+    #[serde(default = "default_maximum_divergence_percent")]
+    pub maximum_divergence_percent: u8,
     /// Exact decimal multiplier applied to the lower XMR-per-ETH rate.
     pub bid_price_multiplier: String,
     /// Exact decimal XMR amount subtracted after applying the multiplier.
@@ -173,6 +175,10 @@ pub struct PricingConfig {
 
 fn default_price_refresh_seconds() -> u64 {
     5
+}
+
+const fn default_maximum_divergence_percent() -> u8 {
+    8
 }
 
 impl PricingConfig {
@@ -623,6 +629,10 @@ impl Config {
         ensure!(
             (1..=30).contains(&self.pricing.request_timeout_seconds),
             "fiat price request timeout must be within 1..=30 seconds"
+        );
+        ensure!(
+            self.pricing.maximum_divergence_percent <= 100,
+            "pricing.maximum_divergence_percent must be within 0..=100"
         );
         self.pricing.bid_price_multiplier_ratio()?;
         self.pricing.bid_fixed_subtraction_atomic()?;
@@ -1101,6 +1111,24 @@ mod tests {
         for invalid in [0, 61] {
             config.pricing.refresh_seconds = invalid;
             assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn price_divergence_defaults_to_eight_percent_and_accepts_explicit_limits() {
+        let example = include_str!("../config/example.toml");
+        let setting = "maximum_divergence_percent = 8\n";
+        assert!(example.contains(setting));
+        let omitted: Config = toml::from_str(&example.replace(setting, "")).unwrap();
+        omitted.validate().unwrap();
+        assert_eq!(omitted.pricing.maximum_divergence_percent, 8);
+
+        for limit in [0, 3, 12, 100, 101] {
+            let input =
+                example.replace(setting, &format!("maximum_divergence_percent = {limit}\n"));
+            let config: Config = toml::from_str(&input).unwrap();
+            assert_eq!(config.pricing.maximum_divergence_percent, limit);
+            assert_eq!(config.validate().is_ok(), limit <= 100);
         }
     }
 

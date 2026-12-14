@@ -918,7 +918,7 @@ async fn determine_and_place_bid(
         snapshot.clock.timestamp,
         bid,
         bid,
-        quote.wei_per_atomic_xmr()?,
+        quote.wei_per_atomic_xmr(&config.pricing)?,
     )
     .map_err(reject_undersize_permanently)?;
     tracing::info!(

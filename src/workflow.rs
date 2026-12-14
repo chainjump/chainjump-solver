@@ -537,7 +537,7 @@ async fn place_bid_inner(
                 clock.timestamp,
                 bid,
                 market.bid_xmr_atomic(&config.pricing, live.eth_principal)?,
-                market.wei_per_atomic_xmr()?,
+                market.wei_per_atomic_xmr(&config.pricing)?,
             )?;
             let mut store = open_state(state)?;
             store

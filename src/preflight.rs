@@ -106,7 +106,7 @@ pub(crate) async fn preflight_with_quote(
     contract.ensure_fee_cap(&clock)?;
     ensure_bid_signing_window(swap.auction_end_timestamp, clock.timestamp)?;
     let maximum_fiat_bid = fiat_quote.bid_xmr_atomic(&config.pricing, swap.eth_principal)?;
-    let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr()?;
+    let wei_per_atomic_xmr = fiat_quote.wei_per_atomic_xmr(&config.pricing)?;
     let intent = validate_intent_policy(
         config,
         &swap,

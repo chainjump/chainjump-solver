@@ -24,7 +24,6 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const PRICE_SCALE: u128 = 100_000_000;
 const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 const ATOMIC_PER_XMR: u128 = 1_000_000_000_000;
-const MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT: u128 = 8;
 const MAX_TICKER_AGE_SECONDS: u64 = 60;
 const MAX_TICKER_FUTURE_SKEW_SECONDS: u64 = 30;
 pub const MAX_QUOTE_AGE_SECONDS: u64 = 60;
@@ -61,6 +60,7 @@ pub struct FiatQuote {
 pub struct PriceOracle {
     client: Client,
     cache_seconds: u64,
+    maximum_divergence_percent: u8,
     cache: Arc<Mutex<Option<FiatQuote>>>,
 }
 
@@ -74,6 +74,7 @@ impl PriceOracle {
         Ok(Self {
             client,
             cache_seconds: config.refresh_seconds,
+            maximum_divergence_percent: config.maximum_divergence_percent,
             cache: Arc::new(Mutex::new(None)),
         })
     }
@@ -161,7 +162,7 @@ impl PriceOracle {
             kraken_eth_bid_scaled: kraken.eth_bid_scaled,
             kraken_xmr_ask_scaled: kraken.xmr_ask_scaled,
         };
-        quote.lower_ratio()?;
+        quote.lower_ratio(self.maximum_divergence_percent)?;
         tracing::info!(
             event = "price_quote_validated",
             quote.observed_at = quote.observed_at_unix_seconds,
@@ -169,7 +170,7 @@ impl PriceOracle {
             bitfinex.xmr_usdt_ask = quote.bitfinex_xmr_usdt_ask,
             kraken.eth_usd_bid = quote.kraken_eth_usd_bid,
             kraken.xmr_usd_ask = quote.kraken_xmr_usd_ask,
-            provider_ratio_maximum_divergence_percent = MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT,
+            provider_ratio_maximum_divergence_percent = self.maximum_divergence_percent,
             elapsed_ms = started.elapsed().as_millis(),
             "validated complete independent fiat quote"
         );
@@ -223,7 +224,8 @@ impl FiatQuote {
     /// multiplier. Floor once in atomic XMR, then subtract the fixed amount.
     pub fn bid_xmr_atomic(&self, config: &PricingConfig, eth_principal_wei: U256) -> Result<u64> {
         ensure!(!eth_principal_wei.is_zero(), "ETH principal is zero");
-        let (ratio_numerator, ratio_denominator) = self.lower_ratio()?;
+        let (ratio_numerator, ratio_denominator) =
+            self.lower_ratio(config.maximum_divergence_percent)?;
         let (multiplier_numerator, multiplier_denominator) = config.bid_price_multiplier_ratio()?;
         let fixed_subtraction = config.bid_fixed_subtraction_atomic()?;
         let numerator = eth_principal_wei
@@ -259,8 +261,9 @@ impl FiatQuote {
 
     /// Conservative ETH cost of one atomic XMR, rounded up so economic policy
     /// never understates the XMR side of the swap.
-    pub fn wei_per_atomic_xmr(&self) -> Result<u128> {
-        let (ratio_numerator, ratio_denominator) = self.lower_ratio()?;
+    pub fn wei_per_atomic_xmr(&self, config: &PricingConfig) -> Result<u128> {
+        let (ratio_numerator, ratio_denominator) =
+            self.lower_ratio(config.maximum_divergence_percent)?;
         let numerator = ratio_denominator
             .checked_mul(U256::from(WEI_PER_ETH))
             .context("XMR/ETH conversion numerator overflows uint256")?;
@@ -302,7 +305,7 @@ impl FiatQuote {
 
     /// Compare complete bid/ask ratios without rounding. Return the original
     /// numerator and denominator of the lower rate if both markets agree.
-    fn lower_ratio(&self) -> Result<(U256, U256)> {
+    fn lower_ratio(&self, maximum_divergence_percent: u8) -> Result<(U256, U256)> {
         let usdt_bid = U256::from(self.binance_eth_bid_scaled);
         let usdt_ask = U256::from(self.bitfinex_xmr_ask_scaled);
         let kraken_bid = U256::from(self.kraken_eth_bid_scaled);
@@ -323,11 +326,11 @@ impl FiatQuote {
             .checked_mul(U256::from(100))
             .context("provider-ratio divergence calculation overflows uint256")?;
         let maximum_difference = lower
-            .checked_mul(U256::from(MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT))
+            .checked_mul(U256::from(maximum_divergence_percent))
             .context("provider-ratio divergence limit overflows uint256")?;
         ensure!(
             scaled_difference <= maximum_difference,
-            "Binance/Bitfinex and Kraken executable ratios differ by more than {MAX_PROVIDER_RATIO_DIVERGENCE_PERCENT}%"
+            "Binance/Bitfinex and Kraken executable ratios differ by more than {maximum_divergence_percent}%"
         );
         Ok(selected)
     }
@@ -538,6 +541,7 @@ mod tests {
             poll_seconds: 2,
             refresh_seconds: 5,
             request_timeout_seconds: 10,
+            maximum_divergence_percent: 8,
             bid_price_multiplier: "0.99".to_owned(),
             bid_fixed_subtraction_xmr: "0.003".to_owned(),
         }
@@ -606,7 +610,7 @@ mod tests {
                 market.bid_xmr_atomic(&pricing(), one_eth).unwrap(),
                 19_599_000_000_000
             );
-            assert_eq!(market.wei_per_atomic_xmr().unwrap(), 50_506);
+            assert_eq!(market.wei_per_atomic_xmr(&pricing()).unwrap(), 50_506);
         }
     }
 
@@ -621,7 +625,7 @@ mod tests {
         );
         assert_eq!(
             quote("3000", "150", "3000", "150")
-                .wei_per_atomic_xmr()
+                .wei_per_atomic_xmr(&pricing())
                 .unwrap(),
             50_000
         );
@@ -707,21 +711,33 @@ mod tests {
     }
 
     #[test]
-    fn eight_percent_limit_is_inclusive_and_relative_to_the_lower_ratio() {
+    fn configured_divergence_is_inclusive_and_relative_to_the_lower_ratio() {
         let one_eth = U256::from(super::WEI_PER_ETH);
-        for market in [quote("108", "100", "3", "3"), quote("3", "3", "108", "100")] {
-            assert_eq!(
-                market.bid_xmr_atomic(&pricing(), one_eth).unwrap(),
-                987_000_000_000
-            );
-            assert_eq!(market.wei_per_atomic_xmr().unwrap(), 1_000_000);
-        }
-        for market in [
-            quote("108.00000001", "100", "3", "3"),
-            quote("3", "3", "108.00000001", "100"),
-        ] {
-            assert!(market.bid_xmr_atomic(&pricing(), one_eth).is_err());
-            assert!(market.wei_per_atomic_xmr().is_err());
+        for limit in [0, 2, 8, 12, 100] {
+            let config = PricingConfig {
+                maximum_divergence_percent: limit,
+                ..pricing()
+            };
+            let at_limit = (100 + limit).to_string();
+            let above_limit = format!("{at_limit}.00000001");
+            for market in [
+                quote(&at_limit, "100", "3", "3"),
+                quote("3", "3", &at_limit, "100"),
+            ] {
+                assert_eq!(
+                    market.bid_xmr_atomic(&config, one_eth).unwrap(),
+                    987_000_000_000
+                );
+                assert_eq!(market.wei_per_atomic_xmr(&config).unwrap(), 1_000_000);
+            }
+            for market in [
+                quote(&above_limit, "100", "3", "3"),
+                quote("3", "3", &above_limit, "100"),
+            ] {
+                let error = market.bid_xmr_atomic(&config, one_eth).unwrap_err();
+                assert!(error.to_string().contains(&format!("more than {limit}%")));
+                assert!(market.wei_per_atomic_xmr(&config).is_err());
+            }
         }
     }
 
